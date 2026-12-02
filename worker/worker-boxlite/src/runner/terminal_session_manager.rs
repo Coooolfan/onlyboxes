@@ -106,6 +106,7 @@ static TERMINAL_SESSION_MANAGER: OnceLock<Arc<TerminalSessionManager>> = OnceLoc
 
 #[derive(Debug, Clone)]
 pub(crate) struct TerminalExecRequest {
+    pub volume_id: String,
     pub command: String,
     pub session_id: String,
     pub create_if_missing: bool,
@@ -251,6 +252,7 @@ pub(crate) trait TerminalBackend: Send + Sync {
     async fn create_session_box_for_session(
         &self,
         _session_id: &str,
+        _volume_key: &str,
         shutdown: CancellationToken,
         deadline_unix_ms: i64,
     ) -> Result<String, TerminalOperationError> {
@@ -259,9 +261,10 @@ pub(crate) trait TerminalBackend: Send + Sync {
     async fn recover_session_box(
         &self,
         _session_id: &str,
-    ) -> Result<Option<String>, TerminalOperationError> {
+    ) -> Result<Option<(String, String)>, TerminalOperationError> {
         Ok(None)
     }
+    async fn release_unused_volumes(&self) {}
     async fn cleanup_orphan_session_boxes(&self, _expected_names: &HashSet<String>) -> usize {
         0
     }
@@ -303,6 +306,7 @@ enum SessionReadyState {
 
 #[derive(Debug)]
 struct TerminalSession {
+    volume_key: String,
     session_id: String,
     box_id: String,
     lease_expires_at: SystemTime,
@@ -507,8 +511,13 @@ impl TerminalSessionManager {
         let lease_target = add_duration(SystemTime::now(), lease_duration);
         let session_id = req.session_id.trim().to_owned();
 
+        let volume_key = if req.volume_id.is_empty() {
+            String::new()
+        } else {
+            terminal_session_id_hash(&req.volume_id)
+        };
         let claimed = self
-            .claim_session_for_exec(session_id, req.create_if_missing, lease_target)
+            .claim_session_for_exec(session_id, req.create_if_missing, lease_target, &volume_key)
             .await?;
 
         let box_id = if claimed.created {
@@ -517,6 +526,7 @@ impl TerminalSessionManager {
                 .backend
                 .create_session_box_for_session(
                     &claimed.session_id,
+                    &volume_key,
                     self.shutdown.clone(),
                     req.deadline_unix_ms,
                 )
@@ -1026,12 +1036,14 @@ impl TerminalSessionManager {
                         "terminal session is not recoverable".to_owned(),
                     ));
                 }
-                session.lease_expires_at = lease_expires_at;
-                return Ok(true);
+                if session.volume_key.is_empty() {
+                    session.lease_expires_at = lease_expires_at;
+                    return Ok(true);
+                }
             }
         }
 
-        let Some(box_id) = self.backend.recover_session_box(session_id).await? else {
+        let Some((box_id, volume_key)) = self.backend.recover_session_box(session_id).await? else {
             return Ok(false);
         };
 
@@ -1042,6 +1054,11 @@ impl TerminalSessionManager {
             ));
         }
         if let Some(session) = sessions.get_mut(session_id) {
+            if session.destroying || session.box_id != box_id || session.volume_key != volume_key {
+                return Err(TerminalOperationError::ExecutionFailed(
+                    "recovered Box or volume changed".into(),
+                ));
+            }
             session.lease_expires_at = lease_expires_at;
             return Ok(true);
         }
@@ -1052,6 +1069,7 @@ impl TerminalSessionManager {
             TerminalSession {
                 session_id: session_id.to_owned(),
                 box_id,
+                volume_key,
                 lease_expires_at,
                 inflight: 0,
                 destroying: false,
@@ -1123,6 +1141,7 @@ impl TerminalSessionManager {
                 _ = self.shutdown.cancelled() => break,
                 _ = tokio::time::sleep(TERMINAL_EXEC_JANITOR_INTERVAL) => {
                     self.cleanup_expired_sessions().await;
+                    self.backend.release_unused_volumes().await;
                 }
             }
         }
@@ -1154,6 +1173,7 @@ impl TerminalSessionManager {
         session_id: String,
         create_if_missing: bool,
         lease_target: SystemTime,
+        volume_key: &str,
     ) -> Result<ClaimedSession, TerminalOperationError> {
         let mut sessions = self.sessions.lock().await;
         if self.closed.load(Ordering::SeqCst) {
@@ -1166,11 +1186,19 @@ impl TerminalSessionManager {
                 &mut sessions,
                 Uuid::new_v4().to_string(),
                 lease_target,
+                volume_key,
             );
         }
 
         match sessions.get_mut(&session_id) {
             Some(session) if !session.destroying => {
+                if !volume_key.is_empty() && session.volume_key != volume_key {
+                    return Err(TerminalExecError {
+                        code: TERMINAL_EXEC_CODE_INVALID_PAYLOAD.into(),
+                        message: "session volume mismatch".into(),
+                    }
+                    .into());
+                }
                 if session.inflight >= self.session_max_inflight {
                     return Err(TerminalExecError {
                         code: TERMINAL_EXEC_CODE_SESSION_BUSY.to_owned(),
@@ -1203,7 +1231,7 @@ impl TerminalSessionManager {
                     }
                     .into());
                 }
-                self.insert_pending_session(&mut sessions, session_id, lease_target)
+                self.insert_pending_session(&mut sessions, session_id, lease_target, volume_key)
             }
         }
     }
@@ -1213,6 +1241,7 @@ impl TerminalSessionManager {
         sessions: &mut HashMap<String, TerminalSession>,
         session_id: String,
         lease_target: SystemTime,
+        volume_key: &str,
     ) -> Result<ClaimedSession, TerminalOperationError> {
         if self.max_active_sessions > 0
             && self.active_session_reservations.load(Ordering::SeqCst) >= self.max_active_sessions
@@ -1229,6 +1258,7 @@ impl TerminalSessionManager {
             session_id.clone(),
             TerminalSession {
                 session_id: session_id.clone(),
+                volume_key: volume_key.to_owned(),
                 box_id: String::new(),
                 lease_expires_at: lease_target,
                 inflight: 1,
@@ -1417,6 +1447,7 @@ impl TerminalSessionManager {
             TerminalSession {
                 session_id: session_id.to_owned(),
                 box_id: box_id.to_owned(),
+                volume_key: String::new(),
                 lease_expires_at,
                 inflight,
                 destroying: false,
@@ -1500,35 +1531,85 @@ impl TerminalBackend for BoxliteTerminalBackend {
         deadline_unix_ms: i64,
     ) -> Result<String, TerminalOperationError> {
         let name = format!("worker-boxlite-terminal-{}", Uuid::new_v4());
-        boxlite_runtime::create_terminal_session_box(&self.cfg, &name, shutdown, deadline_unix_ms)
-            .await
-            .map_err(|err| match err {
-                BoxliteCommandError::DeadlineExceeded => TerminalOperationError::DeadlineExceeded,
-                BoxliteCommandError::MissingBox => TerminalOperationError::ExecutionFailed(
-                    "terminalExec box disappeared during creation".to_owned(),
-                ),
-                BoxliteCommandError::ExecutionFailed(message) => {
-                    TerminalOperationError::ExecutionFailed(message)
-                }
-            })
+        boxlite_runtime::create_terminal_session_box(
+            &self.cfg,
+            &name,
+            None,
+            shutdown,
+            deadline_unix_ms,
+        )
+        .await
+        .map_err(|err| match err {
+            BoxliteCommandError::DeadlineExceeded => TerminalOperationError::DeadlineExceeded,
+            BoxliteCommandError::MissingBox => TerminalOperationError::ExecutionFailed(
+                "terminalExec box disappeared during creation".to_owned(),
+            ),
+            BoxliteCommandError::ExecutionFailed(message) => {
+                TerminalOperationError::ExecutionFailed(message)
+            }
+        })
     }
 
     async fn create_session_box_for_session(
         &self,
         session_id: &str,
+        volume_key: &str,
         shutdown: CancellationToken,
         deadline_unix_ms: i64,
     ) -> Result<String, TerminalOperationError> {
         let name = terminal_session_resource_name(session_id);
-        boxlite_runtime::create_terminal_session_box(&self.cfg, &name, shutdown, deadline_unix_ms)
+        if volume_key.is_empty() {
+            return boxlite_runtime::create_terminal_session_box(
+                &self.cfg,
+                &name,
+                None,
+                shutdown,
+                deadline_unix_ms,
+            )
             .await
-            .map_err(map_boxlite_terminal_error)
+            .map_err(map_boxlite_terminal_error);
+        }
+        let unavailable = || TerminalExecError {
+            code: "volume_unavailable".into(),
+            message: "persistent volume could not be acquired".into(),
+        };
+        if !crate::volume::enabled(&self.cfg) {
+            return Err(unavailable().into());
+        }
+        let attach = async {
+            let guard = crate::volume::LIFECYCLE.read().await;
+            let lease = crate::volume::attach(&self.cfg, &name, volume_key)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "persistent volume attach failed");
+                    unavailable()
+                })?;
+            Ok::<_, TerminalOperationError>((guard, lease))
+        };
+        let (_guard, lease) = tokio::select! {
+            _ = shutdown.cancelled() => return Err(TerminalOperationError::ExecutionFailed(TERMINAL_MANAGER_CLOSED_MESSAGE.into())),
+            result = async {
+                match boxlite_runtime::remaining_until_deadline(deadline_unix_ms) {
+                    Some(remaining) => tokio::time::timeout(remaining, attach).await.map_err(|_| TerminalOperationError::DeadlineExceeded)?,
+                    None => attach.await,
+                }
+            } => result?,
+        };
+        boxlite_runtime::create_terminal_session_box(
+            &self.cfg,
+            &lease.box_name(),
+            Some(&lease),
+            shutdown,
+            deadline_unix_ms,
+        )
+        .await
+        .map_err(map_boxlite_terminal_error)
     }
 
     async fn recover_session_box(
         &self,
         session_id: &str,
-    ) -> Result<Option<String>, TerminalOperationError> {
+    ) -> Result<Option<(String, String)>, TerminalOperationError> {
         boxlite_runtime::recover_terminal_session_box(
             &self.cfg,
             &terminal_session_resource_name(session_id),
@@ -1537,6 +1618,9 @@ impl TerminalBackend for BoxliteTerminalBackend {
         .map_err(map_boxlite_terminal_error)
     }
 
+    async fn release_unused_volumes(&self) {
+        boxlite_runtime::release_unused_volumes(&self.cfg).await;
+    }
     async fn cleanup_orphan_session_boxes(&self, expected_names: &HashSet<String>) -> usize {
         boxlite_runtime::cleanup_orphan_terminal_session_boxes(&self.cfg, expected_names).await
     }
@@ -1816,8 +1900,14 @@ mod tests {
         async fn recover_session_box(
             &self,
             session_id: &str,
-        ) -> Result<Option<String>, TerminalOperationError> {
-            Ok(self.boxes.lock().await.get(session_id).cloned())
+        ) -> Result<Option<(String, String)>, TerminalOperationError> {
+            Ok(self
+                .boxes
+                .lock()
+                .await
+                .get(session_id)
+                .cloned()
+                .map(|id| (id, String::new())))
         }
 
         async fn cleanup_orphan_session_boxes(&self, expected_names: &HashSet<String>) -> usize {
@@ -2556,6 +2646,113 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires KVM, privileged NBD mounts and a disposable S3 bucket"]
+    async fn persistent_volume_survives_box_replacement() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .try_init();
+        let cfg = Config::load();
+        assert!(crate::volume::enabled(&cfg));
+        let request = |session: &str, command: &str, volume: &str| {
+            let mut req = exec_req(session, command, true);
+            req.volume_id = volume.into();
+            req.deadline_unix_ms = 0;
+            req.lease_ttl_sec = None;
+            req
+        };
+        if let Ok(state) = std::env::var("BOXLITE_VOLUME_TEST_STATE") {
+            let manager = shared_terminal_session_manager(&cfg);
+            let scoped = std::env::var("BOXLITE_VOLUME_TEST_SCOPED_ID").unwrap();
+            let first = manager
+                .execute(request("", "pwd && echo persisted > marker", &scoped))
+                .await
+                .unwrap();
+            assert_eq!((first.exit_code, first.stdout.trim()), (0, "/workspace"));
+            std::fs::write(state, serde_json::to_vec(&first).unwrap()).unwrap();
+            manager.close_preserving().await;
+            return;
+        }
+        let name = Uuid::new_v4().to_string();
+        let scoped = format!("obx:integration:{name}");
+        crate::volume::command(&["provision", &cfg.volume_config_dir, "integration", &name])
+            .await
+            .unwrap();
+        let state = tempfile::NamedTempFile::new().unwrap();
+        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "persistent_volume_survives_box_replacement",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("BOXLITE_VOLUME_TEST_STATE", state.path())
+            .env("BOXLITE_VOLUME_TEST_SCOPED_ID", &scoped)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let first: TerminalExecRunResult =
+            serde_json::from_slice(&std::fs::read(state.path()).unwrap()).unwrap();
+        let manager = shared_terminal_session_manager(&cfg);
+        let contender = manager
+            .execute(request("", "true", &scoped))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(contender, TerminalOperationError::Terminal(e) if e.code()=="volume_unavailable")
+        );
+        let candidates = [TerminalSessionRecoveryCandidate {
+            session_id: first.session_id.clone(),
+            lease_expires_unix_ms: first.lease_expires_unix_ms,
+        }];
+        let recovered = manager.recover_sessions(&candidates).await;
+        assert_eq!(
+            recovered[0].status,
+            terminal_session_recovery_result::Status::Recovered as i32
+        );
+        assert_eq!(
+            manager
+                .execute(request(&first.session_id, "cat marker", ""))
+                .await
+                .unwrap()
+                .stdout
+                .trim(),
+            "persisted"
+        );
+        assert!(manager
+            .execute(request(&first.session_id, "true", "obx:other:test"))
+            .await
+            .is_err());
+
+        // The fixture uses a 64 MiB block device.
+        let full = manager.execute(request(&first.session_id,
+            "LC_ALL=C dd if=/dev/zero of=fill bs=1M count=65; result=$?; rm -f fill; exit $result", "")).await.unwrap();
+        assert_ne!(full.exit_code, 0);
+        assert!(full.stderr.contains("No space left on device"), "{full:?}");
+        manager.release_and_destroy_session(&first.session_id).await;
+        assert!(crate::volume::owned(&cfg).await.unwrap().is_empty());
+        let next = manager
+            .execute(request("", "pwd && cat marker", &scoped))
+            .await
+            .unwrap();
+        assert_ne!(first.session_id, next.session_id);
+        assert_eq!(
+            (next.exit_code, next.stdout.trim()),
+            (0, "/workspace\npersisted")
+        );
+        manager.release_and_destroy_session(&next.session_id).await;
+        assert!(crate::volume::owned(&cfg).await.unwrap().is_empty());
+        let missing = manager
+            .execute(request("", "true", &format!("{scoped}-missing")))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(missing, TerminalOperationError::Terminal(e) if e.code()=="volume_unavailable")
+        );
+        manager.close().await;
+    }
+
     #[tokio::test]
     async fn session_reuse_preserves_box_state() {
         let backend = StatefulShellBackend::new();
@@ -2563,6 +2760,7 @@ mod tests {
 
         let first = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "set-persist-value".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
@@ -2576,6 +2774,7 @@ mod tests {
 
         let second = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "get-persist-value".to_owned(),
                 session_id: first.session_id.clone(),
                 create_if_missing: false,
@@ -2596,6 +2795,7 @@ mod tests {
         let manager = manager_with_backend(backend, 1024);
         let created = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "seed".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
@@ -2629,6 +2829,7 @@ mod tests {
         let manager = manager_with_backend(backend, 1024 * 1024);
         let created = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "true".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
@@ -2699,6 +2900,7 @@ mod tests {
         let first = tokio::spawn(async move {
             manager_for_task
                 .execute(TerminalExecRequest {
+                    volume_id: String::new(),
                     command: "block-command".to_owned(),
                     session_id: String::new(),
                     create_if_missing: false,
@@ -2720,6 +2922,7 @@ mod tests {
 
         let err = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "any-command".to_owned(),
                 session_id,
                 create_if_missing: false,
@@ -2750,6 +2953,7 @@ mod tests {
 
         let err = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "timeout-command".to_owned(),
                 session_id: "timeout-session".to_owned(),
                 create_if_missing: true,
@@ -2774,6 +2978,7 @@ mod tests {
         let high = 120;
         let first = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "big-output".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
@@ -2790,6 +2995,7 @@ mod tests {
         let low = 60;
         let second = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "big-output".to_owned(),
                 session_id: first.session_id.clone(),
                 create_if_missing: false,
@@ -2810,6 +3016,7 @@ mod tests {
 
         let result = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "你好世界".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
@@ -3211,6 +3418,7 @@ mod tests {
 
         manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "seed".to_owned(),
                 session_id: "resource-timeout".to_owned(),
                 create_if_missing: true,
@@ -3254,6 +3462,7 @@ mod tests {
         let first = tokio::spawn(async move {
             manager_for_task
                 .execute(TerminalExecRequest {
+                    volume_id: String::new(),
                     command: "block-command".to_owned(),
                     session_id: "sess-shared".to_owned(),
                     create_if_missing: true,
@@ -3311,6 +3520,7 @@ mod tests {
         let exec_task = tokio::spawn(async move {
             exec_manager
                 .execute(TerminalExecRequest {
+                    volume_id: String::new(),
                     command: "block-command".to_owned(),
                     session_id: "sess-exec".to_owned(),
                     create_if_missing: true,
@@ -3405,6 +3615,7 @@ mod tests {
         for session_id in ["session-a", "session-b"] {
             manager
                 .execute(TerminalExecRequest {
+                    volume_id: String::new(),
                     command: "seed".to_owned(),
                     session_id: session_id.to_owned(),
                     create_if_missing: true,
@@ -3418,6 +3629,7 @@ mod tests {
 
         let err = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "overflow".to_owned(),
                 session_id: "session-c".to_owned(),
                 create_if_missing: true,
@@ -3440,6 +3652,7 @@ mod tests {
 
         let missing = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "missing".to_owned(),
                 session_id: "missing".to_owned(),
                 create_if_missing: false,
@@ -3457,6 +3670,7 @@ mod tests {
 
         let reused = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "reuse".to_owned(),
                 session_id: "session-a".to_owned(),
                 create_if_missing: false,
@@ -3503,6 +3717,7 @@ mod tests {
         for session_id in ["one", "two", "three"] {
             manager
                 .execute(TerminalExecRequest {
+                    volume_id: String::new(),
                     command: "seed".to_owned(),
                     session_id: session_id.to_owned(),
                     create_if_missing: true,
@@ -3542,6 +3757,7 @@ mod tests {
         let creator = tokio::spawn(async move {
             manager_for_task
                 .execute(TerminalExecRequest {
+                    volume_id: String::new(),
                     command: "create".to_owned(),
                     session_id: "creating".to_owned(),
                     create_if_missing: true,
@@ -3555,6 +3771,7 @@ mod tests {
 
         let err = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "overflow".to_owned(),
                 session_id: "second".to_owned(),
                 create_if_missing: true,
@@ -3580,6 +3797,7 @@ mod tests {
         backend.fail_next_create.store(true, Ordering::SeqCst);
         let failed = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "failed".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
@@ -3592,6 +3810,7 @@ mod tests {
 
         manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "replacement".to_owned(),
                 session_id: "replacement".to_owned(),
                 create_if_missing: true,
@@ -3627,6 +3846,7 @@ mod tests {
         let creator = tokio::spawn(async move {
             creator_manager
                 .execute(TerminalExecRequest {
+                    volume_id: String::new(),
                     command: "creator".to_owned(),
                     session_id: "waiter-deadline".to_owned(),
                     create_if_missing: true,
@@ -3639,6 +3859,7 @@ mod tests {
 
         let waiter_error = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "waiter".to_owned(),
                 session_id: "waiter-deadline".to_owned(),
                 create_if_missing: true,
@@ -3683,6 +3904,7 @@ mod tests {
         let creator = tokio::spawn(async move {
             creator_manager
                 .execute(TerminalExecRequest {
+                    volume_id: String::new(),
                     command: "creator".to_owned(),
                     session_id: "creation-deadline".to_owned(),
                     create_if_missing: true,
@@ -3697,6 +3919,7 @@ mod tests {
         let waiter = tokio::spawn(async move {
             waiter_manager
                 .execute(TerminalExecRequest {
+                    volume_id: String::new(),
                     command: "waiter".to_owned(),
                     session_id: "creation-deadline".to_owned(),
                     create_if_missing: true,
@@ -3754,6 +3977,7 @@ mod tests {
 
         manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "seed".to_owned(),
                 session_id: "expired".to_owned(),
                 create_if_missing: true,
@@ -3781,6 +4005,7 @@ mod tests {
 
         let err = manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "overflow".to_owned(),
                 session_id: "replacement".to_owned(),
                 create_if_missing: true,
@@ -3832,6 +4057,7 @@ mod tests {
 
         manager
             .execute(TerminalExecRequest {
+                volume_id: String::new(),
                 command: "seed".to_owned(),
                 session_id: "cancelled-cleanup".to_owned(),
                 create_if_missing: true,
@@ -3887,6 +4113,7 @@ mod tests {
         let creator = tokio::spawn(async move {
             manager_for_creator
                 .execute(TerminalExecRequest {
+                    volume_id: String::new(),
                     command: "create".to_owned(),
                     session_id: "creating-on-close".to_owned(),
                     create_if_missing: true,
@@ -3931,6 +4158,7 @@ mod tests {
         let creator = tokio::spawn(async move {
             manager_for_creator
                 .execute(TerminalExecRequest {
+                    volume_id: String::new(),
                     command: "create".to_owned(),
                     session_id: "stuck-creation".to_owned(),
                     create_if_missing: true,
@@ -4154,6 +4382,7 @@ mod tests {
 
     fn exec_req(session_id: &str, command: &str, create_if_missing: bool) -> TerminalExecRequest {
         TerminalExecRequest {
+            volume_id: String::new(),
             command: command.to_owned(),
             session_id: session_id.to_owned(),
             create_if_missing,

@@ -95,15 +95,7 @@ pub(crate) async fn run_python_exec(
 pub(crate) async fn create_terminal_session_box(
     cfg: &Config,
     box_name: &str,
-    shutdown: CancellationToken,
-    deadline_unix_ms: i64,
-) -> Result<String, BoxliteCommandError> {
-    create_terminal_session_box_once(cfg, box_name, shutdown, deadline_unix_ms).await
-}
-
-async fn create_terminal_session_box_once(
-    cfg: &Config,
-    box_name: &str,
+    lease: Option<&crate::volume::Lease>,
     shutdown: CancellationToken,
     deadline_unix_ms: i64,
 ) -> Result<String, BoxliteCommandError> {
@@ -117,7 +109,16 @@ async fn create_terminal_session_box_once(
     }
 
     let runtime = runtime(cfg)?;
-    let box_options = build_terminal_exec_box_options(cfg);
+    let mut box_options = build_terminal_exec_box_options(cfg);
+    if let Some(lease) = lease {
+        box_options
+            .volumes
+            .push(boxlite::runtime::options::VolumeSpec::bind_mount(
+                lease.mount(),
+                "/workspace",
+            ));
+        box_options.working_dir = Some("/workspace".into());
+    }
     let litebox = {
         let create = runtime.create(box_options, Some(box_name.trim().to_owned()));
         tokio::pin!(create);
@@ -191,14 +192,39 @@ async fn create_terminal_session_box_once(
 pub(crate) async fn recover_terminal_session_box(
     cfg: &Config,
     box_name: &str,
-) -> Result<Option<String>, BoxliteCommandError> {
+) -> Result<Option<(String, String)>, BoxliteCommandError> {
     let runtime = runtime(cfg)?;
-    let Some(litebox) = runtime
-        .get(box_name.trim())
+    let lookup = |e| BoxliteCommandError::ExecutionFailed(format!("terminal Box recovery: {e}"));
+    let (litebox, key) = if let Some(b) = runtime
+        .get(box_name)
         .await
-        .map_err(|err| BoxliteCommandError::ExecutionFailed(format!("lookup box failed: {err}")))?
-    else {
-        return Ok(None);
+        .map_err(|e| lookup(e.to_string()))?
+    {
+        (b, String::new())
+    } else {
+        let mut found = None;
+        for lease in crate::volume::owned(cfg).await.map_err(lookup)? {
+            if lease.session != box_name {
+                continue;
+            }
+            if let Some(b) = runtime
+                .get(&lease.box_name())
+                .await
+                .map_err(|e| lookup(e.to_string()))?
+            {
+                crate::volume::command(&["verify", &lease.id])
+                    .await
+                    .map_err(lookup)?;
+                if found.is_some() {
+                    return Err(lookup("multiple volume boxes for session".into()));
+                }
+                found = Some((b, lease.key));
+            }
+        }
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        found
     };
 
     let status = litebox
@@ -225,7 +251,7 @@ pub(crate) async fn recover_terminal_session_box(
 
     let box_id = litebox.id().as_str().to_owned();
     cache_terminal_session_box(litebox);
-    Ok(Some(box_id))
+    Ok(Some((box_id, key)))
 }
 
 pub(crate) async fn cleanup_orphan_terminal_session_boxes(
@@ -248,13 +274,47 @@ pub(crate) async fn cleanup_orphan_terminal_session_boxes(
         let Some(name) = info.name.as_deref() else {
             continue;
         };
-        if !is_onlyboxes_terminal_session_box_name(name) || expected_names.contains(name) {
+        let base = volume_box_name(name).map_or(name, |(base, _)| base);
+        if !is_onlyboxes_terminal_session_box_name(base) || expected_names.contains(base) {
             continue;
         }
         remove_box(cfg, info.id.as_str()).await;
         cleaned += 1;
     }
     cleaned
+}
+
+fn volume_box_name(name: &str) -> Option<(&str, &str)> {
+    let (base, id) = name.rsplit_once("-pv-")?;
+    uuid::Uuid::parse_str(id).ok()?;
+    is_onlyboxes_terminal_session_box_name(base).then_some((base, id))
+}
+
+pub(crate) async fn release_unused_volumes(cfg: &Config) {
+    if !crate::volume::enabled(cfg) {
+        return;
+    }
+    let _guard = crate::volume::LIFECYCLE.write().await;
+    let Ok(rt) = runtime(cfg) else {
+        return;
+    };
+    let leases = match crate::volume::owned(cfg).await {
+        Ok(leases) => leases,
+        Err(error) => {
+            tracing::warn!(%error, "volume lease discovery failed");
+            return;
+        }
+    };
+    for lease in leases {
+        if !is_onlyboxes_terminal_session_box_name(&lease.session) {
+            continue;
+        }
+        if matches!(rt.get(&lease.box_name()).await, Ok(None)) {
+            if let Err(error) = crate::volume::command(&["release", &lease.id]).await {
+                tracing::warn!(%error, lease = %lease.id, "volume release pending");
+            }
+        }
+    }
 }
 
 fn is_onlyboxes_terminal_session_box_name(name: &str) -> bool {
@@ -371,8 +431,27 @@ pub(crate) async fn remove_box(cfg: &Config, box_id: &str) {
         return;
     };
 
+    let mut volume_lease = None;
+    if crate::volume::enabled(cfg) {
+        if let Ok(Some(b)) = runtime.get(box_id).await {
+            if let Ok(info) = b.info().await {
+                if let Some((_, id)) = info.name.as_deref().and_then(volume_box_name) {
+                    volume_lease = Some(id.to_owned());
+                    if let Err(err) = b.stop().await {
+                        tracing::warn!(%box_id, %err, "volume Box shutdown failed");
+                    }
+                }
+            }
+        }
+    }
     match tokio::time::timeout(BOX_CLEANUP_TIMEOUT, runtime.remove(box_id, true)).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            if let Some(id) = volume_lease {
+                if let Err(error) = crate::volume::command(&["release", &id]).await {
+                    tracing::warn!(%error, lease = %id, "volume release pending");
+                }
+            }
+        }
         Ok(Err(err)) => {
             tracing::warn!(box_id = %box_id, error = %err, "boxlite box cleanup failed");
         }
@@ -743,6 +822,7 @@ mod tests {
             node_name: String::new(),
             executor_kind: "boxlite".to_owned(),
             labels: Default::default(),
+            volume_config_dir: String::new(),
             boxlite_home: String::new(),
             python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
             python_exec_memory_mib: 256,
@@ -800,6 +880,7 @@ mod tests {
             node_name: String::new(),
             executor_kind: "boxlite".to_owned(),
             labels: Default::default(),
+            volume_config_dir: String::new(),
             boxlite_home: String::new(),
             python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
             python_exec_memory_mib: 256,

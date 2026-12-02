@@ -5,12 +5,27 @@ mod config_source;
 mod logging;
 mod proto;
 mod runner;
+mod volume;
 
 use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() {
     let cfg = config::Config::load();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "volume") {
+        if args.len() != 4 || args[1] != "provision" {
+            eprintln!("usage: worker-boxlite volume provision ACCOUNT_ID VOLUME_ID");
+            std::process::exit(2);
+        }
+        if let Err(err) =
+            volume::command(&["provision", &cfg.volume_config_dir, &args[2], &args[3]]).await
+        {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     logging::configure(&cfg.log_level, &cfg.log_format, cfg.log_add_source);
     if let Some(path) = cfg.config_file.as_deref() {
         tracing::info!(config_file = %path, "config file loaded");

@@ -24,6 +24,9 @@ heartbeat_jitter_pct = 20
 # boxlite runtime home, empty means boxlite default.
 boxlite_home = ""
 
+# Linux persistent workspaces. Set to the absolute host storage configuration directory.
+volume_config_dir = ""
+
 # pythonExec capability.
 python_exec_boxlite_image = "ghcr.io/astral-sh/uv:python3.12-bookworm-slim"
 python_exec_memory_mib = 256

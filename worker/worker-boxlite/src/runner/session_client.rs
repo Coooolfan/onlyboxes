@@ -646,6 +646,7 @@ mod tests {
             node_name: "worker-boxlite-test".to_owned(),
             executor_kind: "boxlite".to_owned(),
             labels: BTreeMap::new(),
+            volume_config_dir: String::new(),
             boxlite_home: std::env::temp_dir()
                 .join(format!(
                     "onlyboxes-worker-boxlite-session-client-tests-{}",

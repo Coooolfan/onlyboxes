@@ -8,13 +8,13 @@ export const meta = {
 
 # Persistent Storage
 
-Mount a persistent volume when a project needs to keep source files, dependencies, or build artifacts after its sandbox closes. The terminal starts in `/workspace`. Once the old session ends and its Worker releases the volume, a new session can open those files even if Console schedules it on another Docker Worker.
+Mount a persistent volume when a project needs to keep source files, dependencies, or build artifacts after its sandbox closes. The terminal starts in `/workspace`. Once the old session ends and its Worker releases the volume, a new session can open those files even if Console schedules it on another storage-enabled Worker.
 
-## 1. Configure the Docker Workers
+## 1. Configure the Workers
 
-Deploy the Linux amd64 or arm64 `worker-docker` executable on each Docker host. The binary includes the S3 storage tools and extracts them on first use. Prepare an S3-compatible bucket, enable kernel NBD devices and run the Worker with permission to mount filesystems. Docker must see the mounted directory at the same host path.
+Deploy `worker-docker` or `worker-boxlite` on a Linux amd64 or arm64 host. The binary includes the S3 storage tools and extracts them on first use. Prepare an S3-compatible bucket, enable kernel NBD devices and run the Worker with permission to mount filesystems. For Docker, the daemon must see the mount at the same host path. For BoxLite, the host needs KVM and the BoxLite jailer must be able to reach its runtime and home directories.
 
-Set `WORKER_VOLUME_CONFIG_DIR` in the Worker configuration to an absolute directory on the Docker host, such as `/etc/onlyboxes/volume`. Set its permissions to `0700` and create a file for each setting below. Use the same bucket and volume settings on all participating hosts.
+Set `WORKER_VOLUME_CONFIG_DIR` in the Worker configuration to an absolute directory on the Worker host, such as `/etc/onlyboxes/volume`. Set its permissions to `0700` and create a file for each setting below. Use the same bucket and volume settings on all participating hosts.
 
 | File | Contents |
 | --- | --- |
@@ -34,6 +34,8 @@ In the operator shell, set the same configuration directory. Set `ACCOUNT_ID` to
 export WORKER_VOLUME_CONFIG_DIR=/etc/onlyboxes/volume
 worker-docker volume provision "$ACCOUNT_ID" project
 ```
+
+On a BoxLite host, run `worker-boxlite volume provision "$ACCOUNT_ID" project`. Both commands use the same volume format.
 
 Provisioning creates an ext4 filesystem with the capacity specified in `size`. Run `df -h /workspace` inside the sandbox to check available space. The operator sets capacity at deployment. The execution API does not expose per-volume quotas, account-wide quotas, or resizing.
 

@@ -18,6 +18,7 @@ Build and runtime prerequisites:
 - the crate depends on crates.io `boxlite 0.10.0` with `gvproxy` enabled.
 - `protoc >= 3.12` must be on `PATH`: the `boxlite-shared` build script invokes `protoc` directly and does not honour the `PROTOC` environment variable, so the vendored `protoc-bin-vendored` used for this crate's own protobuf codegen does not satisfy it.
 - a local clone of Boxlite is optional and only useful for upstream source reading or local debugging; it is not required to build `worker-boxlite`.
+- building a Linux binary also requires Go 1.24 or later to compile the embedded volume supervisor.
 - terminal images must contain `/bin/sh` and `python`.
 
 Configuration sources:
@@ -94,6 +95,21 @@ Capability behavior:
   - `file_not_found`
   - `path_is_directory`
   - `file_too_large`
+
+## Persistent terminal workspaces
+
+On Linux amd64 and arm64, configure `WORKER_VOLUME_CONFIG_DIR` to enable the `persistentVolume` capability. The host needs KVM, free NBD devices, and privileges to mount ext4. Place the BoxLite home and runtime in directories traversable by the BoxLite jailer, for example a service-owned tree under `/var/lib`. Keep the volume configuration directory private (0700) and its `access` file mode 0600. Use the same S3 endpoint, bucket, logical capacity, and signing settings on participating Workers. [Storage configuration files](../worker-docker/docs/persistent-volumes.md)
+
+```sh
+export WORKER_VOLUME_CONFIG_DIR=/etc/onlyboxes/volume
+worker-boxlite volume provision "$ACCOUNT_ID" project
+```
+
+Pass `{"volume_id":"project","command":"pwd && echo ready > state.txt"}` to the terminal API. The microVM starts in `/workspace`. Its filesystem uses the same account-scoped S3 block format as the Linux Docker Worker. Once the previous session ends and its Worker releases the volume, a new session can read `state.txt`. Serialize new session creation for a volume across Workers. After a disconnect, confirm the previous writer has released the volume before handoff.
+
+Keep the Worker identity and BoxLite home stable across restarts. The Worker verifies the existing supervisor and mount when recovering a persistent Box. Configure the service manager to preserve detached Boxes and storage supervisors across Worker process restarts. On systemd use `KillMode=process` and drain active volumes before shutting down the host.
+
+To run the KVM storage integration test, use an isolated Worker identity, a dedicated BoxLite home, and a disposable S3 bucket configured with `size=64M`. Run `cargo test persistent_volume_survives_box_replacement -- --ignored --nocapture` with the same mount privileges as the Worker. The test creates an account-scoped volume in that bucket.
 
 Defaults:
 - Console target: `127.0.0.1:50051`

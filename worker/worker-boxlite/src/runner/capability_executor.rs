@@ -38,6 +38,8 @@ struct PythonExecResult {
 
 #[derive(Debug, Deserialize)]
 struct TerminalExecPayload {
+    #[serde(default)]
+    volume_id: String,
     command: String,
     #[serde(default)]
     session_id: String,
@@ -278,6 +280,7 @@ where
             cfg,
             TerminalExecRequest {
                 command: decoded.command,
+                volume_id: decoded.volume_id,
                 session_id: decoded.session_id,
                 create_if_missing: decoded.create_if_missing,
                 lease_ttl_sec: decoded.lease_ttl_sec,
@@ -816,6 +819,7 @@ mod tests {
             node_name: String::new(),
             executor_kind: "boxlite".to_owned(),
             labels: Default::default(),
+            volume_config_dir: String::new(),
             boxlite_home: String::new(),
             python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
             python_exec_memory_mib: 256,
