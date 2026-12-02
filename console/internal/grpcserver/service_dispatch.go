@@ -32,6 +32,7 @@ type dispatchOptions struct {
 }
 
 type sessionPickOptions struct {
+	requiresVolume        bool
 	terminalSessionIntent terminalSessionIntent
 	excludedNodeIDs       map[string]struct{}
 	taskID                string
@@ -144,6 +145,15 @@ func (s *RegistryService) dispatchCommand(
 		excludedNodeIDs:       attemptedNodeIDs,
 		taskID:                options.taskID,
 		targetNodeID:          options.targetNodeID,
+	}
+	if capability == taskCapabilityTerminalExec {
+		var volume struct {
+			VolumeID string `json:"volume_id"`
+		}
+		if err := json.Unmarshal(payloadJSON, &volume); err != nil {
+			return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid terminalExec payload")
+		}
+		pickOptions.requiresVolume = volume.VolumeID != ""
 	}
 	var lastCapacityOutcome *commandOutcome
 
@@ -359,6 +369,8 @@ func (s *RegistryService) dispatchCommandAttempt(
 			} else if err := s.clearTerminalSessionRoute(terminalSessionID, session.nodeID); err != nil {
 				return dispatchAttemptResult{}, status.Errorf(codes.Internal, "delete terminal session route: %v", err)
 			}
+		case isCommandErrorCode(outcome.err, "volume_unavailable") && terminalRouteReservationID != 0:
+			rollbackTerminalRouteReservation()
 		case isSessionCapacityCommandError(outcome.err):
 			releaseResult := rollbackTerminalRouteReservation()
 			return dispatchAttemptResult{
@@ -382,7 +394,7 @@ func (s *RegistryService) pickSessionForDispatch(
 	options sessionPickOptions,
 ) (*activeSession, uint64, error) {
 	if targetNodeID := strings.TrimSpace(options.targetNodeID); targetNodeID != "" {
-		session, err := s.pickSessionForNodeAndCapability(targetNodeID, capability)
+		session, err := s.pickSessionForNodeAndCapabilityWithOptions(targetNodeID, capability, options)
 		if errors.Is(err, ErrNoCapabilityWorker) {
 			if targetErr := s.checkTargetCapabilityAvailability(targetNodeID, capability); targetErr != nil {
 				return nil, 0, targetErr
@@ -415,7 +427,7 @@ func (s *RegistryService) pickSessionForDispatch(
 		return nil, 0, errTerminalSessionRetryRouteConflict
 	}
 
-	session, err := s.pickSessionForNodeAndCapability(nodeID, capability)
+	session, err := s.pickSessionForNodeAndCapabilityWithOptions(nodeID, capability, options)
 	if err == nil {
 		return session, reservationID, nil
 	}
@@ -457,7 +469,7 @@ func (s *RegistryService) tryReserveAndPickTerminalSession(
 			return nil, 0, errTerminalSessionRetryRouteConflict
 		}
 
-		session, err = s.pickSessionForNodeAndCapability(resolvedNodeID, capability)
+		session, err = s.pickSessionForNodeAndCapabilityWithOptions(resolvedNodeID, capability, options)
 		if err == nil {
 			return session, reservationID, nil
 		}
@@ -480,14 +492,18 @@ func isNodeExcluded(nodeID string, excludedNodeIDs map[string]struct{}) bool {
 	return excluded
 }
 
-func (s *RegistryService) pickSessionForNodeAndCapability(nodeID string, capability string) (*activeSession, error) {
+func (s *RegistryService) pickSessionForNodeAndCapability(nodeID, capability string) (*activeSession, error) {
+	return s.pickSessionForNodeAndCapabilityWithOptions(nodeID, capability, sessionPickOptions{})
+}
+
+func (s *RegistryService) pickSessionForNodeAndCapabilityWithOptions(nodeID string, capability string, options sessionPickOptions) (*activeSession, error) {
 	normalizedNodeID := strings.TrimSpace(nodeID)
 	if normalizedNodeID == "" {
 		return nil, ErrNoCapabilityWorker
 	}
 
 	session := s.getSession(normalizedNodeID)
-	if session == nil || !session.isReady() || !session.hasCapability(capability) {
+	if session == nil || !session.isReady() || !session.hasCapability(capability) || (options.requiresVolume && !session.hasCapability("persistentvolume")) {
 		return nil, ErrNoCapabilityWorker
 	}
 
@@ -532,7 +548,7 @@ func (s *RegistryService) pickSessionForCapability(
 			continue
 		}
 		session := s.getSession(nodeID)
-		if session == nil || !session.isReady() || !session.hasCapability(capability) {
+		if session == nil || !session.isReady() || !session.hasCapability(capability) || (options.requiresVolume && !session.hasCapability("persistentvolume")) {
 			continue
 		}
 		hasSession = true

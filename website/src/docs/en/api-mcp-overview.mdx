@@ -955,6 +955,7 @@ Executes a shell command inside a persistent terminal session, supporting state 
 |-------|------|----------|-------------|
 | `command` | string | Yes | Trimmed non-empty |
 | `session_id` | string | No | Existing session ID; omit to auto-create a new session |
+| `volume_id` | string | No | Account-scoped volume to mount at `/workspace` when creating a session. [Persistent Storage](/en/docs/persistent-storage) |
 | `create_if_missing` | bool | No | Auto-create if `session_id` not found, default `false` |
 | `lease_ttl_sec` | int | No | Session lease duration in seconds; clamped to worker's configured `[min, max]` range (default min/default: `60`, default max: `1800`) |
 | `timeout_ms` | int | No | `1..600000`, default `60000` |
@@ -1150,6 +1151,7 @@ Capability-specific routing is identical to MCP and the dedicated command endpoi
 
 - `computerUse` reads `input.worker_id`; when omitted, the task completes locally with `result.worker_list` and no Worker dispatch.
 - `readImage` uses `input.session_id="CU:<worker_id>"` to target a caller-owned Worker System. Other values are sandbox terminal session IDs.
+- A `terminalExec` task accepts the volume name in `input.volume_id`.
 - `terminalExec` rejects `create_if_missing=true` when `input.session_id` starts with the reserved Computer Use prefix.
 
 > `CU:` is the default, case-sensitive Computer Use session ID prefix. It can be changed with the `CONSOLE_COMPUTER_USE_SESSION_ID_PREFIX` environment variable or the `computer_use_session_id_prefix` TOML setting; the example above uses the default. Console uses the same setting to interpret session IDs in the task API, MCP `readImage`/`exportFile`, and `terminalExec`.

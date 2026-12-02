@@ -50,11 +50,13 @@ const (
 type terminalExecPayload struct {
 	Command         string `json:"command"`
 	SessionID       string `json:"session_id,omitempty"`
+	VolumeID        string `json:"volume_id,omitempty"`
 	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 }
 
 type terminalExecRequest struct {
+	VolumeID        string
 	Command         string
 	SessionID       string
 	CreateIfMissing bool
@@ -109,13 +111,15 @@ func newTerminalExecError(code string, message string) *terminalExecError {
 }
 
 type terminalSession struct {
-	sessionID      string
-	containerName  string
-	containerIP    string
-	leaseExpiresAt time.Time
-	leaseTimer     *time.Timer
-	proxyCtx       context.Context
-	proxyCancel    context.CancelFunc
+	volumeKey, volumeLease string
+	retryRelease           bool
+	sessionID              string
+	containerName          string
+	containerIP            string
+	leaseExpiresAt         time.Time
+	leaseTimer             *time.Timer
+	proxyCtx               context.Context
+	proxyCancel            context.CancelFunc
 
 	// inflight counts commands currently executing against this session and
 	// controls deferred cleanup for non-lease failures.
@@ -132,16 +136,17 @@ type terminalSession struct {
 }
 
 type terminalSessionManagerConfig struct {
-	LeaseMinSec      int
-	LeaseMaxSec      int
-	LeaseDefaultSec  int
-	OutputLimitBytes int
-	ExportMaxBytes   int
-	DockerImage      string
-	MemoryLimit      string
-	CPULimit         string
-	PidsLimit        int
-	DockerNetwork    string
+	WorkerID, VolumeConfigDir string
+	LeaseMinSec               int
+	LeaseMaxSec               int
+	LeaseDefaultSec           int
+	OutputLimitBytes          int
+	ExportMaxBytes            int
+	DockerImage               string
+	MemoryLimit               string
+	CPULimit                  string
+	PidsLimit                 int
+	DockerNetwork             string
 	// SessionMaxInflight caps concurrent commands per session. Defaults to 1,
 	// which preserves the original strictly serial behaviour.
 	SessionMaxInflight int
@@ -154,8 +159,11 @@ type terminalSessionManagerConfig struct {
 }
 
 type terminalSessionManager struct {
-	mu       sync.Mutex
-	sessions map[string]*terminalSession
+	workerID, volumeConfigDir string
+	mu                        sync.Mutex
+	sessions                  map[string]*terminalSession
+	retiringVolumes           map[string]*terminalSession
+	orphanLeases              map[string]struct{}
 
 	leaseMinSec               int
 	leaseMaxSec               int
@@ -249,6 +257,8 @@ func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessio
 	}
 
 	manager := &terminalSessionManager{
+		workerID:           cfg.WorkerID,
+		volumeConfigDir:    cfg.VolumeConfigDir,
 		sessions:           make(map[string]*terminalSession),
 		leaseMinSec:        leaseMinSec,
 		leaseMaxSec:        leaseMaxSec,
@@ -266,6 +276,8 @@ func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessio
 		stopCh:             make(chan struct{}),
 		doneCh:             make(chan struct{}),
 	}
+	manager.retiringVolumes = make(map[string]*terminalSession)
+	manager.orphanLeases = make(map[string]struct{})
 	go manager.janitorLoop()
 	return manager
 }
@@ -323,7 +335,7 @@ func (m *terminalSessionManager) Execute(ctx context.Context, req terminalExecRe
 
 	leaseTarget := time.Now().Add(leaseDuration)
 
-	session, created, err := m.claimSession(strings.TrimSpace(req.SessionID), leaseTarget, req.CreateIfMissing)
+	session, created, err := m.claimSession(strings.TrimSpace(req.SessionID), leaseTarget, req.CreateIfMissing, req.VolumeID)
 	if err != nil {
 		return terminalExecRunResult{}, err
 	}
@@ -415,15 +427,31 @@ func (m *terminalSessionManager) resolveLeaseDuration(leaseTTLSec *int) (time.Du
 	return time.Duration(leaseSec) * time.Second, nil
 }
 
-func (m *terminalSessionManager) createAndStartContainer(ctx context.Context, containerName string) (string, error) {
-	createResult := runDockerCommand(ctx, terminalExecDockerCreateArgsWithNetwork(
+func (m *terminalSessionManager) createAndStartContainer(ctx context.Context, session *terminalSession) (string, error) {
+	containerName := session.containerName
+	args := terminalExecDockerCreateArgsWithNetwork(
 		containerName,
 		m.dockerImage,
 		m.memoryLimit,
 		m.cpuLimit,
 		m.pidsLimit,
 		m.dockerNetwork,
-	)...)
+	)
+	if session.volumeKey != "" {
+		path, err := m.acquireVolume(ctx, session)
+		if err != nil {
+			logging.Warnf("volume acquisition failed: key=%s err=%v", session.volumeKey, err)
+			return "", newTerminalExecError("volume_unavailable", "persistent volume could not be acquired")
+		}
+		args = append([]string{
+			"create",
+			"--label", volumeKeyLabel + "=" + session.volumeKey,
+			"--label", volumeLeaseLabel + "=" + session.volumeLease,
+			"--mount", "type=bind,source=" + path + ",target=/workspace",
+			"--workdir", "/workspace",
+		}, args[1:]...)
+	}
+	createResult := runDockerCommand(ctx, args...)
 	if createResult.Err != nil {
 		return "", fmt.Errorf("docker create failed: %w", createResult.Err)
 	}
@@ -462,6 +490,7 @@ func (m *terminalSessionManager) janitorLoop() {
 			return
 		case <-ticker.C:
 			m.cleanupExpiredSessions()
+			m.retryOrphanVolumeLeases()
 		}
 	}
 }
@@ -471,7 +500,14 @@ func (m *terminalSessionManager) cleanupExpiredSessions() {
 	expired := make([]*terminalSession, 0)
 
 	m.mu.Lock()
-	for sessionID, session := range m.sessions {
+	for _, session := range m.retiringVolumes {
+		if session.retryRelease {
+			session.retryRelease = false
+			expired = append(expired, session)
+			m.cleanupWG.Add(1)
+		}
+	}
+	for _, session := range m.sessions {
 		if session == nil || session.destroying {
 			continue
 		}
@@ -485,7 +521,7 @@ func (m *terminalSessionManager) cleanupExpiredSessions() {
 		}
 		expired = append(expired, session)
 		m.cleanupWG.Add(1)
-		delete(m.sessions, sessionID)
+		m.retireSessionLocked(session)
 	}
 	m.mu.Unlock()
 
@@ -516,7 +552,7 @@ func (m *terminalSessionManager) expireSessionLease(session *terminalSession) {
 	if session.proxyCancel != nil {
 		session.proxyCancel()
 	}
-	delete(m.sessions, session.sessionID)
+	m.retireSessionLocked(session)
 	m.cleanupWG.Add(1)
 	m.mu.Unlock()
 
@@ -597,7 +633,7 @@ func (m *terminalSessionManager) ResolveProxyTarget(ctx context.Context, session
 		if session.proxyCancel != nil {
 			session.proxyCancel()
 		}
-		delete(m.sessions, sessionID)
+		m.retireSessionLocked(session)
 		m.cleanupWG.Add(1)
 		expired = session
 		m.mu.Unlock()
@@ -652,7 +688,7 @@ func terminalExecDockerInspectIPArgs(containerName string, dockerNetwork string)
 func (m *terminalSessionManager) claimSession(
 	sessionID string,
 	leaseTarget time.Time,
-	createIfMissing bool,
+	createIfMissing bool, volumeID string,
 ) (*terminalSession, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -661,13 +697,23 @@ func (m *terminalSessionManager) claimSession(
 		return nil, false, newTerminalExecError("execution_failed", terminalExecNotReadyMessage)
 	}
 
+	key := ""
+	if volumeID != "" {
+		key = terminalSessionIDHash(volumeID)
+	}
 	if sessionID == "" {
-		session, err := m.newSessionLocked(uuid.NewString(), leaseTarget)
-		return session, true, err
+		sessionID = uuid.NewString()
+		createIfMissing = true
 	}
 
+	if m.retiringVolumes[sessionID] != nil {
+		return nil, false, newTerminalExecError(terminalExecCodeSessionBusy, "volume release pending")
+	}
 	existing, ok := m.sessions[sessionID]
 	if ok && existing != nil && !existing.destroying {
+		if key != "" && existing.volumeKey != key {
+			return nil, false, newTerminalExecError(terminalExecCodeInvalidPayload, "session volume mismatch")
+		}
 		if existing.inflight >= m.sessionMaxInflight {
 			return nil, false, newTerminalExecError(terminalExecCodeSessionBusy, terminalExecBusyMessage)
 		}
@@ -686,6 +732,9 @@ func (m *terminalSessionManager) claimSession(
 	}
 
 	session, err := m.newSessionLocked(sessionID, leaseTarget)
+	if session != nil {
+		session.volumeKey = key
+	}
 	return session, true, err
 }
 
@@ -723,7 +772,7 @@ func (m *terminalSessionManager) newSessionLocked(sessionID string, leaseTarget 
 func (m *terminalSessionManager) awaitSessionReady(ctx context.Context, session *terminalSession, created bool) error {
 	if created {
 		defer m.createWG.Done()
-		containerIP, err := m.createAndStartContainer(ctx, session.containerName)
+		containerIP, err := m.createAndStartContainer(ctx, session)
 		session.containerIP = containerIP
 		session.initErr = err
 		close(session.ready)
@@ -765,7 +814,7 @@ func (m *terminalSessionManager) cleanupInactiveCreatedSession(session *terminal
 	current, owned := m.sessions[session.sessionID]
 	owned = owned && current == session
 	if owned {
-		delete(m.sessions, session.sessionID)
+		m.retireSessionLocked(session)
 		session.destroying = true
 		m.stopSessionLeaseTimerLocked(session)
 		if session.proxyCancel != nil {
@@ -779,7 +828,9 @@ func (m *terminalSessionManager) cleanupInactiveCreatedSession(session *terminal
 		return
 	}
 	// An expiry cleanup may have run before docker create completed.
-	m.forceRemoveContainer(session.containerName)
+	if session.volumeKey == "" {
+		m.forceRemoveContainer(session.containerName)
+	}
 }
 
 func (m *terminalSessionManager) sessionIsActive(session *terminalSession) bool {
@@ -814,7 +865,7 @@ func (m *terminalSessionManager) releaseSession(sessionID string) (time.Time, bo
 	leaseExpiresAt := session.leaseExpiresAt
 	var retired *terminalSession
 	if session.destroying && session.inflight == 0 {
-		delete(m.sessions, sessionID)
+		m.retireSessionLocked(session)
 		m.cleanupWG.Add(1)
 		retired = session
 	}
@@ -851,7 +902,7 @@ func (m *terminalSessionManager) releaseAndDestroySession(sessionID string) {
 	}
 	var retired *terminalSession
 	if session.inflight == 0 {
-		delete(m.sessions, sessionID)
+		m.retireSessionLocked(session)
 		m.cleanupWG.Add(1)
 		retired = session
 	}
@@ -859,6 +910,13 @@ func (m *terminalSessionManager) releaseAndDestroySession(sessionID string) {
 
 	if retired != nil {
 		m.cleanupTrackedSession(retired)
+	}
+}
+
+func (m *terminalSessionManager) retireSessionLocked(session *terminalSession) {
+	delete(m.sessions, session.sessionID)
+	if session.volumeKey != "" {
+		m.retiringVolumes[session.sessionID] = session
 	}
 }
 
@@ -874,7 +932,23 @@ func (m *terminalSessionManager) cleanupSession(session *terminalSession) {
 	if session.proxyCancel != nil {
 		session.proxyCancel()
 	}
-	m.forceRemoveContainer(session.containerName)
+	if session.volumeKey != "" {
+		<-session.ready
+	}
+	removed := m.forceRemoveContainer(session.containerName)
+	if session.volumeLease != "" {
+		if !removed {
+			m.markVolumeReleasePending(session)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if err := releaseVolume(ctx, session.volumeLease); err != nil {
+			m.markVolumeReleasePending(session)
+			logging.Warnf("persistent volume release pending: lease=%s err=%v", session.volumeLease, err)
+			return
+		}
+	}
 	m.releaseCapacityReservation(session)
 }
 
@@ -888,16 +962,17 @@ func (m *terminalSessionManager) releaseCapacityReservation(session *terminalSes
 	if !session.capacityReserved {
 		return
 	}
+	delete(m.retiringVolumes, session.sessionID)
 	session.capacityReserved = false
 	if m.activeSessionReservations > 0 {
 		m.activeSessionReservations--
 	}
 }
 
-func (m *terminalSessionManager) forceRemoveContainer(containerName string) {
+func (m *terminalSessionManager) forceRemoveContainer(containerName string) bool {
 	containerName = strings.TrimSpace(containerName)
 	if containerName == "" {
-		return
+		return false
 	}
 
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), terminalExecCleanupTimeout)
@@ -906,7 +981,7 @@ func (m *terminalSessionManager) forceRemoveContainer(containerName string) {
 	result := runDockerCommand(cleanupCtx, pythonExecDockerRemoveArgs(containerName)...)
 	if result.Err != nil {
 		logging.Warnf("terminalExec cleanup failed: container=%s err=%v", containerName, result.Err)
-		return
+		return false
 	}
 	if result.ExitCode != 0 && !isNoSuchContainerMessage(result.Stderr) {
 		logging.Warnf(
@@ -914,7 +989,9 @@ func (m *terminalSessionManager) forceRemoveContainer(containerName string) {
 			containerName,
 			dockerCommandFailureMessage("exit code", result.ExitCode, result.Stderr),
 		)
+		return false
 	}
+	return true
 }
 
 func terminalExecDockerCreateArgs(containerName string, dockerImage string, memoryLimit string, cpuLimit string, pidsLimit int) []string {

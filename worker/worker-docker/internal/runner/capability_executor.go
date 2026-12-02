@@ -220,6 +220,7 @@ func buildTerminalExecCommandResult(baseCtx context.Context, commandID string, d
 	execResult, err := runTerminalExec(commandCtx, terminalExecRequest{
 		Command:         decoded.Command,
 		SessionID:       decoded.SessionID,
+		VolumeID:        decoded.VolumeID,
 		CreateIfMissing: decoded.CreateIfMissing,
 		LeaseTTLSec:     decoded.LeaseTTLSec,
 	})

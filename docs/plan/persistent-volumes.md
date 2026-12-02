@@ -80,8 +80,20 @@ Worker 以独立进程运行 nbdkit 和 s3backer，通过本机 Unix socket 把�
 
 一个数据对象对应一个块位置。覆盖写会更新该位置的对象，全零块可以删除对象并按零读取。S3 Versioning 即使开启，也只记录各对象自己的历史版本。一次卷同步将脏块写回，没有产生把各块版本绑定在一起的卷级快照。按同步点恢复或时间旅行需要单独的快照机制。 [s3backer 对象布局](https://github.com/archiecobbs/s3backer#readme) · [S3 Versioning](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html)
 
-## 结论
+## worker-docker 集成验收
 
-**首版可以进入 Linux `worker-docker` 的集成验证。** OSS 内网的同次挂载构建接近 ECS 本地盘，正常跨主机交接和宿主机到容器的读写已经通过。需要重点验收安装后的同步和新 Worker 的首次读取，这两个阶段对链路延迟最敏感。
+两台本机 OrbStack Debian Linux 节点各运行独立的 Docker daemon 和 Worker，共用 Console 与 Silo 的 S3 兼容桶。通过 `POST /api/v1/commands/terminal` 创建沙盒后，重发相同的 `request_id` 返回原会话和原结果，写入只执行一次。未置备的卷和已被另一台 Worker 挂载的卷均在创建沙盒前被拒绝。
 
-首版验收以两台同地域 Linux Worker 为目标，覆盖卷获取失败时拒绝创建沙盒、空闲销毁后的正常释放、另一台 Worker 挂回、重复请求以及同步失败时保留占用。指标分别记录挂载、同步、重挂冷读和对象请求耗时。异常接管、卷级快照、NFS 和 BoxLite 的 OSS 链路留待独立验证。
+租约到期后，Worker 删除沙盒、同步 ext4、卸载并断开 NBD。注入同步失败时，两台 Worker 上的新沙盒请求均被拒绝。恢复同步后，清理重试成功，另一台 Worker 读回了文件、权限、软链接和硬链接。将卷再交回后，重命名和删除也得到保留。原沙盒的 `/tmp` 文件随沙盒销毁。
+
+下表为同一份 web 项目和 npm 锁文件的一轮测量。沙盒使用 1 GiB 内存、1 CPU，卷容量为 1 GiB，块大小为 64 KiB，s3backer 块缓存为 64 MiB。
+
+| 阶段 | 耗时 |
+| --- | ---: |
+| 下载缓存已预热的离线 npm install，308 个包 | 2.368 s |
+| 安装返回后额外执行 sync -f | 5.921 s |
+| 同次挂载 npm run build | 8.501 s |
+| 另一台 Worker 获取并挂载该卷 | 0.308 s |
+| 重挂后首次 npm run build | 9.887 s |
+
+重挂到首次构建结束期间，s3backer 记录了 1,647 次 GET 和 9 次 PUT，平均耗时分别为 10 ms 和 28 ms。以上 Worker 编排数据来自本机 Silo。前文的 OSS 内网数据来自存储链路实验。异常接管、卷级快照、NFS 和 BoxLite 的 OSS 链路仍属独立验证范围。 [部署与卷置备](../../worker/worker-docker/docs/persistent-volumes.md)

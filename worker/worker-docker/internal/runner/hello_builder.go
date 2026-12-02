@@ -73,5 +73,8 @@ func buildHello(cfg config.Config) (*registryv1.ConnectHello, error) {
 			},
 		},
 	}
+	if cfg.VolumeConfigDir != "" {
+		hello.Capabilities = append(hello.Capabilities, &registryv1.CapabilityDeclaration{Name: "persistentVolume", MaxInflight: 1})
+	}
 	return hello, nil
 }

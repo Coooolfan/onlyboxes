@@ -8,6 +8,7 @@ import (
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
+	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/volume"
 )
 
 const (
@@ -73,6 +74,7 @@ func (m *terminalSessionManager) Recover(
 	}
 
 	discovered, orphanCleaned := m.cleanupOrphanContainers(ctx, expectedNames)
+	m.releaseOrphanVolumeLeases(ctx, expectedNames)
 	logging.Infof(
 		"terminal recovery completed: executor_kind=docker discovered=%d candidate=%d recovered=%d missing=%d invalid=%d orphan_cleaned=%d duration_ms=%d recovery_failures=%d",
 		discovered, len(results), recoveredCount, missingCount, invalidCount, orphanCleaned,
@@ -163,6 +165,15 @@ func (m *terminalSessionManager) recoverOneAttempt(
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
 
+	if key := labels[volumeKeyLabel]; key != "" {
+		helper := labels[volumeLeaseLabel]
+		if helper == "" {
+			return registryv1.TerminalSessionRecoveryResult_INVALID, false
+		}
+		if err := volume.Request(ctx, helper, "verify"); err != nil {
+			return registryv1.TerminalSessionRecoveryResult_INVALID, true
+		}
+	}
 	switch strings.TrimSpace(strings.ToLower(parts[1])) {
 	case "running":
 	case "created", "exited", "stopped":
@@ -202,6 +213,7 @@ func (m *terminalSessionManager) recoverOneAttempt(
 		return registryv1.TerminalSessionRecoveryResult_RECOVERED, false
 	}
 	session := &terminalSession{
+		volumeKey: labels[volumeKeyLabel], volumeLease: labels[volumeLeaseLabel],
 		sessionID:        sessionID,
 		containerName:    containerName,
 		containerIP:      containerIP,

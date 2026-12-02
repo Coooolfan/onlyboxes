@@ -58,6 +58,7 @@ type mcpPythonExecToolOutput struct {
 type mcpTerminalExecToolInput struct {
 	Command         string `json:"command"`
 	SessionID       string `json:"session_id,omitempty"`
+	VolumeID        string `json:"volume_id,omitempty"`
 	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 	TimeoutMS       *int   `json:"timeout_ms,omitempty"`
@@ -200,6 +201,7 @@ var mcpTerminalExecInputSchema = map[string]any{
 			"type":        "string",
 			"description": "Optional session identifier. Reuse it to keep filesystem state.",
 		},
+		"volume_id": map[string]any{"type": "string", "description": "Account-scoped persistent volume to mount at /workspace when creating a session."},
 		"create_if_missing": map[string]any{
 			"type":        "boolean",
 			"description": "When true and session_id is missing on worker, create the session instead of returning session_not_found. IDs using the reserved Computer Use prefix are rejected.",

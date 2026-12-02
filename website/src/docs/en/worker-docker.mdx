@@ -96,6 +96,7 @@ The default terminal image is a general execution image with Python 3, Node.js 2
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
+| `WORKER_VOLUME_CONFIG_DIR` | No | | Absolute storage configuration directory on the Linux amd64 or arm64 Docker host. [Persistent Storage](/en/docs/persistent-storage) |
 | `WORKER_DOCKER_NETWORK` | No | | Isolated bridge used by terminalExec and pythonExec containers |
 
 When configured, the Worker checks the network before connecting to Console:

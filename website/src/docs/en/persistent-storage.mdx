@@ -1,0 +1,62 @@
+export const meta = {
+  title: 'Persistent Storage',
+  description: 'Configure S3-compatible storage so a new terminal session can reopen an existing workspace.',
+  section: 'Integrations',
+  order: 75,
+  slug: 'persistent-storage',
+}
+
+# Persistent Storage
+
+Mount a persistent volume when a project needs to keep source files, dependencies, or build artifacts after its sandbox closes. The terminal starts in `/workspace`. Once the old session ends and its Worker releases the volume, a new session can open those files even if Console schedules it on another Docker Worker.
+
+## 1. Configure the Docker Workers
+
+Deploy the Linux amd64 or arm64 `worker-docker` executable on each Docker host. The binary includes the S3 storage tools and extracts them on first use. Prepare an S3-compatible bucket, enable kernel NBD devices and run the Worker with permission to mount filesystems. Docker must see the mounted directory at the same host path.
+
+Set `WORKER_VOLUME_CONFIG_DIR` in the Worker configuration to an absolute directory on the Docker host, such as `/etc/onlyboxes/volume`. Set its permissions to `0700` and create a file for each setting below. Use the same bucket and volume settings on all participating hosts.
+
+| File | Contents |
+| --- | --- |
+| `endpoint` | S3 endpoint URL ending in `/` |
+| `bucket` | Existing bucket name |
+| `access` | One `accessID:accessKey` line with file permissions `0600` |
+| `size` | Logical capacity of a volume, for example `1G` |
+| `region`, `vhost` | Optional signing region and virtual-host addressing flag (`true` or `false`) as required by the provider |
+
+The credentials need permission to list the bucket and read, write, and delete objects under its volume prefixes. For Alibaba Cloud OSS, use the internal endpoint in the same region as the Workers. Start or restart each Worker so Console can schedule volume requests on it. Storage credentials stay on the host. The sandbox receives the mounted directory.
+
+## 2. Provision a volume for an account
+
+In the operator shell, set the same configuration directory. Set `ACCOUNT_ID` to the Console account that will submit execution requests, then create a volume named `project` for that account.
+
+```bash
+export WORKER_VOLUME_CONFIG_DIR=/etc/onlyboxes/volume
+worker-docker volume provision "$ACCOUNT_ID" project
+```
+
+Provisioning creates an ext4 filesystem with the capacity specified in `size`. Run `df -h /workspace` inside the sandbox to check available space. The operator sets capacity at deployment. The execution API does not expose per-volume quotas, account-wide quotas, or resizing.
+
+## 3. Read a file from a new session
+
+Set `CONSOLE_URL` to the Console root URL and `ACCESS_TOKEN` to an execution token for the account that owns the volume. Omit `session_id` on the first request to create a session with `project` mounted.
+
+```bash
+curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"volume_id":"project","command":"printf ready > /workspace/state.txt"}'
+```
+
+To keep working in the current sandbox, pass the returned `session_id` on subsequent requests. To verify persistence across sessions, let the lease expire and wait for the Worker to finish syncing and releasing the volume. The following request creates a new session and returns `ready` in `stdout`.
+
+```bash
+curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"volume_id":"project","command":"cat /workspace/state.txt"}'
+```
+
+With the task API, set `capability` to `terminalExec` and pass the name in `input.volume_id`. With MCP, pass `volume_id` directly in the `terminalExec` tool arguments. [Console API](/en/docs/console-api) · [MCP tools](/en/docs/mcp-tools)
+
+Each volume serves one sandbox at a time. A request for a busy or unprovisioned volume fails before its command runs. If synchronization fails, the Worker retains the volume and retries cleanup. Wait for the previous Worker to confirm release before handing the volume to another Worker. Running processes and files under `/tmp` belong to the original sandbox.

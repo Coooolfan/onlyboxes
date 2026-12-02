@@ -144,3 +144,5 @@ Capability concurrency:
 
 Recommended setting:
 - `WORKER_CALL_TIMEOUT_SEC >= 2 * WORKER_HEARTBEAT_INTERVAL_SEC`
+
+[Configure S3-backed persistent terminal workspaces](docs/persistent-volumes.md)

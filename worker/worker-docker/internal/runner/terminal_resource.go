@@ -138,7 +138,7 @@ func (m *terminalSessionManager) ResolveResource(ctx context.Context, req termin
 		return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "signed_url is required for export")
 	}
 
-	session, _, err := m.claimSession(sessionID, time.Time{}, false)
+	session, _, err := m.claimSession(sessionID, time.Time{}, false, "")
 	if err != nil {
 		return terminalResourceRunResult{}, err
 	}

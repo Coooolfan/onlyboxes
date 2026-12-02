@@ -661,6 +661,7 @@ Worker 类型：
 
 - `command` 必填且 trim 后不能为空
 - `session_id` 可选；省略时创建新的 sandbox terminal session
+- 可选字段 `volume_id` 指定此账号下已置备的持久化卷。创建会话时挂载到 `/workspace`。原 Worker 释放后，新会话可以复用同一卷。
 - `create_if_missing` 可选；为 `true` 时可创建缺失的具名 sandbox session
 - `lease_ttl_sec` 可选，用于延长 session lease
 - 当 `create_if_missing=true` 时，使用保留 Computer Use 前缀（默认 `CU:`）的 session ID 会被拒绝；`create_if_missing=false` 仍按普通 sandbox 查找语义处理
@@ -1104,6 +1105,7 @@ Task 所有权按账号隔离（由 token 对应账号决定）。
 
 - `command` 必填
 - `session_id` 可选
+- 可选字段 `volume_id` 指定此账号下已置备的持久化卷。创建会话时挂载到 `/workspace`。原 Worker 释放后，新会话可以复用同一卷。
 - `create_if_missing` 可选，默认 `false`
 - `create_if_missing=true` 时拒绝使用保留的 Computer Use 前缀（默认 `CU:`）作为 session ID
 - `lease_ttl_sec` 可选

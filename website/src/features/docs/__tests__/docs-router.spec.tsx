@@ -57,6 +57,7 @@ describe('docs routing', () => {
       'security-faq',
       'reverse-proxy',
       'lobehub',
+      'persistent-storage',
     ])
   })
 

@@ -955,6 +955,7 @@ Console 会请求持有该 session 的 Worker 延长租约，然后持久化 Wor
 |------|------|------|------|
 | `command` | string | 是 | trim 后非空 |
 | `session_id` | string | 否 | 已有会话 ID；省略时自动创建新会话 |
+| `volume_id` | string | 否 | 创建会话时挂载到 `/workspace` 的账号卷名。[持久化存储](/zh-CN/docs/persistent-storage) |
 | `create_if_missing` | bool | 否 | `session_id` 不存在时是否自动创建，默认 `false` |
 | `lease_ttl_sec` | int | 否 | 会话租约时长（秒），会被 worker 配置的 `[min, max]` 范围截断（默认 min/default: `60`，默认 max: `1800`） |
 | `timeout_ms` | int | 否 | `1..600000`，默认 `60000` |
@@ -1150,6 +1151,7 @@ Task 适合需要异步执行或结果轮询的场景。所有权按 token 对�
 
 - `computerUse` 从 `input.worker_id` 读取目标；省略时任务在 Console 内直接完成，`result.worker_list` 返回全部自有 Worker System，不产生 Worker dispatch。
 - `readImage` 使用 `input.session_id="CU:<worker_id>"` 指定自有 Worker System；其他值作为 sandbox terminal session ID。
+- `terminalExec` 任务通过 `input.volume_id` 指定持久化卷。
 - `terminalExec` 在 `create_if_missing=true` 且 `input.session_id` 使用保留 Computer Use 前缀时拒绝请求。
 
 > `CU:` 是默认且大小写敏感的 Computer Use session ID 前缀。可通过环境变量 `CONSOLE_COMPUTER_USE_SESSION_ID_PREFIX` 或 TOML 配置项 `computer_use_session_id_prefix` 修改；上述示例使用默认值。Console 会使用同一配置解释任务 API、MCP `readImage`/`exportFile` 和 `terminalExec` 中的 session ID。

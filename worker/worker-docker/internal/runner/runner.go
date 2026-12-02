@@ -10,6 +10,7 @@ import (
 
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
+	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/volume"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -62,6 +63,9 @@ func Run(ctx context.Context, cfg config.Config) error {
 	if err := validateProxyConfig(cfg); err != nil {
 		return err
 	}
+	if cfg.VolumeConfigDir != "" && !volume.Supported() {
+		return errors.New("persistent volumes require a Linux amd64 or arm64 Worker")
+	}
 	terminalDockerNetwork, pythonDockerNetwork := resolveDockerNetworks(cfg)
 	if terminalDockerNetwork != "" {
 		if err := ensureSandboxDockerNetwork(ctx, terminalDockerNetwork); err != nil {
@@ -70,6 +74,8 @@ func Run(ctx context.Context, cfg config.Config) error {
 	}
 
 	terminalManager := newTerminalSessionManager(terminalSessionManagerConfig{
+		WorkerID:           cfg.WorkerID,
+		VolumeConfigDir:    cfg.VolumeConfigDir,
 		LeaseMinSec:        cfg.TerminalLeaseMinSec,
 		LeaseMaxSec:        cfg.TerminalLeaseMaxSec,
 		LeaseDefaultSec:    cfg.TerminalLeaseDefaultSec,

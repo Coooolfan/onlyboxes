@@ -62,6 +62,7 @@ type echoCommandResponse struct {
 type terminalCommandRequest struct {
 	Command         string `json:"command"`
 	SessionID       string `json:"session_id,omitempty"`
+	VolumeID        string `json:"volume_id,omitempty"`
 	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 	TimeoutMS       *int   `json:"timeout_ms,omitempty"`
@@ -71,6 +72,7 @@ type terminalCommandRequest struct {
 type terminalExecPayload struct {
 	Command         string `json:"command"`
 	SessionID       string `json:"session_id,omitempty"`
+	VolumeID        string `json:"volume_id,omitempty"`
 	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 }
@@ -211,6 +213,7 @@ func (h *WorkerHandler) TerminalCommand(c *gin.Context) {
 	payloadJSON, err := json.Marshal(terminalExecPayload{
 		Command:         req.Command,
 		SessionID:       strings.TrimSpace(req.SessionID),
+		VolumeID:        req.VolumeID,
 		CreateIfMissing: req.CreateIfMissing,
 		LeaseTTLSec:     req.LeaseTTLSec,
 	})

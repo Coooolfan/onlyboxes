@@ -1,0 +1,62 @@
+export const meta = {
+  title: '持久化存储',
+  description: '为终端沙盒配置 S3 兼容存储，让新会话可以继续使用上一次留下的工作目录。',
+  section: '集成',
+  order: 75,
+  slug: 'persistent-storage',
+}
+
+# 持久化存储
+
+如果希望沙盒关闭后仍能使用项目源码、依赖或构建产物，可以给终端会话挂载持久化卷。沙盒从 `/workspace` 启动，写入这个目录的文件会随卷保留。旧会话结束并释放卷后，即使新会话被调度到另一台 Docker Worker，也能从同一目录继续工作。
+
+## 1. 配置 Docker Worker
+
+在每台 Docker 宿主机上部署 Linux amd64 或 arm64 版 `worker-docker`。单个可执行文件内置 S3 存储工具，首次使用卷时自动解包。准备一个 S3 兼容桶，启用 Linux 内核 NBD 设备，并以具备挂载权限的用户运行 Worker。Docker 守护进程需要能通过相同的宿主机路径访问挂载目录。
+
+将 Worker 的 `WORKER_VOLUME_CONFIG_DIR` 设置为 Docker 宿主机上的绝对目录，例如 `/etc/onlyboxes/volume`。将目录权限设为 `0700`，按下表分别创建文件，并让各台 Worker 使用相同的桶和卷参数。
+
+| 文件 | 内容 |
+| --- | --- |
+| `endpoint` | 以 `/` 结尾的 S3 端点地址 |
+| `bucket` | 已创建的桶名 |
+| `access` | 一行 `accessID:accessKey`，文件权限为 `0600` |
+| `size` | 卷的逻辑容量，例如 `1G` |
+| `region`、`vhost` | 按服务商要求填写签名地域和虚拟主机寻址开关（`true` 或 `false`） |
+
+凭据需要能列举桶，并读写和删除卷前缀下的对象。使用阿里云 OSS 时，建议让 Worker 与桶位于同一地域，使用内网端点。启动或重启 Worker 后，Console 会根据 Worker 上报的卷能力进行调度。存储凭据由宿主机保管，沙盒只挂载卷目录。
+
+## 2. 为账号置备卷
+
+在运维终端设置相同的配置目录，将 `ACCOUNT_ID` 设为执行请求所属的 Console 账号 ID，然后为该账号创建名为 `project` 的卷。
+
+```bash
+export WORKER_VOLUME_CONFIG_DIR=/etc/onlyboxes/volume
+worker-docker volume provision "$ACCOUNT_ID" project
+```
+
+每个新卷按 `size` 格式化为 ext4。调用方可以在沙盒中用 `df -h /workspace` 查看可用空间。容量由部署方配置，当前执行 API 不提供逐卷配额、账号总配额或扩容参数。
+
+## 3. 在新会话中读回文件
+
+将 `CONSOLE_URL` 设为 Console 根地址，`ACCESS_TOKEN` 设为上一步账号的执行令牌。第一次请求省略 `session_id`，让 Console 创建会话并挂载 `project`。
+
+```bash
+curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"volume_id":"project","command":"printf ready > /workspace/state.txt"}'
+```
+
+若要继续使用当前沙盒，后续请求带上返回的 `session_id` 即可。若要验证跨会话持久化，等租约到期、Worker 完成同步并释放卷，再发起下面的请求。新会话的 `stdout` 应为 `ready`。
+
+```bash
+curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"volume_id":"project","command":"cat /workspace/state.txt"}'
+```
+
+使用任务 API 时，将 `capability` 设为 `terminalExec`，把卷名放在 `input.volume_id`。使用 MCP 时，在 `terminalExec` 的工具参数中直接传入 `volume_id`。[Console API](/zh-CN/docs/console-api) · [MCP 工具](/zh-CN/docs/mcp-tools)
+
+一个卷同时供一个沙盒使用。卷仍被占用或尚未置备时，新会话的命令不会执行。同步失败时，Worker 保留占用并重试清理。跨 Worker 交接应等旧 Worker 确认释放；运行中的进程和 `/tmp` 中的文件随原沙盒结束。

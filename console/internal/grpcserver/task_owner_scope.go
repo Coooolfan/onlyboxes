@@ -33,6 +33,7 @@ const (
 type terminalExecScopedPayload struct {
 	Command         string `json:"command"`
 	SessionID       string `json:"session_id,omitempty"`
+	VolumeID        string `json:"volume_id,omitempty"`
 	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 }
@@ -140,6 +141,12 @@ func (s *RegistryService) scopeTaskInputByOwner(capability string, ownerID strin
 		payload := terminalExecScopedPayload{}
 		if err := json.Unmarshal(inputJSON, &payload); err != nil {
 			return inputJSON, nil
+		}
+		if payload.VolumeID != "" {
+			if !externalTerminalSessionIDPattern.MatchString(payload.VolumeID) {
+				return nil, status.Error(codes.InvalidArgument, "invalid volume_id")
+			}
+			payload.VolumeID = scopeTerminalSessionID(normalizedOwnerID, payload.VolumeID)
 		}
 		sessionID := strings.TrimSpace(payload.SessionID)
 		if sessionID == "" {
