@@ -10,9 +10,12 @@ export const meta = {
 
 Mount a persistent volume when a project needs to keep source files, dependencies, or build artifacts after its sandbox closes. The terminal starts in `/workspace`. Once the old session ends and its Worker releases the volume, a new session can open those files even if Console schedules it on another storage-enabled Worker.
 
-## 1. Configure the Workers
+## 1. Configure a Docker or BoxLite Worker
 
-Deploy `worker-docker` or `worker-boxlite` on a Linux amd64 or arm64 host. The binary includes the S3 storage tools and extracts them on first use. Prepare an S3-compatible bucket, enable kernel NBD devices and run the Worker with permission to mount filesystems. For Docker, the daemon must see the mount at the same host path. For BoxLite, the host needs KVM and the BoxLite jailer must be able to reach its runtime and home directories.
+Deploy `worker-docker` or `worker-boxlite` on a Linux amd64 or arm64 host. The binary includes the S3 storage tools and extracts them on first use. Prepare an S3-compatible bucket, enable kernel NBD devices and run the Worker with permission to mount filesystems.
+
+- **Docker** requires the daemon to see the mounted directory at the same host path as the Worker.
+- **BoxLite** requires KVM on the host. The BoxLite jailer must be able to reach its runtime and home directories.
 
 Set `WORKER_VOLUME_CONFIG_DIR` in the Worker configuration to an absolute directory on the Worker host, such as `/etc/onlyboxes/volume`. Set its permissions to `0700` and create a file for each setting below. Use the same bucket and volume settings on all participating hosts.
 

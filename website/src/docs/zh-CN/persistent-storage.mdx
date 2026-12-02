@@ -10,9 +10,12 @@ export const meta = {
 
 如果希望沙盒关闭后仍能使用项目源码、依赖或构建产物，可以给终端会话挂载持久化卷。沙盒从 `/workspace` 启动，写入这个目录的文件会随卷保留。旧会话结束并释放卷后，即使新会话被调度到另一台已启用持久化存储的 Worker，也能从同一目录继续工作。
 
-## 1. 配置 Worker
+## 1. 配置 Docker 或 BoxLite Worker
 
-在 Linux amd64 或 arm64 宿主机上部署 `worker-docker` 或 `worker-boxlite`。单个可执行文件内置 S3 存储工具，首次使用卷时自动解包。准备一个 S3 兼容桶，启用 Linux 内核 NBD 设备，并以具备挂载权限的用户运行 Worker。使用 Docker 时，守护进程需要能通过相同的宿主机路径访问挂载目录。使用 BoxLite 时，宿主机需要支持 KVM，并允许 BoxLite 的隔离进程访问其运行时目录和主目录。
+在 Linux amd64 或 arm64 宿主机上部署 `worker-docker` 或 `worker-boxlite`。单个可执行文件内置 S3 存储工具，首次使用卷时自动解包。准备一个 S3 兼容桶，启用 Linux 内核 NBD 设备，并以具备挂载权限的用户运行 Worker。
+
+- **Docker**：确保 Docker 守护进程能通过与 Worker 相同的宿主机路径访问挂载目录。
+- **BoxLite**：确保宿主机支持 KVM，并允许 BoxLite 的隔离进程访问其运行时目录和主目录。
 
 将 Worker 的 `WORKER_VOLUME_CONFIG_DIR` 设置为 Worker 宿主机上的绝对目录，例如 `/etc/onlyboxes/volume`。将目录权限设为 `0700`，按下表分别创建文件，并让各台 Worker 使用相同的桶和卷参数。
 
