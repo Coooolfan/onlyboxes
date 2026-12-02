@@ -105,7 +105,7 @@ export WORKER_VOLUME_CONFIG_DIR=/etc/onlyboxes/volume
 worker-boxlite volume provision "$ACCOUNT_ID" project
 ```
 
-Pass `{"volume_id":"project","command":"pwd && echo ready > state.txt"}` to the terminal API. The microVM starts in `/workspace`. Its filesystem uses the same account-scoped S3 block format as the Linux Docker Worker. Once the previous session ends and its Worker releases the volume, a new session can read `state.txt`. Serialize new session creation for a volume across Workers. After a disconnect, confirm the previous writer has released the volume before handoff.
+Pass `{"volume_id":"project","command":"pwd && echo ready > state.txt"}` to the terminal API. The microVM starts in `/workspace`. Its filesystem uses the same account-scoped S3 block format as the Linux Docker Worker. Once the previous session ends and its Worker releases the volume, a new BoxLite or Docker session can read `state.txt`. Use the same account and `volume_id` and omit the old `session_id`. Provision the volume once with either Worker. Serialize new session creation for a volume across Workers. After a disconnect, confirm the previous writer has released the volume before handoff.
 
 Keep the Worker identity and BoxLite home stable across restarts. The Worker verifies the existing supervisor and mount when recovering a persistent Box. Configure the service manager to preserve detached Boxes and storage supervisors across Worker process restarts. On systemd use `KillMode=process` and drain active volumes before shutting down the host.
 

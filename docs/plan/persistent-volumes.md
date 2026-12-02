@@ -97,3 +97,15 @@ Worker 以独立进程运行 nbdkit 和 s3backer，通过本机 Unix socket 把�
 | 重挂后首次 npm run build | 9.887 s |
 
 重挂到首次构建结束期间，s3backer 记录了 1,647 次 GET 和 9 次 PUT，平均耗时分别为 10 ms 和 28 ms。以上 Worker 编排数据来自本机 Silo。前文的 OSS 内网数据来自存储链路实验。异常接管、卷级快照、NFS 和 BoxLite 的 OSS 链路仍属独立验证范围。 [部署与卷置备](../../worker/worker-docker/docs/persistent-volumes.md)
+
+## Docker 与 BoxLite 的卷交接验收
+
+在同一台 Linux amd64 KVM 主机上运行 SeaweedFS 4.56，以 `weed mini` 提供 S3 兼容端点。使用 `worker-boxlite volume provision` 为测试账号置备一个卷，随后通过两种 Worker 的终端会话后端访问同一 `/workspace`。每次切换前均确认原 Worker 已释放卷租约。
+
+| 会话 | 操作与结果 |
+| --- | --- |
+| Docker | 写入内容为 `docker` 的文件 `state`，设为 `0640`，并创建指向它的符号链接 `link`。 |
+| BoxLite | 通过 `link` 读到 `docker`，确认 `state` 权限为 `0640`，向文件追加 `-boxlite`。 |
+| 新 Docker 会话 | 通过 `link` 读到 `docker-boxlite`，再次确认 `state` 权限为 `0640`。 |
+
+此项验收覆盖同机、单写入方、正常释放后的双向交接。跨主机故障接管和 BoxLite 对接阿里云 OSS 仍待单独验证。

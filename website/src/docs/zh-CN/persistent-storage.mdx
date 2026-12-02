@@ -35,7 +35,7 @@ export WORKER_VOLUME_CONFIG_DIR=/etc/onlyboxes/volume
 worker-docker volume provision "$ACCOUNT_ID" project
 ```
 
-在 BoxLite 宿主机上，使用 `worker-boxlite volume provision "$ACCOUNT_ID" project`。两种 Worker 使用相同的卷格式。
+在 BoxLite 宿主机上，使用 `worker-boxlite volume provision "$ACCOUNT_ID" project`。同一账号的同一个卷只需在任一后端置备一次。
 
 每个新卷按 `size` 格式化为 ext4。调用方可以在沙盒中用 `df -h /workspace` 查看可用空间。容量由部署方配置，当前执行 API 不提供逐卷配额、账号总配额或扩容参数。
 
@@ -61,4 +61,10 @@ curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
 
 使用任务 API 时，将 `capability` 设为 `terminalExec`，把卷名放在 `input.volume_id`。使用 MCP 时，在 `terminalExec` 的工具参数中直接传入 `volume_id`。[Console API](/zh-CN/docs/console-api) · [MCP 工具](/zh-CN/docs/mcp-tools)
 
-一个卷同时供一个沙盒使用。卷仍被占用或尚未置备时，新会话的命令不会执行。同步失败时，Worker 保留占用并重试清理。跨 Worker 交接应等旧 Worker 确认释放；运行中的进程和 `/tmp` 中的文件随原沙盒结束。
+一个卷同时供一个沙盒使用。卷仍被占用或尚未置备时，新会话的命令不会执行。同步失败时，Worker 保留占用并重试清理。运行中的进程和 `/tmp` 中的文件随原沙盒结束。
+
+## Docker 与 BoxLite 之间的交接
+
+等原 Worker 同步并释放卷后，用同一账号和相同的 `volume_id` 创建新会话，省略旧的 `session_id`。无论新会话调度到 Docker 还是 BoxLite，文件都在 `/workspace`。如果原 Worker 失联，先确认原写入方已经释放卷，再在另一台 Worker 上挂载。
+
+在同一台 Linux amd64 KVM 主机上，使用 SeaweedFS 4.56 的 S3 端点验证了 Docker → BoxLite → Docker 的往返交接。BoxLite 通过 Docker 创建的符号链接修改文件，新的 Docker 会话读回了修改后的内容，文件权限仍为 `0640`。

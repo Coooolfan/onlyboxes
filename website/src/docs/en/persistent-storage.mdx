@@ -35,7 +35,7 @@ export WORKER_VOLUME_CONFIG_DIR=/etc/onlyboxes/volume
 worker-docker volume provision "$ACCOUNT_ID" project
 ```
 
-On a BoxLite host, run `worker-boxlite volume provision "$ACCOUNT_ID" project`. Both commands use the same volume format.
+On a BoxLite host, run `worker-boxlite volume provision "$ACCOUNT_ID" project`. Provision each account’s volume once using either backend.
 
 Provisioning creates an ext4 filesystem with the capacity specified in `size`. Run `df -h /workspace` inside the sandbox to check available space. The operator sets capacity at deployment. The execution API does not expose per-volume quotas, account-wide quotas, or resizing.
 
@@ -61,4 +61,10 @@ curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
 
 With the task API, set `capability` to `terminalExec` and pass the name in `input.volume_id`. With MCP, pass `volume_id` directly in the `terminalExec` tool arguments. [Console API](/en/docs/console-api) · [MCP tools](/en/docs/mcp-tools)
 
-Each volume serves one sandbox at a time. A request for a busy or unprovisioned volume fails before its command runs. If synchronization fails, the Worker retains the volume and retries cleanup. Wait for the previous Worker to confirm release before handing the volume to another Worker. Running processes and files under `/tmp` belong to the original sandbox.
+Each volume serves one sandbox at a time. A request for a busy or unprovisioned volume fails before its command runs. If synchronization fails, the Worker retains the volume and retries cleanup. Running processes and files under `/tmp` belong to the original sandbox.
+
+## Handoff between Docker and BoxLite
+
+Once the original Worker has synced and released the volume, create a new session under the same account with the same `volume_id`. Omit the old `session_id`. The files appear in `/workspace` whether Console schedules the new session on Docker or BoxLite. If the original Worker disconnects, confirm that the old writer has released the volume before mounting it on another Worker.
+
+A round trip from Docker to BoxLite and back was verified on one Linux amd64 KVM host using the SeaweedFS 4.56 S3 endpoint. BoxLite updated a file through a symbolic link created by Docker. A fresh Docker session read the updated contents and confirmed the file still had mode `0640`.

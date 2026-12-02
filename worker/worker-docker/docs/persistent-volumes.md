@@ -31,7 +31,7 @@ Submit a terminal command using the account's usual authentication.
 {"volume_id":"project","command":"pwd && echo ready > state.txt"}
 ```
 
-The initial working directory is `/workspace`. Subsequent commands can use the returned session ID. Once the session expires and the Worker finishes synchronization and release, a new session can request the same volume. When several clients share a volume, serialize new session creation across Workers. A Worker disconnect requires confirmation of the old writer's release before handoff.
+The initial working directory is `/workspace`. Subsequent commands can use the returned session ID. Once the session expires and the Worker finishes synchronization and release, a new Docker or BoxLite session can request the same workspace. Use the same Console account and `volume_id`, omit the old `session_id`, and point both Workers at the same bucket and volume settings. Provision the volume once with either Worker. When several clients share a volume, serialize new session creation across Workers. A Worker disconnect requires confirmation of the old writer's release before handoff.
 
 ## Inspect and retire
 
