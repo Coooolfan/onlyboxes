@@ -154,6 +154,15 @@ func (s *RegistryService) dispatchCommand(
 			return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid terminalExec payload")
 		}
 		pickOptions.requiresVolume = volume.VolumeID != ""
+		if pickOptions.requiresVolume {
+			owner, id, ok := parseScopedTerminalSessionID(volume.VolumeID)
+			if !ok || owner != options.ownerID {
+				return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid volume scope")
+			}
+			if _, err := s.getReadyVolume(commandCtx, owner, id); err != nil {
+				return commandOutcome{err: volumeMountError(err)}, nil
+			}
+		}
 	}
 	var lastCapacityOutcome *commandOutcome
 
@@ -286,6 +295,33 @@ func (s *RegistryService) dispatchCommandAttempt(
 		return dispatchAttemptResult{}, status.Error(codes.Internal, "failed to create command_id")
 	}
 
+	mountAttempt := false
+	if capability == taskCapabilityTerminalExec {
+		var req terminalExecScopedPayload
+		if err := json.Unmarshal(payloadJSON, &req); err != nil {
+			session.releaseCapability(capability)
+			rollbackTerminalRouteReservation()
+			return dispatchAttemptResult{}, status.Error(codes.InvalidArgument, "invalid terminalExec payload")
+		}
+		if req.VolumeID != "" {
+			payloadJSON, err = s.admitVolumeMount(commandCtx, terminalSessionID, session.nodeID, commandID, req)
+			if err != nil {
+				session.releaseCapability(capability)
+				rollbackTerminalRouteReservation()
+				return dispatchAttemptResult{outcome: commandOutcome{err: volumeMountError(err)}}, nil
+			}
+			mountAttempt = true
+		}
+	}
+	mountSettled := true
+	if mountAttempt {
+		defer func() {
+			if mountSettled {
+				s.completeVolumeMount(commandID)
+			}
+		}()
+	}
+
 	resultCh, err := session.registerPending(commandID, capability)
 	if err != nil {
 		session.releaseCapability(capability)
@@ -323,6 +359,7 @@ func (s *RegistryService) dispatchCommandAttempt(
 		}
 		return dispatchAttemptResult{}, status.Error(codes.Unavailable, "worker session unavailable")
 	}
+	mountSettled = false
 	if onDispatched != nil {
 		if err := onDispatched(commandID); err != nil {
 			if terminalRouteReservationID != 0 {
@@ -348,6 +385,11 @@ func (s *RegistryService) dispatchCommandAttempt(
 			rollbackTerminalRouteReservation()
 			return dispatchAttemptResult{}, status.Error(codes.Unavailable, "worker session closed before command result")
 		}
+		// A disconnected stream can synthesize an outcome. A timed-out
+		// attachment may also still be unwinding on the worker.
+		mountSettled = !outcome.completedAt.IsZero() && (outcome.err == nil ||
+			isSessionCapacityCommandError(outcome.err) || isSessionNotFoundCommandError(outcome.err) ||
+			isCommandErrorCode(outcome.err, "volume_unavailable") || isCommandErrorCode(outcome.err, "invalid_payload"))
 		if outcome.err == nil && terminalSessionID != "" {
 			if capability == taskCapabilityTerminalExec || capability == taskCapabilityTerminalLeaseRenew {
 				if err := commitTerminalRoute(outcome.payloadJSON); err != nil {
@@ -503,7 +545,7 @@ func (s *RegistryService) pickSessionForNodeAndCapabilityWithOptions(nodeID stri
 	}
 
 	session := s.getSession(normalizedNodeID)
-	if session == nil || !session.isReady() || !session.hasCapability(capability) || (options.requiresVolume && !session.hasCapability("persistentvolume")) {
+	if session == nil || !session.isReady() || !session.hasCapability(capability) || (options.requiresVolume && !session.hasCapability(volumeLifecycleCapability)) {
 		return nil, ErrNoCapabilityWorker
 	}
 
@@ -548,7 +590,7 @@ func (s *RegistryService) pickSessionForCapability(
 			continue
 		}
 		session := s.getSession(nodeID)
-		if session == nil || !session.isReady() || !session.hasCapability(capability) || (options.requiresVolume && !session.hasCapability("persistentvolume")) {
+		if session == nil || !session.isReady() || !session.hasCapability(capability) || (options.requiresVolume && !session.hasCapability(volumeLifecycleCapability)) {
 			continue
 		}
 		hasSession = true

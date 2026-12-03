@@ -25,6 +25,7 @@ message ConnectHello {
   repeated CapabilityDeclaration capabilities = 10;
   string worker_secret = 11;
   TerminalSessionCapacity terminal_session_capacity = 12;
+  bool supports_managed_volumes = 13;
 }
 
 message HeartbeatFrame {
@@ -65,10 +66,21 @@ message TerminalSessionRecoveryReport {
 
 message TerminalSessionRecoveryAck {}
 
+message PersistentVolumeConfig {
+  string endpoint = 1;
+  string bucket = 2;
+  string access_key_id = 3;
+  string secret_access_key = 4;
+  string size = 5;
+  string region = 6;
+  string prefix = 8;
+}
+
 message ConnectAck {
   string session_id = 1;
   int32 heartbeat_interval_sec = 3;
   repeated TerminalSessionRecoveryCandidate terminal_session_recovery_candidates = 4;
+  PersistentVolumeConfig persistent_volume_config = 5;
 }
 
 message HeartbeatAck {

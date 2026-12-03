@@ -1,0 +1,399 @@
+package grpcserver
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	volumeLifecycleCapability = "volumelifecycle"
+	volumeOperationTimeout    = 5 * time.Minute
+	volumeCheckTimeout        = 5 * time.Second
+	volumeRetryInterval       = 5 * time.Second
+)
+
+var (
+	ErrVolumeNotFound          = errors.New("volume not found")
+	ErrVolumeInUse             = errors.New("volume is in use")
+	ErrVolumeNotReady          = errors.New("volume is not ready")
+	ErrInvalidVolumeID         = errors.New("volume_id must start with a letter or number and contain at most 256 letters, numbers, '.', '_', ':', or '-'")
+	ErrVolumeWorkerUnavailable = errors.New("volume storage is temporarily unavailable")
+)
+
+type volumeLifecycleRequest struct {
+	Operation       string `json:"operation"`
+	Key             string `json:"key"`
+	Backend         string `json:"backend,omitempty"`
+	NotBeforeUnixMS int64  `json:"not_before_unix_ms,omitempty"`
+}
+
+type volumeLifecycleResult struct {
+	SizeBytes int64  `json:"size_bytes"`
+	Backend   string `json:"backend"`
+}
+
+func (s *RegistryService) SetPersistentVolumeConfig(cfg *registryv1.PersistentVolumeConfig) {
+	s.volumeConfig = cfg
+}
+
+func (s *RegistryService) configureWorkerVolumes(hello *registryv1.ConnectHello) (*registryv1.ConnectHello, *registryv1.PersistentVolumeConfig) {
+	var config *registryv1.PersistentVolumeConfig
+	if hello.GetSupportsManagedVolumes() && s.volumeConfig != nil {
+		config = s.volumeConfig
+	}
+	capabilities := make([]*registryv1.CapabilityDeclaration, 0, len(hello.GetCapabilities())+2)
+	for _, capability := range hello.GetCapabilities() {
+		switch normalizeCapability(capability.GetName()) {
+		case "persistentvolume", volumeLifecycleCapability:
+		default:
+			capabilities = append(capabilities, capability)
+		}
+	}
+	if config != nil {
+		capabilities = append(capabilities,
+			&registryv1.CapabilityDeclaration{Name: "persistentVolume", MaxInflight: 1},
+			&registryv1.CapabilityDeclaration{Name: "volumeLifecycle", MaxInflight: 1},
+		)
+	}
+	if config == nil && len(capabilities) == len(hello.GetCapabilities()) {
+		return hello, nil
+	}
+	resolved := proto.CloneOf(hello)
+	resolved.Capabilities = capabilities
+	return resolved, config
+}
+
+func volumeKey(owner, id string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(scopeTerminalSessionID(owner, id))))
+}
+
+// Each volume shares a lock between admission and the deletion transition.
+func (s *RegistryService) lockVolume(owner, id string) func() {
+	hash := sha256.Sum256([]byte(scopeTerminalSessionID(owner, id)))
+	lock := &s.volumeLocks[int(hash[0])%len(s.volumeLocks)]
+	lock.Lock()
+	return lock.Unlock
+}
+
+func (s *RegistryService) CreateVolume(ctx context.Context, owner, id string) (sqlc.PersistentVolume, error) {
+	if !externalTerminalSessionIDPattern.MatchString(id) {
+		return sqlc.PersistentVolume{}, ErrInvalidVolumeID
+	}
+	unlock := s.lockVolume(owner, id)
+	defer unlock()
+	if s.volumeConfig == nil {
+		record, err := s.GetVolume(ctx, owner, id)
+		if errors.Is(err, ErrVolumeNotFound) {
+			err = ErrVolumeWorkerUnavailable
+		}
+		return record, err
+	}
+	now := s.nowFn().UnixMilli()
+	err := s.store.Persistence().Queries.CreatePersistentVolume(ctx, sqlc.CreatePersistentVolumeParams{
+		OwnerID: owner, VolumeID: id, CreatedAtUnixMs: now, UpdatedAtUnixMs: now,
+	})
+	if err != nil {
+		return sqlc.PersistentVolume{}, err
+	}
+	return s.GetVolume(ctx, owner, id)
+}
+
+func (s *RegistryService) GetVolume(ctx context.Context, owner, id string) (sqlc.PersistentVolume, error) {
+	record, err := s.store.Persistence().Queries.GetPersistentVolume(ctx, sqlc.GetPersistentVolumeParams{
+		OwnerID: owner, VolumeID: id,
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return record, ErrVolumeNotFound
+	}
+	return record, err
+}
+
+func (s *RegistryService) ListVolumes(ctx context.Context, owner string, limit, offset int64) ([]sqlc.PersistentVolume, int64, error) {
+	db := s.store.Persistence()
+	var records []sqlc.PersistentVolume
+	var total int64
+	err := db.WithTx(ctx, func(q *sqlc.Queries) error {
+		var err error
+		records, err = q.ListPersistentVolumes(ctx, sqlc.ListPersistentVolumesParams{
+			OwnerID: owner, Limit: limit, Offset: offset,
+		})
+		if err != nil {
+			return err
+		}
+		total, err = q.CountPersistentVolumes(ctx, owner)
+		return err
+	})
+	return records, total, err
+}
+
+func (s *RegistryService) DeleteVolume(ctx context.Context, owner, id string) error {
+	unlock := s.lockVolume(owner, id)
+	defer unlock()
+
+	record, err := s.GetVolume(ctx, owner, id)
+	if err != nil {
+		return err
+	}
+	switch record.Status {
+	case "deleting":
+		return nil
+	case "ready":
+	default:
+		return ErrVolumeNotReady
+	}
+
+	if err := s.checkVolumeIdle(ctx, record); err != nil {
+		return err
+	}
+	return s.store.Persistence().Queries.BeginPersistentVolumeDeletion(ctx, sqlc.BeginPersistentVolumeDeletionParams{
+		OwnerID: owner, VolumeID: id, OperationNode: record.MountNode, UpdatedAtUnixMs: s.nowFn().UnixMilli(),
+	})
+}
+
+func (s *RegistryService) admitVolumeMount(ctx context.Context, session, node, command string, req terminalExecScopedPayload) ([]byte, error) {
+	owner, id, ok := parseScopedTerminalSessionID(req.VolumeID)
+	if !ok {
+		return nil, ErrInvalidVolumeID
+	}
+	backend, err := s.reserveVolumeMount(ctx, owner, id, session, node, command)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := json.Marshal(struct {
+		terminalExecScopedPayload
+		VolumeBackend string `json:"volume_backend"`
+	}{req, backend})
+	if err != nil {
+		s.completeVolumeMount(command)
+	}
+	return payload, err
+}
+
+// Every potential attachment is admitted through the volume row, including
+// terminal tasks and MCP. A lost command result keeps its admission until the
+// worker's attach deadline, so an idle probe cannot overtake a delayed attach.
+func (s *RegistryService) reserveVolumeMount(ctx context.Context, owner, id, session, node, command string) (string, error) {
+	unlock := s.lockVolume(owner, id)
+	defer unlock()
+	record, err := s.getReadyVolume(ctx, owner, id)
+	if err != nil {
+		return "", err
+	}
+	if record.MountNode != "" && (record.MountNode != node || record.MountSession != session) {
+		if err := s.checkVolumeIdle(ctx, record); err != nil {
+			return "", err
+		}
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return "", errors.New("volume mount requires a dispatch deadline")
+	}
+	err = s.store.Persistence().WithTx(ctx, func(q *sqlc.Queries) error {
+		if err := q.SetPersistentVolumeMount(ctx, sqlc.SetPersistentVolumeMountParams{
+			OwnerID: record.OwnerID, VolumeID: record.VolumeID, MountNode: node, MountSession: session,
+		}); err != nil {
+			return err
+		}
+		return q.CreatePersistentVolumeMountAttempt(ctx, sqlc.CreatePersistentVolumeMountAttemptParams{
+			OwnerID: record.OwnerID, VolumeID: record.VolumeID, CommandID: command, ExpiresAtUnixMs: deadline.UnixMilli(),
+		})
+	})
+	return record.Backend, err
+}
+
+func (s *RegistryService) getReadyVolume(ctx context.Context, owner, id string) (sqlc.PersistentVolume, error) {
+	record, err := s.GetVolume(ctx, owner, id)
+	if err == nil && record.Status != "ready" {
+		err = ErrVolumeNotReady
+	}
+	return record, err
+}
+
+func (s *RegistryService) completeVolumeMount(command string) {
+	ctx, cancel := context.WithTimeout(context.Background(), volumeCheckTimeout)
+	defer cancel()
+	if err := s.store.Persistence().Queries.CompletePersistentVolumeMountAttempt(ctx, command); err != nil {
+		slog.Warn("failed to complete volume mount attempt", "command_id", command, "error", err)
+	}
+}
+
+func (s *RegistryService) checkVolumeIdle(ctx context.Context, record sqlc.PersistentVolume) error {
+	q := s.store.Persistence().Queries
+	deadline, err := q.LatestPersistentVolumeMountDeadline(ctx, sqlc.LatestPersistentVolumeMountDeadlineParams{
+		OwnerID: record.OwnerID, VolumeID: record.VolumeID,
+	})
+	if err != nil {
+		return err
+	}
+	if deadline > s.nowFn().UnixMilli() {
+		return ErrVolumeInUse
+	}
+	// The previous worker also checks this deadline on its own clock before
+	// reporting idle, even if Console has already waited out the dispatch.
+	req := volumeLifecycleRequest{
+		Operation: "check", Key: volumeKey(record.OwnerID, record.VolumeID),
+		Backend: record.Backend, NotBeforeUnixMS: deadline,
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	outcome, err := s.dispatchCommand(ctx, volumeLifecycleCapability, payload, volumeCheckTimeout, dispatchOptions{
+		ownerID: record.OwnerID, targetNodeID: record.MountNode,
+	})
+	if isCommandErrorCode(outcome.err, "volume_in_use") {
+		return ErrVolumeInUse
+	}
+	if err != nil || outcome.err != nil {
+		return ErrVolumeWorkerUnavailable
+	}
+	return q.ClearPersistentVolumeMountAttempts(ctx, sqlc.ClearPersistentVolumeMountAttemptsParams{
+		OwnerID: record.OwnerID, VolumeID: record.VolumeID,
+	})
+}
+
+func volumeMountError(err error) *CommandExecutionError {
+	code := "volume_unavailable"
+	switch {
+	case errors.Is(err, ErrVolumeNotFound):
+		code = "volume_not_found"
+	case errors.Is(err, ErrVolumeNotReady):
+		code = "volume_not_ready"
+	case errors.Is(err, ErrVolumeInUse):
+		code = "volume_in_use"
+	case !errors.Is(err, ErrVolumeWorkerUnavailable):
+		slog.Error("failed to admit volume mount", "error", err)
+		err = ErrVolumeWorkerUnavailable
+	}
+	return &CommandExecutionError{Code: code, Message: err.Error()}
+}
+
+func (s *RegistryService) RunVolumeOperations(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	active := make(map[[2]string]bool)
+	done := make(chan [2]string, 4)
+	q := s.store.Persistence().Queries
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case id := <-done:
+			delete(active, id)
+		case <-ticker.C:
+			now := s.nowFn().UnixMilli()
+			if len(active) == cap(done) {
+				continue
+			}
+			rows, err := q.ListPendingVolumeOperations(ctx, now)
+			if err != nil {
+				if ctx.Err() == nil {
+					slog.Warn("failed to load volume operations", "error", err)
+				}
+				continue
+			}
+			for _, record := range rows {
+				id := [2]string{record.OwnerID, record.VolumeID}
+				if active[id] {
+					continue
+				}
+				active[id] = true
+				go func() {
+					s.runVolumeOperation(ctx, record)
+					done <- id
+				}()
+				if len(active) == cap(done) {
+					break
+				}
+			}
+		}
+	}
+}
+
+func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.PersistentVolume) {
+	q := s.store.Persistence().Queries
+	retry := func(code string, after time.Time) {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := q.RetryPersistentVolumeOperation(ctx, sqlc.RetryPersistentVolumeOperationParams{
+			OwnerID: record.OwnerID, VolumeID: record.VolumeID, OperationUntilUnixMs: after.UnixMilli(),
+			UpdatedAtUnixMs: s.nowFn().UnixMilli(), LastError: code,
+		}); err != nil {
+			slog.Warn("failed to reschedule volume operation", "error", err)
+		}
+	}
+	op := "create"
+	if record.Status == "deleting" {
+		op = "delete"
+	}
+	payload, err := json.Marshal(volumeLifecycleRequest{
+		Operation: op, Key: volumeKey(record.OwnerID, record.VolumeID), Backend: record.Backend,
+		NotBeforeUnixMS: record.OperationUntilUnixMs,
+	})
+	if err != nil {
+		retry("volume_operation_failed", s.nowFn().Add(volumeRetryInterval))
+		return
+	}
+	session, _, err := s.pickSessionForDispatch(volumeLifecycleCapability, record.OwnerID, "", sessionPickOptions{
+		targetNodeID: record.OperationNode,
+	})
+	if err != nil {
+		retry("volume_worker_unavailable", s.nowFn().Add(volumeRetryInterval))
+		return
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, volumeOperationTimeout)
+	defer cancel()
+	deadline, _ := commandCtx.Deadline()
+	// Persist the worker and deadline before sending a mutating command. A
+	// replacement console waits out any dispatch whose outcome was lost.
+	if err := q.BeginPersistentVolumeOperation(ctx, sqlc.BeginPersistentVolumeOperationParams{
+		OwnerID: record.OwnerID, VolumeID: record.VolumeID, OperationNode: session.nodeID,
+		OperationUntilUnixMs: deadline.UnixMilli(), UpdatedAtUnixMs: s.nowFn().UnixMilli(),
+	}); err != nil {
+		session.releaseCapability(volumeLifecycleCapability)
+		retry("volume_operation_failed", s.nowFn().Add(volumeRetryInterval))
+		return
+	}
+	result, err := s.dispatchCommandAttempt(commandCtx, volumeLifecycleCapability, payload, "", session, 0, nil)
+	if err != nil || result.outcome.completedAt.IsZero() {
+		retry("volume_worker_unavailable", deadline.Add(volumeRetryInterval))
+		return
+	}
+	if result.outcome.err != nil {
+		code := "volume_operation_failed"
+		if isCommandErrorCode(result.outcome.err, "volume_in_use") {
+			code = "volume_in_use"
+		}
+		retry(code, s.nowFn().Add(volumeRetryInterval))
+		return
+	}
+	if op == "delete" {
+		err = q.CompletePersistentVolumeDeletion(ctx, sqlc.CompletePersistentVolumeDeletionParams{
+			OwnerID: record.OwnerID, VolumeID: record.VolumeID,
+		})
+	} else {
+		var created volumeLifecycleResult
+		if json.Unmarshal(result.outcome.payloadJSON, &created) != nil || created.SizeBytes <= 0 || created.Backend == "" {
+			retry("volume_operation_failed", s.nowFn().Add(volumeRetryInterval))
+			return
+		}
+		err = q.CompletePersistentVolumeCreation(ctx, sqlc.CompletePersistentVolumeCreationParams{
+			OwnerID: record.OwnerID, VolumeID: record.VolumeID, SizeBytes: created.SizeBytes,
+			Backend: created.Backend, UpdatedAtUnixMs: s.nowFn().UnixMilli(),
+		})
+	}
+	if err != nil {
+		retry("volume_operation_failed", s.nowFn().Add(volumeRetryInterval))
+	}
+}

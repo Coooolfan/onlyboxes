@@ -9,7 +9,48 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
+	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/volume"
 )
+
+func buildWorkerCommandResult(ctx context.Context, config string, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
+	commandID := dispatch.GetCommandId()
+	if strings.EqualFold(dispatch.GetCapability(), volume.LifecycleCapability) {
+		var req volume.LifecycleRequest
+		if json.Unmarshal(dispatch.GetPayloadJson(), &req) != nil || dispatch.GetDeadlineUnixMs() <= 0 {
+			return commandErrorResult(commandID, "invalid_payload", "invalid volume operation")
+		}
+		ctx, cancel := context.WithDeadline(ctx, time.UnixMilli(dispatch.GetDeadlineUnixMs()))
+		defer cancel()
+		result, err := volume.Manage(ctx, config, req)
+		if errors.Is(err, volume.ErrInUse) {
+			return commandErrorResult(commandID, "volume_in_use", "volume is in use")
+		}
+		if err != nil {
+			logging.Warnf("volume operation %s failed: %v", req.Operation, err)
+			return commandErrorResult(commandID, "volume_operation_failed", "storage operation could not be completed")
+		}
+		payload, err := json.Marshal(result)
+		if err != nil {
+			return commandErrorResult(commandID, "encode_failed", "failed to encode volume operation result")
+		}
+		return &registryv1.ConnectRequest{Payload: &registryv1.ConnectRequest_CommandResult{
+			CommandResult: &registryv1.CommandResult{CommandId: commandID, PayloadJson: payload, CompletedUnixMs: time.Now().UnixMilli()},
+		}}
+	}
+	if strings.EqualFold(dispatch.GetCapability(), terminalExecCapabilityName) {
+		var req struct {
+			Backend string `json:"volume_backend"`
+		}
+		if json.Unmarshal(dispatch.GetPayloadJson(), &req) == nil && req.Backend != "" {
+			if err := volume.VerifyBackend(config, req.Backend); err != nil {
+				logging.Warnf("volume backend verification failed: %v", err)
+				return commandErrorResult(commandID, "volume_unavailable", "persistent storage is unavailable")
+			}
+		}
+	}
+	return buildCommandResultWithContext(ctx, dispatch)
+}
 
 func buildCommandResult(dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
 	return buildCommandResultWithContext(context.Background(), dispatch)

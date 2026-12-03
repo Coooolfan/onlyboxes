@@ -48,9 +48,6 @@ terminal_max_active_sessions = 0
 # Maximum concurrent commands in one terminal session.
 terminal_session_max_inflight = 1
 
-# S3-backed persistent workspaces (see docs/persistent-volumes.md).
-# volume_config_dir = "/etc/onlyboxes/volume"
-
 # Public preview proxy. advertise_addr must be reachable from Nginx and allowed
 # by CONSOLE_PROXY_ALLOWED_WORKER_CIDRS / CONSOLE_PROXY_ALLOWED_WORKER_PORTS.
 proxy_enabled = false

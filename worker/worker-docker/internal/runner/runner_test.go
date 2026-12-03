@@ -267,7 +267,7 @@ func TestRunSessionReceivesFailedPreconditionFromServer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	err = runSession(ctx, cfg)
+	err = runSession(ctx, cfg, nil)
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("expected FailedPrecondition, got %v", err)
 	}
@@ -900,7 +900,7 @@ func TestRunSessionRespondsToEchoCommandDispatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	err = runSession(ctx, cfg)
+	err = runSession(ctx, cfg, nil)
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("expected FailedPrecondition, got %v", err)
 	}
@@ -950,7 +950,7 @@ func TestRunSessionRespondsToPythonExecCommandDispatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	err = runSession(ctx, cfg)
+	err = runSession(ctx, cfg, nil)
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("expected FailedPrecondition, got %v", err)
 	}

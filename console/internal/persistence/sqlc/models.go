@@ -26,6 +26,21 @@ type ApiKey struct {
 	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
 }
 
+type PersistentVolume struct {
+	OwnerID              string `json:"owner_id"`
+	VolumeID             string `json:"volume_id"`
+	Status               string `json:"status"`
+	SizeBytes            int64  `json:"size_bytes"`
+	Backend              string `json:"backend"`
+	CreatedAtUnixMs      int64  `json:"created_at_unix_ms"`
+	UpdatedAtUnixMs      int64  `json:"updated_at_unix_ms"`
+	OperationNode        string `json:"operation_node"`
+	OperationUntilUnixMs int64  `json:"operation_until_unix_ms"`
+	LastError            string `json:"last_error"`
+	MountNode            string `json:"mount_node"`
+	MountSession         string `json:"mount_session"`
+}
+
 type ProxyRoute struct {
 	RouteKey        string `json:"route_key"`
 	OwnerID         string `json:"owner_id"`

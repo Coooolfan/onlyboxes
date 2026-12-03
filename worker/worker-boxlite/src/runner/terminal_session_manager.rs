@@ -107,6 +107,7 @@ static TERMINAL_SESSION_MANAGER: OnceLock<Arc<TerminalSessionManager>> = OnceLoc
 #[derive(Debug, Clone)]
 pub(crate) struct TerminalExecRequest {
     pub volume_id: String,
+    pub volume_config_dir: String,
     pub command: String,
     pub session_id: String,
     pub create_if_missing: bool,
@@ -253,6 +254,7 @@ pub(crate) trait TerminalBackend: Send + Sync {
         &self,
         _session_id: &str,
         _volume_key: &str,
+        _volume_config_dir: &str,
         shutdown: CancellationToken,
         deadline_unix_ms: i64,
     ) -> Result<String, TerminalOperationError> {
@@ -527,6 +529,7 @@ impl TerminalSessionManager {
                 .create_session_box_for_session(
                     &claimed.session_id,
                     &volume_key,
+                    &req.volume_config_dir,
                     self.shutdown.clone(),
                     req.deadline_unix_ms,
                 )
@@ -1554,6 +1557,7 @@ impl TerminalBackend for BoxliteTerminalBackend {
         &self,
         session_id: &str,
         volume_key: &str,
+        volume_config_dir: &str,
         shutdown: CancellationToken,
         deadline_unix_ms: i64,
     ) -> Result<String, TerminalOperationError> {
@@ -1573,17 +1577,23 @@ impl TerminalBackend for BoxliteTerminalBackend {
             code: "volume_unavailable".into(),
             message: "persistent volume could not be acquired".into(),
         };
-        if !crate::volume::enabled(&self.cfg) {
+        if volume_config_dir.is_empty() {
             return Err(unavailable().into());
         }
         let attach = async {
             let guard = crate::volume::LIFECYCLE.read().await;
-            let lease = crate::volume::attach(&self.cfg, &name, volume_key)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, "persistent volume attach failed");
-                    unavailable()
-                })?;
+            let lease = crate::volume::attach(
+                &self.cfg,
+                volume_config_dir,
+                &name,
+                volume_key,
+                deadline_unix_ms,
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "persistent volume attach failed");
+                unavailable()
+            })?;
             Ok::<_, TerminalOperationError>((guard, lease))
         };
         let (_guard, lease) = tokio::select! {
@@ -2654,10 +2664,13 @@ mod tests {
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .try_init();
         let cfg = Config::load();
-        assert!(crate::volume::enabled(&cfg));
+        let dir = std::env::var("ONLYBOXES_TEST_VOLUME_CONFIG_DIR")
+            .expect("set ONLYBOXES_TEST_VOLUME_CONFIG_DIR to the storage fixture");
+        assert!(std::path::Path::new(&dir).is_absolute());
         let request = |session: &str, command: &str, volume: &str| {
             let mut req = exec_req(session, command, true);
             req.volume_id = volume.into();
+            req.volume_config_dir = dir.clone();
             req.deadline_unix_ms = 0;
             req.lease_ttl_sec = None;
             req
@@ -2676,7 +2689,12 @@ mod tests {
         }
         let name = Uuid::new_v4().to_string();
         let scoped = format!("obx:integration:{name}");
-        crate::volume::command(&["provision", &cfg.volume_config_dir, "integration", &name])
+        let operation = serde_json::json!({
+            "operation": "create",
+            "key": terminal_session_id_hash(&scoped)
+        })
+        .to_string();
+        crate::volume::command(&["lifecycle", &dir, &operation, "0"])
             .await
             .unwrap();
         let state = tempfile::NamedTempFile::new().unwrap();
@@ -2761,6 +2779,7 @@ mod tests {
         let first = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "set-persist-value".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
@@ -2775,6 +2794,7 @@ mod tests {
         let second = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "get-persist-value".to_owned(),
                 session_id: first.session_id.clone(),
                 create_if_missing: false,
@@ -2796,6 +2816,7 @@ mod tests {
         let created = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "seed".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
@@ -2830,6 +2851,7 @@ mod tests {
         let created = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "true".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
@@ -2901,6 +2923,7 @@ mod tests {
             manager_for_task
                 .execute(TerminalExecRequest {
                     volume_id: String::new(),
+                    volume_config_dir: String::new(),
                     command: "block-command".to_owned(),
                     session_id: String::new(),
                     create_if_missing: false,
@@ -2923,6 +2946,7 @@ mod tests {
         let err = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "any-command".to_owned(),
                 session_id,
                 create_if_missing: false,
@@ -2954,6 +2978,7 @@ mod tests {
         let err = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "timeout-command".to_owned(),
                 session_id: "timeout-session".to_owned(),
                 create_if_missing: true,
@@ -2979,6 +3004,7 @@ mod tests {
         let first = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "big-output".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
@@ -2996,6 +3022,7 @@ mod tests {
         let second = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "big-output".to_owned(),
                 session_id: first.session_id.clone(),
                 create_if_missing: false,
@@ -3017,6 +3044,7 @@ mod tests {
         let result = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "你好世界".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
@@ -3419,6 +3447,7 @@ mod tests {
         manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "seed".to_owned(),
                 session_id: "resource-timeout".to_owned(),
                 create_if_missing: true,
@@ -3463,6 +3492,7 @@ mod tests {
             manager_for_task
                 .execute(TerminalExecRequest {
                     volume_id: String::new(),
+                    volume_config_dir: String::new(),
                     command: "block-command".to_owned(),
                     session_id: "sess-shared".to_owned(),
                     create_if_missing: true,
@@ -3521,6 +3551,7 @@ mod tests {
             exec_manager
                 .execute(TerminalExecRequest {
                     volume_id: String::new(),
+                    volume_config_dir: String::new(),
                     command: "block-command".to_owned(),
                     session_id: "sess-exec".to_owned(),
                     create_if_missing: true,
@@ -3616,6 +3647,7 @@ mod tests {
             manager
                 .execute(TerminalExecRequest {
                     volume_id: String::new(),
+                    volume_config_dir: String::new(),
                     command: "seed".to_owned(),
                     session_id: session_id.to_owned(),
                     create_if_missing: true,
@@ -3630,6 +3662,7 @@ mod tests {
         let err = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "overflow".to_owned(),
                 session_id: "session-c".to_owned(),
                 create_if_missing: true,
@@ -3653,6 +3686,7 @@ mod tests {
         let missing = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "missing".to_owned(),
                 session_id: "missing".to_owned(),
                 create_if_missing: false,
@@ -3671,6 +3705,7 @@ mod tests {
         let reused = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "reuse".to_owned(),
                 session_id: "session-a".to_owned(),
                 create_if_missing: false,
@@ -3718,6 +3753,7 @@ mod tests {
             manager
                 .execute(TerminalExecRequest {
                     volume_id: String::new(),
+                    volume_config_dir: String::new(),
                     command: "seed".to_owned(),
                     session_id: session_id.to_owned(),
                     create_if_missing: true,
@@ -3758,6 +3794,7 @@ mod tests {
             manager_for_task
                 .execute(TerminalExecRequest {
                     volume_id: String::new(),
+                    volume_config_dir: String::new(),
                     command: "create".to_owned(),
                     session_id: "creating".to_owned(),
                     create_if_missing: true,
@@ -3772,6 +3809,7 @@ mod tests {
         let err = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "overflow".to_owned(),
                 session_id: "second".to_owned(),
                 create_if_missing: true,
@@ -3798,6 +3836,7 @@ mod tests {
         let failed = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "failed".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
@@ -3811,6 +3850,7 @@ mod tests {
         manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "replacement".to_owned(),
                 session_id: "replacement".to_owned(),
                 create_if_missing: true,
@@ -3847,6 +3887,7 @@ mod tests {
             creator_manager
                 .execute(TerminalExecRequest {
                     volume_id: String::new(),
+                    volume_config_dir: String::new(),
                     command: "creator".to_owned(),
                     session_id: "waiter-deadline".to_owned(),
                     create_if_missing: true,
@@ -3860,6 +3901,7 @@ mod tests {
         let waiter_error = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "waiter".to_owned(),
                 session_id: "waiter-deadline".to_owned(),
                 create_if_missing: true,
@@ -3905,6 +3947,7 @@ mod tests {
             creator_manager
                 .execute(TerminalExecRequest {
                     volume_id: String::new(),
+                    volume_config_dir: String::new(),
                     command: "creator".to_owned(),
                     session_id: "creation-deadline".to_owned(),
                     create_if_missing: true,
@@ -3920,6 +3963,7 @@ mod tests {
             waiter_manager
                 .execute(TerminalExecRequest {
                     volume_id: String::new(),
+                    volume_config_dir: String::new(),
                     command: "waiter".to_owned(),
                     session_id: "creation-deadline".to_owned(),
                     create_if_missing: true,
@@ -3978,6 +4022,7 @@ mod tests {
         manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "seed".to_owned(),
                 session_id: "expired".to_owned(),
                 create_if_missing: true,
@@ -4006,6 +4051,7 @@ mod tests {
         let err = manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "overflow".to_owned(),
                 session_id: "replacement".to_owned(),
                 create_if_missing: true,
@@ -4058,6 +4104,7 @@ mod tests {
         manager
             .execute(TerminalExecRequest {
                 volume_id: String::new(),
+                volume_config_dir: String::new(),
                 command: "seed".to_owned(),
                 session_id: "cancelled-cleanup".to_owned(),
                 create_if_missing: true,
@@ -4114,6 +4161,7 @@ mod tests {
             manager_for_creator
                 .execute(TerminalExecRequest {
                     volume_id: String::new(),
+                    volume_config_dir: String::new(),
                     command: "create".to_owned(),
                     session_id: "creating-on-close".to_owned(),
                     create_if_missing: true,
@@ -4159,6 +4207,7 @@ mod tests {
             manager_for_creator
                 .execute(TerminalExecRequest {
                     volume_id: String::new(),
+                    volume_config_dir: String::new(),
                     command: "create".to_owned(),
                     session_id: "stuck-creation".to_owned(),
                     create_if_missing: true,
@@ -4383,6 +4432,7 @@ mod tests {
     fn exec_req(session_id: &str, command: &str, create_if_missing: bool) -> TerminalExecRequest {
         TerminalExecRequest {
             volume_id: String::new(),
+            volume_config_dir: String::new(),
             command: command.to_owned(),
             session_id: session_id.to_owned(),
             create_if_missing,

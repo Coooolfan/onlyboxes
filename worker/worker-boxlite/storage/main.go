@@ -8,24 +8,58 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/onlyboxes/onlyboxes/worker/worker-boxlite/storage/volume"
 )
 
 func run(a []string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	if len(a) == 3 && a[0] == volume.SupervisorMode {
+		return volume.Serve(a[1], a[2])
+	}
+	deadline := time.Now().Add(5 * time.Minute)
+	if len(a) > 0 && (a[0] == "attach" || a[0] == "lifecycle") {
+		deadlineMS, err := strconv.ParseInt(a[len(a)-1], 10, 64)
+		if err != nil {
+			return errors.New("invalid volume deadline")
+		}
+		if deadlineMS > 0 {
+			deadline = time.UnixMilli(deadlineMS)
+		}
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
 	switch {
-	case len(a) == 4 && a[0] == "volume" && a[1] == "supervise":
-		return volume.Serve(a[2], a[3])
-	case len(a) == 4 && a[0] == "provision":
-		return volume.Provision(ctx, a[1], a[2], a[3])
-	case len(a) == 5 && a[0] == "attach":
-		lease, err := volume.Start(ctx, a[1], a[2], a[3], a[4], false)
+	case len(a) == 1 && a[0] == "configure":
+		var cfg volume.Config
+		if err := json.NewDecoder(os.Stdin).Decode(&cfg); err != nil {
+			return errors.New("invalid persistent volume configuration")
+		}
+		dir, err := volume.InstallConfig(cfg)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(dir)
+	case len(a) == 4 && a[0] == "lifecycle":
+		var req volume.LifecycleRequest
+		if err := json.Unmarshal([]byte(a[2]), &req); err != nil {
+			return err
+		}
+		result, err := volume.Manage(ctx, a[1], req)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(result)
+	case len(a) == 3 && a[0] == "verify-backend":
+		return volume.VerifyBackend(a[1], a[2])
+	case len(a) == 6 && a[0] == "attach":
+		lease, err := volume.Attach(ctx, a[1], a[2], a[3], a[4])
 		if err != nil {
 			if lease.ID != "" {
-				return errors.Join(err, volume.Release(ctx, lease.ID))
+				cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+				return errors.Join(err, volume.Release(cleanup, lease.ID))
 			}
 			return err
 		}

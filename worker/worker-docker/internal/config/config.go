@@ -34,7 +34,6 @@ const (
 )
 
 type Config struct {
-	VolumeConfigDir             string
 	ConfigFile                  string
 	ConsoleGRPCTarget           string
 	ConsoleTLS                  bool
@@ -96,7 +95,6 @@ func Load() Config {
 		ConfigFile:                  src.Path(),
 		ConsoleGRPCTarget:           src.stringValue("WORKER_CONSOLE_GRPC_TARGET", defaultConsoleTarget),
 		ConsoleTLS:                  src.get("WORKER_CONSOLE_INSECURE") != "true",
-		VolumeConfigDir:             strings.TrimSpace(src.get("WORKER_VOLUME_CONFIG_DIR")),
 		WorkerID:                    strings.TrimSpace(src.get("WORKER_ID")),
 		WorkerSecret:                strings.TrimSpace(src.get("WORKER_SECRET")),
 		HeartbeatInterval:           time.Duration(heartbeatSec) * time.Second,

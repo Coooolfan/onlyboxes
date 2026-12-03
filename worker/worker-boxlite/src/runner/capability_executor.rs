@@ -40,6 +40,8 @@ struct PythonExecResult {
 struct TerminalExecPayload {
     #[serde(default)]
     volume_id: String,
+    #[serde(default)]
+    volume_backend: String,
     command: String,
     #[serde(default)]
     session_id: String,
@@ -136,6 +138,42 @@ where
                 runtime,
             )
             .await
+        }
+        "volumelifecycle" => {
+            let Ok(payload) = std::str::from_utf8(&dispatch.payload_json) else {
+                return command_error_result(
+                    &command_id,
+                    "invalid_payload",
+                    "invalid volume operation",
+                );
+            };
+            let dir = &cfg.volume_config_dir;
+            if dispatch.deadline_unix_ms <= 0 || dir.is_empty() {
+                return command_error_result(
+                    &command_id,
+                    "invalid_payload",
+                    "invalid volume operation",
+                );
+            }
+            let deadline = dispatch.deadline_unix_ms.to_string();
+            match crate::volume::command(&["lifecycle", dir, payload, &deadline]).await {
+                Ok(payload_json) => connect_request_from_result(CommandResult {
+                    command_id,
+                    payload_json,
+                    ..Default::default()
+                }),
+                Err(error) if error == "persistent volume is in use" => {
+                    command_error_result(&command_id, "volume_in_use", "volume is in use")
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "volume operation failed");
+                    command_error_result(
+                        &command_id,
+                        "volume_operation_failed",
+                        "storage operation could not be completed",
+                    )
+                }
+            }
         }
         _ => command_error_result(
             &command_id,
@@ -275,12 +313,35 @@ where
         }
     };
 
+    let volume_config_dir = if decoded.volume_id.is_empty() {
+        String::new()
+    } else {
+        cfg.volume_config_dir.clone()
+    };
+    if !decoded.volume_backend.is_empty() {
+        if let Err(error) = crate::volume::command(&[
+            "verify-backend",
+            &volume_config_dir,
+            &decoded.volume_backend,
+        ])
+        .await
+        {
+            tracing::warn!(%error, "volume backend verification failed");
+            return command_error_result(
+                command_id,
+                "volume_unavailable",
+                "persistent storage is unavailable",
+            );
+        }
+    }
+
     let exec_result = match runtime
         .run_terminal_exec(
             cfg,
             TerminalExecRequest {
                 command: decoded.command,
                 volume_id: decoded.volume_id,
+                volume_config_dir,
                 session_id: decoded.session_id,
                 create_if_missing: decoded.create_if_missing,
                 lease_ttl_sec: decoded.lease_ttl_sec,
@@ -588,6 +649,16 @@ pub(crate) fn command_dispatch_summary_for_log(capability: &str, payload: &[u8])
                 action,
                 decoded.file_path.len()
             )
+        }
+        "volumelifecycle" => {
+            #[derive(Deserialize)]
+            struct VolumeOperation {
+                operation: String,
+            }
+            match serde_json::from_slice::<VolumeOperation>(payload) {
+                Ok(req) => format!("operation={:?}", req.operation),
+                Err(_) => format!("payload_len={} summary=parse_failed", payload.len()),
+            }
         }
         _ => format!(
             "payload_len={} summary=unsupported_capability",

@@ -2,6 +2,15 @@
 
 package volume
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 func Serve(key, id string) error { return errors.New("persistent storage requires Linux") }
+
+func Manage(_ context.Context, _ string, _ LifecycleRequest) (LifecycleResult, error) {
+	return LifecycleResult{}, errors.New("persistent storage requires Linux")
+}
+
+func VerifyBackend(_, _ string) error { return errors.New("persistent storage requires Linux") }

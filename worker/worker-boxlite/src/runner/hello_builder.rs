@@ -41,7 +41,7 @@ pub(crate) fn build_hello(
         );
     }
 
-    let mut capabilities = vec![
+    let capabilities = vec![
         CapabilityDeclaration {
             name: ECHO_CAPABILITY_NAME.to_owned(),
             max_inflight: cfg.echo_max_inflight,
@@ -63,13 +63,8 @@ pub(crate) fn build_hello(
             max_inflight: cfg.terminal_resource_max_inflight,
         },
     ];
-    if crate::volume::enabled(cfg) {
-        capabilities.push(CapabilityDeclaration {
-            name: "persistentVolume".to_owned(),
-            max_inflight: 1,
-        });
-    }
     Ok(ConnectHello {
+        supports_managed_volumes: crate::volume::supported(),
         node_id: cfg.worker_id.clone(),
         node_name,
         executor_kind: cfg.executor_kind.clone(),
@@ -155,15 +150,10 @@ mod tests {
 
     #[test]
     fn configured_linux_worker_advertises_storage() {
-        let mut cfg = test_config();
-        cfg.volume_config_dir = "/etc/onlyboxes/storage".into();
-        let hello = build_hello(&cfg, 0).unwrap();
+        let cfg = test_config();
         assert_eq!(
-            hello
-                .capabilities
-                .iter()
-                .any(|c| c.name == "persistentVolume"),
-            cfg!(target_os = "linux")
+            build_hello(&cfg, 0).unwrap().supports_managed_volumes,
+            cfg!(target_os = "linux"),
         );
     }
 

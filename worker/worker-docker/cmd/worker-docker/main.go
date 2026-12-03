@@ -15,23 +15,16 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "volume" {
-		var err error
-		switch {
-		case len(os.Args) == 5 && os.Args[2] == "supervise":
-			err = volume.Serve(os.Args[3], os.Args[4])
-		case len(os.Args) == 5 && os.Args[2] == "provision":
-			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-			defer stop()
-			err = volume.Provision(ctx, config.Load().VolumeConfigDir, os.Args[3], os.Args[4])
-		default:
-			err = errors.New("usage: worker-docker volume provision ACCOUNT_ID VOLUME_ID")
-		}
-		if err != nil {
+	if len(os.Args) == 4 && os.Args[1] == volume.SupervisorMode {
+		if err := volume.Serve(os.Args[2], os.Args[3]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 		return
+	}
+	if len(os.Args) != 1 {
+		fmt.Fprintln(os.Stderr, "worker-docker does not accept arguments")
+		os.Exit(2)
 	}
 	cfg := config.Load()
 	logging.Configure(cfg.LogLevel, cfg.LogFormat, cfg.LogAddSource)

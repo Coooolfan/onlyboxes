@@ -15,13 +15,14 @@ import (
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
+	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/volume"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
-func runSession(ctx context.Context, cfg config.Config) error {
+func runSession(ctx context.Context, cfg config.Config, manager *terminalSessionManager) error {
 	conn, err := dial(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("dial console: %w", err)
@@ -59,6 +60,21 @@ func runSession(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("connect_ack.session_id is required")
 	}
 
+	var volumeDir string
+	if settings := ack.GetPersistentVolumeConfig(); settings != nil {
+		volumeDir, err = volume.InstallConfig(volume.Config{
+			Endpoint: settings.GetEndpoint(), Bucket: settings.GetBucket(),
+			AccessKeyID: settings.GetAccessKeyId(), SecretAccessKey: settings.GetSecretAccessKey(),
+			Size: settings.GetSize(), Region: settings.GetRegion(), Prefix: settings.GetPrefix(),
+		})
+		if err != nil {
+			return fmt.Errorf("install volume configuration: %w", err)
+		}
+	}
+	if manager != nil {
+		manager.setVolumeConfigDir(volumeDir)
+	}
+
 	heartbeatInterval := durationFromServer(ack.GetHeartbeatIntervalSec(), cfg.HeartbeatInterval)
 	recoveryResults, err := recoverTerminalSessionsWithTimeout(ctx, cfg.CallTimeout, ack.GetTerminalSessionRecoveryCandidates())
 	if err != nil {
@@ -89,7 +105,7 @@ func runSession(ctx context.Context, cfg config.Config) error {
 	sessionErrCh := make(chan error, 4)
 
 	go senderLoop(sessionCtx, stream, outbound, sessionErrCh)
-	go receiverLoop(sessionCtx, stream, outbound, heartbeatAckCh, sessionErrCh)
+	go receiverLoop(sessionCtx, volumeDir, stream, outbound, heartbeatAckCh, sessionErrCh)
 
 	return heartbeatLoop(sessionCtx, outbound, heartbeatAckCh, sessionErrCh, cfg, sessionID, heartbeatInterval)
 }
@@ -167,6 +183,7 @@ func senderLoop(
 
 func receiverLoop(
 	ctx context.Context,
+	volumeDir string,
 	stream grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse],
 	outbound chan<- *registryv1.ConnectRequest,
 	heartbeatAckCh chan<- *registryv1.HeartbeatAck,
@@ -200,7 +217,7 @@ func receiverLoop(
 			}
 
 			go func(dispatch *registryv1.CommandDispatch) {
-				resultReq := buildCommandResultWithContext(ctx, dispatch)
+				resultReq := buildWorkerCommandResult(ctx, volumeDir, dispatch)
 				if sendErr := enqueueRequest(ctx, outbound, resultReq); sendErr != nil {
 					if errors.Is(sendErr, context.Canceled) || errors.Is(sendErr, context.DeadlineExceeded) {
 						return
@@ -297,6 +314,12 @@ func commandDispatchSummaryForLog(capability string, payload []byte) string {
 			len(path),
 			signedURLPresent,
 		)
+	case strings.ToLower(volume.LifecycleCapability):
+		var req volume.LifecycleRequest
+		if json.Unmarshal(payload, &req) != nil {
+			return parseFailed
+		}
+		return fmt.Sprintf("operation=%q", req.Operation)
 	default:
 		return fmt.Sprintf("payload_len=%d summary=unsupported_capability", len(payload))
 	}

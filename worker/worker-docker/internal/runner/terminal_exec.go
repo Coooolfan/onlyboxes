@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -159,11 +160,12 @@ type terminalSessionManagerConfig struct {
 }
 
 type terminalSessionManager struct {
-	workerID, volumeConfigDir string
-	mu                        sync.Mutex
-	sessions                  map[string]*terminalSession
-	retiringVolumes           map[string]*terminalSession
-	orphanLeases              map[string]struct{}
+	workerID        string
+	volumeConfigDir atomic.Pointer[string]
+	mu              sync.Mutex
+	sessions        map[string]*terminalSession
+	retiringVolumes map[string]*terminalSession
+	orphanLeases    map[string]struct{}
 
 	leaseMinSec               int
 	leaseMaxSec               int
@@ -258,7 +260,6 @@ func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessio
 
 	manager := &terminalSessionManager{
 		workerID:           cfg.WorkerID,
-		volumeConfigDir:    cfg.VolumeConfigDir,
 		sessions:           make(map[string]*terminalSession),
 		leaseMinSec:        leaseMinSec,
 		leaseMaxSec:        leaseMaxSec,
@@ -278,6 +279,7 @@ func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessio
 	}
 	manager.retiringVolumes = make(map[string]*terminalSession)
 	manager.orphanLeases = make(map[string]struct{})
+	manager.setVolumeConfigDir(cfg.VolumeConfigDir)
 	go manager.janitorLoop()
 	return manager
 }

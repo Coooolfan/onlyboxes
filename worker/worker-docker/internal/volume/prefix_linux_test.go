@@ -1,0 +1,84 @@
+package volume
+
+import (
+	"context"
+	"encoding/xml"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestVolumeStoreUsesConfiguredObjectPrefix(t *testing.T) {
+	key := strings.Repeat("a", 64)
+	prefix := "sandbox/prod/" + key + "/"
+	object := prefix + "0000000000000000"
+	token := prefix + "s3backer-mounted"
+	var deleted atomic.Bool
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("delete") {
+			var request struct {
+				Keys []string `xml:"Object>Key"`
+			}
+			if err := xml.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Keys) != 1 || request.Keys[0] != object {
+				t.Errorf("deleted objects = %v, error = %v", request.Keys, err)
+				http.Error(w, "invalid delete", http.StatusBadRequest)
+				return
+			}
+			deleted.Store(true)
+			fmt.Fprint(w, "<DeleteResult/>")
+			return
+		}
+		listPrefix := r.URL.Query().Get("prefix")
+		switch {
+		case listPrefix == token:
+			fmt.Fprintf(w, "<ListBucketResult><Contents><Key>%s</Key></Contents></ListBucketResult>", token)
+		case listPrefix == prefix && !deleted.Load():
+			fmt.Fprintf(w, "<ListBucketResult><Contents><Key>%s</Key></Contents></ListBucketResult>", object)
+		case listPrefix == prefix:
+			fmt.Fprint(w, "<ListBucketResult/>")
+		default:
+			t.Errorf("unexpected list prefix: %q", listPrefix)
+			http.Error(w, "invalid prefix", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	write := func(name, value string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("endpoint", server.URL+"/")
+	write("bucket", "volumes")
+	write("access", "test-id:test-secret")
+	original, err := openVolumeStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("prefix", "onlyboxes")
+	if err := VerifyBackend(dir, original.id); err != nil {
+		t.Fatalf("explicit default prefix changed the backend identity: %v", err)
+	}
+	write("prefix", "sandbox/prod")
+	if err := VerifyBackend(dir, original.id); err == nil {
+		t.Fatal("custom prefix was accepted as the original backend")
+	}
+	store, err := openVolumeStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.checkIdle(context.Background(), key); err != ErrInUse {
+		t.Fatalf("configured prefix mount marker was missed: %v", err)
+	}
+	if err := store.delete(context.Background(), key); err != nil || !deleted.Load() {
+		t.Fatalf("configured prefix deletion failed: %v", err)
+	}
+}

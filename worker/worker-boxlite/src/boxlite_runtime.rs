@@ -291,7 +291,7 @@ fn volume_box_name(name: &str) -> Option<(&str, &str)> {
 }
 
 pub(crate) async fn release_unused_volumes(cfg: &Config) {
-    if !crate::volume::enabled(cfg) {
+    if !crate::volume::can_recover() {
         return;
     }
     let _guard = crate::volume::LIFECYCLE.write().await;
@@ -432,7 +432,7 @@ pub(crate) async fn remove_box(cfg: &Config, box_id: &str) {
     };
 
     let mut volume_lease = None;
-    if crate::volume::enabled(cfg) {
+    if crate::volume::can_recover() {
         if let Ok(Some(b)) = runtime.get(box_id).await {
             if let Ok(info) = b.info().await {
                 if let Some((_, id)) = info.name.as_deref().and_then(volume_box_name) {

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -58,8 +59,8 @@ func Serve(key, id string) error {
 		err = json.NewDecoder(c).Decode(&op)
 		if err == nil {
 			switch op {
-			case "provision", "attach":
-				err = s.attach(op == "provision")
+			case "provision", "adopt", "attach":
+				err = s.attach(op)
 			case "verify":
 				err = s.verify()
 			case "release":
@@ -84,11 +85,15 @@ func Serve(key, id string) error {
 func (s *storage) nbdSocket() string { return filepath.Join(root, "control", s.ID+".nbd") }
 
 func (s *storage) startServer() error {
+	prefix, err := readVolumePrefix(s.Config)
+	if err != nil {
+		return err
+	}
 	args := []string{"-f", "-U", s.nbdSocket(), filepath.Join(s.tools, "lib", "plugin.so"), "blockSize=64K", "blockCacheSize=1024", "listBlocks=true", "accessFile=" + filepath.Join(s.Config, "access"), "statsFileMirror=" + filepath.Join(s.dir(), "stats"), "statsFileMirrorInterval=1000"}
 	for _, option := range []struct {
 		file, param string
 		required    bool
-	}{{"bucket", "bucket", true}, {"endpoint", "baseURL", true}, {"size", "size", false}, {"region", "region", false}, {"vhost", "vhost", false}} {
+	}{{"bucket", "bucket", true}, {"endpoint", "baseURL", true}, {"size", "size", false}, {"region", "region", false}} {
 		b, err := os.ReadFile(filepath.Join(s.Config, option.file))
 		if os.IsNotExist(err) && !option.required {
 			continue
@@ -101,16 +106,7 @@ func (s *storage) startServer() error {
 			return fmt.Errorf("empty %s", option.file)
 		}
 		if option.file == "bucket" {
-			v += "/onlyboxes/" + s.Key
-		}
-		if option.file == "vhost" {
-			if v == "false" {
-				args = append(args, "no-vhost=true")
-				continue
-			}
-			if v != "true" {
-				return errors.New("invalid vhost")
-			}
+			v += "/" + strings.TrimSuffix(volumeObjectPrefix(prefix, s.Key), "/")
 		}
 		args = append(args, option.param+"="+v)
 	}
@@ -173,7 +169,7 @@ func (s *storage) reserveDevice() error {
 	return errors.New("no free Linux NBD device")
 }
 
-func (s *storage) attach(provision bool) error {
+func (s *storage) attach(mode string) error {
 	if s.server != nil {
 		return errors.New("volume already started")
 	}
@@ -189,17 +185,25 @@ func (s *storage) attach(provision bool) error {
 	}
 	s.connected = true
 	s.used = true
-	if provision {
+	newFilesystem := false
+	if mode != "attach" {
 		sig, err := run(ctx, s.tools, "wipefs", "--noheadings", "--output", "TYPE", s.device)
 		if err != nil {
 			return err
 		}
-		if sig != "" {
-			return errors.New("volume is already formatted")
+		switch sig {
+		case "":
+			if mode != "provision" {
+				return errors.New("existing volume has no ext4 filesystem")
+			}
+			if _, err = run(ctx, s.tools, "mke2fs", "-t", "ext4", "-q", "-E", "nodiscard,lazy_itable_init=0,lazy_journal_init=0", s.device); err != nil {
+				return err
+			}
+		case "ext4":
+		default:
+			return errors.New("volume has an unexpected filesystem")
 		}
-		if _, err = run(ctx, s.tools, "mke2fs", "-t", "ext4", "-q", "-E", "nodiscard,lazy_itable_init=0,lazy_journal_init=0", s.device); err != nil {
-			return err
-		}
+		newFilesystem = sig == ""
 	}
 	if err := os.Mkdir(s.Mount(), 0700); err != nil {
 		return err
@@ -208,10 +212,23 @@ func (s *storage) attach(provision bool) error {
 		return err
 	}
 	s.mounted = true
-	if provision {
-		return os.Chmod(s.Mount(), os.ModeSticky|0777)
+	if newFilesystem {
+		if err := os.Chmod(s.Mount(), os.ModeSticky|0777); err != nil {
+			return err
+		}
 	}
-	return nil
+	if mode == "attach" {
+		return nil
+	}
+	sectors, err := os.ReadFile(filepath.Join("/sys/class/block", filepath.Base(s.device), "size"))
+	if err != nil {
+		return err
+	}
+	count, err := strconv.ParseInt(strings.TrimSpace(string(sectors)), 10, 64)
+	if err != nil || count <= 0 || count > (1<<63-1)/512 {
+		return errors.New("invalid volume device size")
+	}
+	return os.WriteFile(filepath.Join(s.dir(), "size"), []byte(strconv.FormatInt(count*512, 10)), 0600)
 }
 
 func (s *storage) verify() error {
@@ -282,7 +299,7 @@ func (s *storage) release() error {
 		s.lock.Close()
 		s.lock = nil
 	}
-	for _, file := range []string{s.Mount(), s.nbdSocket(), filepath.Join(s.dir(), "stats"), filepath.Join(s.dir(), "storage.log"), filepath.Join(s.dir(), "lease.json"), s.dir(), socket(s.ID)} {
+	for _, file := range []string{s.Mount(), s.nbdSocket(), filepath.Join(s.dir(), "stats"), filepath.Join(s.dir(), "size"), filepath.Join(s.dir(), "storage.log"), filepath.Join(s.dir(), "lease.json"), s.dir(), socket(s.ID)} {
 		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
 			return err
 		}

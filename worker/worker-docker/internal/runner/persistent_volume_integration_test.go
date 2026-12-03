@@ -16,7 +16,7 @@ func TestPersistentVolumeHandoff(t *testing.T) {
 	if id == "" {
 		t.Skip("set ONLYBOXES_TEST_SCOPED_VOLUME to a disposable provisioned volume")
 	}
-	cfg := terminalSessionManagerConfig{VolumeConfigDir: os.Getenv("WORKER_VOLUME_CONFIG_DIR"), LeaseMinSec: 1, LeaseDefaultSec: 15, LeaseMaxSec: 120, DockerImage: defaultTerminalExecDockerImage}
+	cfg := terminalSessionManagerConfig{VolumeConfigDir: os.Getenv("ONLYBOXES_TEST_VOLUME_CONFIG_DIR"), LeaseMinSec: 1, LeaseDefaultSec: 15, LeaseMaxSec: 120, DockerImage: defaultTerminalExecDockerImage}
 	first := newTerminalSessionManager(cfg)
 	defer first.Close()
 	second := newTerminalSessionManager(cfg)

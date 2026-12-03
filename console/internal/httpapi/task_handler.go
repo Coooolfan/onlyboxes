@@ -183,6 +183,8 @@ func (h *WorkerHandler) writeTaskSubmitError(c *gin.Context, err error) {
 		c.JSON(http.StatusGatewayTimeout, gin.H{"error": "task timed out"})
 	case status.Code(err) == codes.InvalidArgument:
 		c.JSON(http.StatusBadRequest, gin.H{"error": status.Convert(err).Message()})
+	case status.Code(err) == codes.PermissionDenied:
+		c.JSON(http.StatusForbidden, gin.H{"error": status.Convert(err).Message()})
 	default:
 		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to submit task"})
 	}
@@ -200,8 +202,12 @@ func mapTaskTerminalStatusToHTTP(task grpcserver.TaskSnapshot) int {
 		switch task.ErrorCode {
 		case "no_capacity", terminalExecSessionCapacityCode:
 			return http.StatusTooManyRequests
-		case "no_worker", terminalExecSessionUnavailableCode:
+		case "no_worker", terminalExecSessionUnavailableCode, "volume_unavailable":
 			return http.StatusServiceUnavailable
+		case "volume_not_found":
+			return http.StatusNotFound
+		case "volume_in_use", "volume_not_ready":
+			return http.StatusConflict
 		default:
 			return http.StatusBadGateway
 		}

@@ -36,6 +36,8 @@ async fn run_session_with_builder(
     cfg: &Config,
     command_result_builder: Arc<dyn CommandResultBuilder>,
 ) -> Result<(), RunnerError> {
+    let shutdown = shutdown.child_token();
+    let _session_shutdown = shutdown.clone().drop_guard();
     let (outbound_tx, outbound_rx) = mpsc::channel(64);
     let hello = build_hello(cfg, shared_active_session_count().await)?;
     outbound_tx
@@ -68,6 +70,14 @@ async fn run_session_with_builder(
             "connect_ack.session_id is required".to_owned(),
         ));
     }
+
+    let volume_config_dir = tokio::time::timeout(
+        cfg.call_timeout,
+        crate::volume::configure(ack.persistent_volume_config),
+    )
+    .await
+    .map_err(|_| RunnerError::Message("volume configuration deadline exceeded".to_owned()))?
+    .map_err(|err| RunnerError::Message(format!("install volume configuration: {err}")))?;
 
     let recovery_results = tokio::select! {
         _ = shutdown.cancelled() => return Err(RunnerError::Message("worker shutdown during terminal session recovery".to_owned())),
@@ -144,7 +154,10 @@ async fn run_session_with_builder(
         outbound_tx.clone(),
         heartbeat_ack_tx,
         session_err_tx,
-        cfg.clone(),
+        Config {
+            volume_config_dir,
+            ..cfg.clone()
+        },
         command_result_builder,
     ));
 
@@ -506,6 +519,7 @@ mod tests {
                         session_id: TEST_SESSION_ID.to_owned(),
                         heartbeat_interval_sec: shared.heartbeat_interval_sec,
                         terminal_session_recovery_candidates: Vec::new(),
+                        persistent_volume_config: None,
                     })),
                 }))
                 .await

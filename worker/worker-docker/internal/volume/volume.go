@@ -2,7 +2,6 @@ package volume
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,15 +11,15 @@ import (
 	"path/filepath"
 	"regexp"
 	"syscall"
-	"time"
 
 	"github.com/google/uuid"
 )
 
+const SupervisorMode = "--internal-volume-supervisor"
+
 type Lease struct{ Key, ID, Worker, Session, Config string }
 
 var keyPattern = regexp.MustCompile("^[a-f0-9]{64}$")
-var namePattern = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$")
 
 func (l Lease) dir() string { return filepath.Join(root, "active", l.Key) }
 
@@ -62,8 +61,15 @@ func Owned(worker string) ([]Lease, error) {
 	return out, nil
 }
 
-func Start(ctx context.Context, key, config, worker, session string, provision bool) (Lease, error) {
+func Attach(ctx context.Context, key, config, worker, session string) (Lease, error) {
+	return start(ctx, key, config, worker, session, "attach")
+}
+
+func start(ctx context.Context, key, config, worker, session, operation string) (Lease, error) {
 	var empty Lease
+	if err := ctx.Err(); err != nil {
+		return empty, err
+	}
 	if !Supported() || !filepath.IsAbs(config) || !keyPattern.MatchString(key) {
 		return empty, errors.New("Linux Worker and absolute volume configuration directory required")
 	}
@@ -112,22 +118,22 @@ func Start(ctx context.Context, key, config, worker, session string, provision b
 		return empty, err
 	}
 	defer logFile.Close()
-	cmd := exec.Command(exe, "volume", "supervise", key, l.ID)
+	cmd := exec.Command(exe, SupervisorMode, key, l.ID)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.ExtraFiles = []*os.File{fd}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
+	// After expiry, a delayed dispatch may reserve a directory but cannot start storage.
+	if err := ctx.Err(); err != nil {
+		return empty, err
+	}
 	if err = cmd.Start(); err != nil {
 		return empty, err
 	}
 	started = true
 	listener.SetUnlinkOnClose(false)
 	go cmd.Wait()
-	op := "attach"
-	if provision {
-		op = "provision"
-	}
-	err = Request(ctx, l.ID, op)
+	err = Request(ctx, l.ID, operation)
 	return l, err
 }
 
@@ -156,20 +162,6 @@ func Request(ctx context.Context, id, op string) error {
 		return errors.New(msg)
 	}
 	return nil
-}
-
-func Provision(ctx context.Context, config, account, name string) error {
-	if !namePattern.MatchString(account) || !namePattern.MatchString(name) {
-		return errors.New("invalid account or volume name")
-	}
-	key := fmt.Sprintf("%x", sha256.Sum256([]byte("obx:"+account+":"+name)))
-	l, err := Start(ctx, key, config, "", "", true)
-	if l.ID != "" {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		err = errors.Join(err, Request(cleanup, l.ID, "release"))
-	}
-	return err
 }
 
 func Release(ctx context.Context, id string) error {

@@ -353,13 +353,13 @@ func mapTerminalTaskFailure(task grpcserver.TaskSnapshot) (int, string) {
 	}
 
 	switch code {
-	case terminalExecSessionNotFoundCode:
+	case terminalExecSessionNotFoundCode, "volume_not_found":
 		return http.StatusNotFound, message
-	case terminalExecSessionBusyCode:
+	case terminalExecSessionBusyCode, "volume_in_use", "volume_not_ready":
 		return http.StatusConflict, message
 	case terminalExecSessionCapacityCode:
 		return http.StatusTooManyRequests, message
-	case terminalExecSessionUnavailableCode:
+	case terminalExecSessionUnavailableCode, "volume_unavailable":
 		return http.StatusServiceUnavailable, message
 	case terminalTaskNoWorkerCode:
 		return http.StatusServiceUnavailable, "no online worker supports requested capability"

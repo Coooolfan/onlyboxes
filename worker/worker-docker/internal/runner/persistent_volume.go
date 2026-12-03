@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"os"
 	"time"
 
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
@@ -10,6 +11,17 @@ import (
 
 const volumeKeyLabel = "onlyboxes.volume_key"
 const volumeLeaseLabel = "onlyboxes.volume_lease"
+
+func (m *terminalSessionManager) setVolumeConfigDir(dir string) {
+	m.volumeConfigDir.Store(&dir)
+}
+
+func (m *terminalSessionManager) getVolumeConfigDir() string {
+	if dir := m.volumeConfigDir.Load(); dir != nil {
+		return *dir
+	}
+	return ""
+}
 
 var releaseVolume = func(ctx context.Context, id string) error {
 	start := time.Now()
@@ -22,7 +34,7 @@ var releaseVolume = func(ctx context.Context, id string) error {
 
 func (m *terminalSessionManager) acquireVolume(ctx context.Context, session *terminalSession) (string, error) {
 	start := time.Now()
-	lease, err := volume.Start(ctx, session.volumeKey, m.volumeConfigDir, m.workerID, session.containerName, false)
+	lease, err := volume.Attach(ctx, session.volumeKey, m.getVolumeConfigDir(), m.workerID, session.containerName)
 	session.volumeLease = lease.ID
 	if err != nil {
 		return "", err
@@ -40,11 +52,14 @@ func (m *terminalSessionManager) markVolumeReleasePending(session *terminalSessi
 // A volume supervisor can outlive both the Worker process and its sandbox container.
 func (m *terminalSessionManager) releaseOrphanVolumeLeases(ctx context.Context, expected map[string]struct{}) {
 	worker := m.workerID
-	if worker == "" || m.volumeConfigDir == "" {
+	if worker == "" || !volume.Supported() {
 		return
 	}
 	leases, err := volume.Owned(worker)
 	if err != nil {
+		if os.IsPermission(err) && m.getVolumeConfigDir() == "" {
+			return
+		}
 		logging.Warnf("volume lease discovery failed: %v", err)
 		return
 	}

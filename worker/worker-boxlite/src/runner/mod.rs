@@ -67,12 +67,6 @@ pub async fn run(shutdown: CancellationToken, cfg: Config) -> Result<(), RunnerE
     }
     validate_terminal_max_active_sessions(cfg.terminal_max_active_sessions)?;
     sandbox_proxy::validate_config(&cfg)?;
-    if !cfg.volume_config_dir.is_empty() && !crate::volume::enabled(&cfg) {
-        return Err(RunnerError::Message(
-            "WORKER_VOLUME_CONFIG_DIR requires Linux and an absolute path".into(),
-        ));
-    }
-
     let terminal_manager = terminal_session_manager::shared_terminal_session_manager(&cfg);
     let mut proxy_task = if cfg.proxy_enabled {
         let shutdown = shutdown.clone();
