@@ -98,18 +98,15 @@ Capability behavior:
 
 ## Persistent terminal workspaces
 
-On Linux amd64 and arm64, configure `WORKER_VOLUME_CONFIG_DIR` to enable the `persistentVolume` capability. The host needs KVM, free NBD devices, and privileges to mount ext4. Place the BoxLite home and runtime in directories traversable by the BoxLite jailer, for example a service-owned tree under `/var/lib`. Keep the volume configuration directory private (0700) and its `access` file mode 0600. Use the same S3 endpoint, bucket, logical capacity, and signing settings on participating Workers. [Storage configuration files](../worker-docker/docs/persistent-volumes.md)
+Linux amd64 and arm64 Workers receive the persistent storage configuration from Console during registration. The host needs KVM, free NBD devices, and privileges to mount ext4. Place the BoxLite home and runtime in directories traversable by the BoxLite jailer, for example a service-owned tree under `/var/lib`. [Console storage configuration](../worker-docker/docs/persistent-volumes.md)
 
-```sh
-export WORKER_VOLUME_CONFIG_DIR=/etc/onlyboxes/volume
-worker-boxlite volume provision "$ACCOUNT_ID" project
-```
+Create a volume through Console with `POST /api/v1/volumes`. Use the account's execution token and submit `{"volume_id":"project"}`. When `GET /api/v1/volumes/project` reports `ready`, pass `{"volume_id":"project","command":"pwd && echo ready > state.txt"}` to the terminal API. The microVM starts in `/workspace`.
 
-Pass `{"volume_id":"project","command":"pwd && echo ready > state.txt"}` to the terminal API. The microVM starts in `/workspace`. Its filesystem uses the same account-scoped S3 block format as the Linux Docker Worker. Once the previous session ends and its Worker releases the volume, a new BoxLite or Docker session can read `state.txt`. Use the same account and `volume_id` and omit the old `session_id`. Provision the volume once with either Worker. Serialize new session creation for a volume across Workers. After a disconnect, confirm the previous writer has released the volume before handoff.
+BoxLite and Docker can use the same volume. After the previous session ends and its Worker releases the volume, create a new session with the same account and `volume_id` and omit the old `session_id`. Use `DELETE /api/v1/volumes/project` to delete an idle volume.
 
 Keep the Worker identity and BoxLite home stable across restarts. The Worker verifies the existing supervisor and mount when recovering a persistent Box. Configure the service manager to preserve detached Boxes and storage supervisors across Worker process restarts. On systemd use `KillMode=process` and drain active volumes before shutting down the host.
 
-To run the KVM storage integration test, use an isolated Worker identity, a dedicated BoxLite home, and a disposable S3 bucket configured with `size=64M`. Run `cargo test persistent_volume_survives_box_replacement -- --ignored --nocapture` with the same mount privileges as the Worker. The test creates an account-scoped volume in that bucket.
+To run the KVM storage integration test, use an isolated Worker identity, a dedicated BoxLite home, and a disposable S3 bucket. Point `ONLYBOXES_TEST_VOLUME_CONFIG_DIR` at a test fixture with the endpoint, bucket, access and `size=64M` files. Run `cargo test persistent_volume_survives_box_replacement -- --ignored --nocapture` with the same mount privileges as the Worker. The test creates an account-scoped volume in that bucket.
 
 Defaults:
 - Console target: `127.0.0.1:50051`

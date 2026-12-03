@@ -4,26 +4,22 @@ Deploy the Linux amd64 or arm64 `worker-docker` binary on the Docker daemon host
 
 Run the Worker with Linux mount and block-device privileges and provide free kernel NBD devices. The Docker daemon must see the Worker’s mount at the same host path. When running the Worker in a container, bind `/var/lib/onlyboxes/volumes` there with shared mount propagation. Configure the service manager to preserve volume supervisors across Worker process restarts (for systemd, use a Worker service drop-in with `KillMode=process`). Drain active volumes before stopping the hosting container or shutting down the host.
 
-Set `WORKER_VOLUME_CONFIG_DIR` to an absolute directory on the Docker daemon host. Protect it with mode 0700. The endpoint must be reachable from the Worker.
+Configure the persistent storage backend on Console. Console supplies the settings during the authenticated Worker handshake. Use a TLS-protected gRPC connection across untrusted networks.
 
-| File | Contents |
+| Console environment variable | Value |
 | --- | --- |
-| `endpoint` | S3 base URL ending in a slash, e.g. `https://s3.us-east-1.amazonaws.com/` |
-| `bucket` | Existing bucket name |
-| `access` | One `accessID:accessKey` line, mode 0600 |
-| `size` | Logical volume capacity, e.g. `1G`. Use the same settings on every Worker. |
-| `region` | Optional signing region |
-| `vhost` | Optional virtual-host addressing flag for s3backer |
+| `CONSOLE_VOLUME_ENDPOINT` | S3 base URL, e.g. `https://s3.us-east-1.amazonaws.com/` |
+| `CONSOLE_VOLUME_BUCKET_NAME` | Existing S3 bucket |
+| `CONSOLE_VOLUME_AK`, `CONSOLE_VOLUME_SK` | S3 access key ID and secret |
+| `CONSOLE_VOLUME_SIZE` | Fixed logical volume capacity, e.g. `1G` |
+| `CONSOLE_VOLUME_PREFIX` | Optional object key prefix within the bucket, e.g. `sandbox/prod`. Defaults to `onlyboxes`. |
+| `CONSOLE_VOLUME_REGION` | Optional signing region. Workers use virtual-host addressing when set and path-style addressing when omitted. |
 
-For OSS, use a same-region internal endpoint and the corresponding signing region and virtual-host addressing. Give the Worker access to list the bucket and read, write and delete objects under its volume prefixes. The block size is 64 KiB and the cache holds 1024 blocks.
+The endpoint must be reachable from the Worker. For OSS, use a same-region internal endpoint and the corresponding signing region and virtual-host addressing. Give the credentials permission to list the bucket and read, write and delete objects under its volume prefixes. The block size is 64 KiB and the cache holds 1024 blocks.
 
-## Provision and use
+## Create and use a volume
 
-Set the same environment variables in the operator's shell. Provision using the Console account ID and the volume name that the caller will send.
-
-```sh
-worker-docker volume provision "$ACCOUNT_ID" project
-```
+Create the volume with `POST /api/v1/volumes` on Console. Use the account's execution token and send `{"volume_id":"project"}`. Console dispatches initialization to a Worker with persistent storage configured. Poll `GET /api/v1/volumes/project` until the status is `ready`.
 
 Submit a terminal command using the account's usual authentication.
 
@@ -31,10 +27,10 @@ Submit a terminal command using the account's usual authentication.
 {"volume_id":"project","command":"pwd && echo ready > state.txt"}
 ```
 
-The initial working directory is `/workspace`. Subsequent commands can use the returned session ID. Once the session expires and the Worker finishes synchronization and release, a new Docker or BoxLite session can request the same workspace. Use the same Console account and `volume_id`, omit the old `session_id`, and point both Workers at the same bucket and volume settings. Provision the volume once with either Worker. When several clients share a volume, serialize new session creation across Workers. A Worker disconnect requires confirmation of the old writer's release before handoff.
+The initial working directory is `/workspace`. Subsequent commands can use the returned session ID. Once the session expires and the Worker finishes synchronization and release, a new Docker or BoxLite session can request the same workspace. Use the same Console account and `volume_id`, omit the old `session_id`, and point both Workers at the same bucket and volume settings. Create the volume once. Console checks that the previous Worker has released the volume before admitting a new session.
 
 ## Inspect and retire
 
-The object prefix is `onlyboxes/<sha256>/`, where the digest covers the UTF-8 string `obx:<account_id>:<volume_id>`. While mounted, `/var/lib/onlyboxes/volumes/active/<sha256>/stats` reports s3backer block and object request statistics. Worker logs report mount and synchronization times. A synchronization failure keeps the storage process and the session capacity reservation. The Worker retries cleanup on its janitor interval.
+The object prefix is `<CONSOLE_VOLUME_PREFIX>/<sha256>/`, where the digest covers the UTF-8 string `obx:<account_id>:<volume_id>`. Set the prefix before creating volumes. Changing it leaves existing data at the original prefix. While mounted, `/var/lib/onlyboxes/volumes/active/<sha256>/stats` reports s3backer block and object request statistics. Worker logs report mount and synchronization times. A synchronization failure keeps the storage process and the session capacity reservation. The Worker retries cleanup on its janitor interval.
 
-To decommission a volume, stop new requests for it and confirm release on the owning Worker. Delete objects only under that volume's exact prefix using the bucket's management interface. With bucket versioning enabled, object versions follow the bucket's retention policy.
+Use `DELETE /api/v1/volumes/project` to remove the volume and its objects. Console checks that the volume is idle and blocks new mounts while the Worker removes objects under its exact prefix. With bucket versioning enabled, historical object versions follow the bucket's retention policy.

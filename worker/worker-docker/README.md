@@ -30,7 +30,7 @@ Version and capacity report:
 - the only version source is the binary embedded build version (`dev` when not injected); it cannot be overridden at runtime.
 
 Capability behavior:
-- `worker-docker` hardcodes capability declarations to `echo`, `pythonExec`, `terminalExec`, `terminalLeaseRenew`, and `terminalResource`.
+- `worker-docker` declares `echo`, `pythonExec`, `terminalExec`, `terminalLeaseRenew`, and `terminalResource`. When Console configures storage for a supported Linux Worker, it registers the `persistentVolume` and internal `volumeLifecycle` capabilities.
 - each capability declaration includes `max_inflight` (default `4`, configurable per capability via environment variables).
 - startup logs include execution config summaries for `pythonExec` and `terminalExec` (image/lease/output-limit).
 - command dispatch logs are summary-only and do not include raw command/code/path/message content.

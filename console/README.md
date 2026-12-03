@@ -45,6 +45,10 @@ The console service hosts:
   - `GET /api/v1/sessions` lists confirmed sessions (admin: all accounts by default; non-admin: own account).
   - `POST /api/v1/sessions/:session_id/renew` extends the bound Worker's lease and persists its confirmed expiry. Admins must select the owner with `account_id`; non-admins can renew only their own sessions.
   - renewal uses the internal `terminalLeaseRenew` capability, is monotonic, and does not extend public preview route expiry.
+- persistent volume APIs (execution, bearer token required):
+  - `POST /api/v1/volumes` creates an account-scoped volume at the capacity configured in Console.
+  - `GET /api/v1/volumes` and `GET /api/v1/volumes/:volume_id` return volume status and capacity.
+  - `DELETE /api/v1/volumes/:volume_id` removes an idle volume and its objects.
 - command APIs (execution, bearer token required):
   - `POST /api/v1/commands/echo` for blocking echo command execution.
   - `POST /api/v1/commands/terminal` for blocking terminal command execution over `terminalExec` capability.

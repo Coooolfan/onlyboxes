@@ -100,7 +100,7 @@ Worker 以独立进程运行 nbdkit 和 s3backer，通过本机 Unix socket 把�
 
 ## Docker 与 BoxLite 的卷交接验收
 
-在同一台 Linux amd64 KVM 主机上运行 SeaweedFS 4.56，以 `weed mini` 提供 S3 兼容端点。使用 `worker-boxlite volume provision` 为测试账号置备一个卷，随后通过两种 Worker 的终端会话后端访问同一 `/workspace`。每次切换前均确认原 Worker 已释放卷租约。
+在同一台 Linux amd64 KVM 主机上运行 SeaweedFS 4.56，以 `weed mini` 提供 S3 兼容端点。为测试账号置备一个卷，随后通过两种 Worker 的终端会话后端访问同一 `/workspace`。每次切换前均确认原 Worker 已释放卷租约。
 
 | 会话 | 操作与结果 |
 | --- | --- |
