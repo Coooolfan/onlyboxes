@@ -123,6 +123,22 @@ These variables enable the MCP `exportFile` tool. The tool is registered in `too
 | `CONSOLE_EXPORT_FILE_DOWNLOAD_PRESIGN_TTL_SEC` | No | `3600` | Download presign TTL in seconds |
 | `CONSOLE_EXPORT_RETURN_SCHEMA` | No | `ALL` | Controls which fields `exportFile` returns: `ALL` (`signed_url` + `object_key` + `filename`), `SIGNED_URL` (`signed_url` only), `OBJECTKEY` (`object_key` + `filename` only; skips download URL generation) |
 
+### Persistent volume storage
+
+Console supplies these settings to authenticated Linux Workers during registration. Set the five required variables together to enable persistent volumes.
+
+| Variable | Required when enabled | Description |
+| --- | --- | --- |
+| `CONSOLE_VOLUME_ENDPOINT` | Yes | S3-compatible base URL reachable from the Worker |
+| `CONSOLE_VOLUME_BUCKET_NAME` | Yes | Existing bucket name |
+| `CONSOLE_VOLUME_AK` | Yes | S3 access key ID |
+| `CONSOLE_VOLUME_SK` | Yes | S3 secret access key |
+| `CONSOLE_VOLUME_SIZE` | Yes | Fixed logical capacity per volume, for example `1G` |
+| `CONSOLE_VOLUME_PREFIX` | No | Object key prefix within the bucket. Defaults to `onlyboxes`. |
+| `CONSOLE_VOLUME_REGION` | No | S3 signing region. Workers use virtual-host addressing when set and path-style addressing when omitted. |
+
+See the [persistent storage guide](/en/docs/persistent-storage) for Worker host requirements and volume API examples.
+
 ### JIT Token Authentication
 
 | Variable | Required | Default | Description |

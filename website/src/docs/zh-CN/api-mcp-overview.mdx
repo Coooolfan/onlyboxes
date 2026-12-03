@@ -37,7 +37,7 @@ Console 提供五种鉴权凭据，覆盖不同使用场景：
 | 凭据类型 | Cookie `onlyboxes_console_session` | `Authorization: Bearer obxk_*` | `Authorization: Bearer obx_dashboard_jit_v1.*` | `Authorization: Bearer obx_*` | `Authorization: Bearer obx_jit_v1.*` |
 | 来源 | `POST /api/v1/auth/login` | `POST /api/v1/api-keys`（仅 Cookie） | 外部签名（HMAC-SHA256，`CONSOLE_DASHBOARD_JIT_SIGNING_KEY`） | `POST /api/v1/tokens`（仅 Cookie） | 外部签名（HMAC-SHA256，`CONSOLE_JIT_SIGNING_KEY`） |
 | 有效期 | 12 小时（内存态，console 重启后全部失效） | 持久，直到手动删除 | 无状态；通过 payload `exp` 过期或轮换签名密钥吊销 | 持久，直到手动删除 | 无状态；轮换签名密钥即可吊销 |
-| 适用端点 | 所有管理端点 | 大多数管理端点（只读及部分写） | 用于 worker-sys 配置的部分管理 API | `/api/v1/commands/*`、`/api/v1/tasks*`、`/mcp` | `/api/v1/commands/*`、`/api/v1/tasks*`、`/mcp` |
+| 适用端点 | 所有管理端点 | 大多数管理端点（只读及部分写） | 用于 worker-sys 配置的部分管理 API | `/api/v1/commands/*`、`/api/v1/tasks*`、`/api/v1/volumes*`、`/mcp` | `/api/v1/commands/*`、`/api/v1/tasks*`、`/api/v1/volumes*`、`/mcp` |
 | 主要用途 | Web UI 管理操作 | 程序化管理操作 | 不授予 MCP 访问权的服务端 Dashboard 自动化 | 命令执行与 MCP | 无需预创建账户的第三方执行集成 |
 
 > 以下端点**仅接受 Cookie 会话**，拒绝 API Key Bearer 与 Dashboard JIT：`POST /api/v1/auth/password`、`POST /api/v1/api-keys`、`DELETE /api/v1/api-keys/:api_key_id`，以及所有 `/api/v1/tokens*` 端点。
@@ -1117,6 +1117,23 @@ Sandbox 元数据按 Bearer token 对应账号隔离。执行 Token 与 MCP JIT 
 
 ---
 
+### 持久化卷
+
+使用与终端执行 API 相同的 Bearer Token。Console 从令牌确定卷所属账号。不同账号可以使用相同的卷名。
+
+| 接口 | 行为 |
+| --- | --- |
+| `POST /api/v1/volumes` | 请求体为 `{"volume_id":"project"}`。创建中返回 `202`，已就绪返回 `200`。卷创建中或就绪后重复提交会返回现有卷。卷删除中返回 `409 volume_not_ready`。响应的 `Location` 指向详情。 |
+| `GET /api/v1/volumes` | 按卷名排序，返回 `items`、`total`、`page` 和 `page_size`。页码默认 `1`，每页默认 `20`，最大 `100`。 |
+| `GET /api/v1/volumes/{volume_id}` | 返回卷详情。卷不存在或属于其他账号时返回 `404`。 |
+| `DELETE /api/v1/volumes/{volume_id}` | 删除空闲卷及其数据。接受删除后返回 `202` 和详情 URL，清理完成后详情返回 `404`。 |
+
+`volume_id` 区分大小写，长度为 1 至 256，首字符为英文字母或数字，其余字符还可以使用 `.`、`_`、`:` 和 `-`。容量由 Console 的 `CONSOLE_VOLUME_SIZE` 固定。详情包含 `volume_id`、`status`、`created_at` 和 `updated_at`。状态为 `creating`、`ready` 或 `deleting`，卷就绪后返回 `size_bytes`。后台操作遇到故障时会重试，详情中的 `error_code` 表示最近一次失败原因。
+
+删除时，卷仍被占用返回 `409 volume_in_use`，仍在创建返回 `409 volume_not_ready`，无法确认存储已释放返回 `503 volume_worker_unavailable`。卷进入 `deleting` 后停止接受新挂载。桶开启版本管理时，历史对象版本遵循桶的保留策略。
+
+---
+
 ### 任务 API
 
 Task 适合需要异步执行或结果轮询的场景。所有权按 token 对应账号严格隔离。
@@ -1284,7 +1301,7 @@ Onlyboxes 有两条 JIT 通道，分别使用不同前缀和签名密钥：
 
 | 通道 | 前缀 | 签名密钥 | 必需 Payload | 接受方 | 拒绝方 |
 |------|------|----------|--------------|--------|--------|
-| MCP JIT | `obx_jit_v1.` | `CONSOLE_JIT_SIGNING_KEY` | `iss`、`sub`；可选 `exp` | `/api/v1/commands/*`、`/api/v1/tasks*`、`/mcp` | Dashboard 管理 API |
+| MCP JIT | `obx_jit_v1.` | `CONSOLE_JIT_SIGNING_KEY` | `iss`、`sub`；可选 `exp` | `/api/v1/commands/*`、`/api/v1/tasks*`、`/api/v1/volumes*`、`/mcp` | Dashboard 管理 API |
 | Dashboard JIT | `obx_dashboard_jit_v1.` | `CONSOLE_DASHBOARD_JIT_SIGNING_KEY` | `iss`、`sub`、`scope:"dashboard"`；可选 `exp` | 部分管理 API，例如 worker-sys 配置 | `/mcp` 与 cookie-only 接口 |
 
 两把签名密钥必须不同。这样即使两条通道共享账号派生逻辑，MCP 执行访问权与 Dashboard 自动化访问权仍然彼此隔离。
@@ -1326,7 +1343,7 @@ Payload 示例：
 { "iss": "my-platform", "sub": "user-42", "exp": 1770000000000 }
 ```
 
-**接受端点：** `/api/v1/commands/*`、`/api/v1/tasks*`、`/mcp`
+**接受端点：** `/api/v1/commands/*`、`/api/v1/tasks*`、`/api/v1/volumes*`、`/mcp`
 
 **拒绝端点：** Dashboard 管理 API，包括 worker 与 token 管理路由。
 

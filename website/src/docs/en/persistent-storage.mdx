@@ -10,41 +10,46 @@ export const meta = {
 
 Mount a persistent volume when a project needs to keep source files, dependencies, or build artifacts after its sandbox closes. The terminal starts in `/workspace`. Once the old session ends and its Worker releases the volume, a new session can open those files even if Console schedules it on another storage-enabled Worker.
 
-## 1. Configure a Docker or BoxLite Worker
+## 1. Configure Console and the Workers
 
 Deploy `worker-docker` or `worker-boxlite` on a Linux amd64 or arm64 host. The binary includes the S3 storage tools and extracts them on first use. Prepare an S3-compatible bucket, enable kernel NBD devices and run the Worker with permission to mount filesystems.
 
 - **Docker** requires the daemon to see the mounted directory at the same host path as the Worker.
 - **BoxLite** requires KVM on the host. The BoxLite jailer must be able to reach its runtime and home directories.
 
-Set `WORKER_VOLUME_CONFIG_DIR` in the Worker configuration to an absolute directory on the Worker host, such as `/etc/onlyboxes/volume`. Set its permissions to `0700` and create a file for each setting below. Use the same bucket and volume settings on all participating hosts.
+Set the storage configuration on Console. Console sends it to supported Linux Workers during registration after verifying their credentials. Use a TLS-protected gRPC connection across untrusted networks.
 
-| File | Contents |
+| Console environment variable | Value |
 | --- | --- |
-| `endpoint` | S3 endpoint URL ending in `/` |
-| `bucket` | Existing bucket name |
-| `access` | One `accessID:accessKey` line with file permissions `0600` |
-| `size` | Logical capacity of a volume, for example `1G` |
-| `region`, `vhost` | Optional signing region and virtual-host addressing flag (`true` or `false`) as required by the provider |
+| `CONSOLE_VOLUME_ENDPOINT` | S3 base URL reachable from the Worker |
+| `CONSOLE_VOLUME_BUCKET_NAME` | Existing bucket |
+| `CONSOLE_VOLUME_AK`, `CONSOLE_VOLUME_SK` | S3 access key ID and secret |
+| `CONSOLE_VOLUME_SIZE` | Fixed logical capacity per volume, for example `1G` |
+| `CONSOLE_VOLUME_PREFIX` | Optional object key prefix within the bucket. Defaults to `onlyboxes`. |
+| `CONSOLE_VOLUME_REGION` | Optional signing region. Workers use virtual-host addressing when set and path-style addressing when omitted. |
 
-The credentials need permission to list the bucket and read, write, and delete objects under its volume prefixes. For Alibaba Cloud OSS, use the internal endpoint in the same region as the Workers. Start or restart each Worker so Console can schedule volume requests on it. Storage credentials stay on the host. The sandbox receives the mounted directory.
+Set the prefix before creating volumes. A nested prefix such as `sandbox/prod` stores volume objects under `sandbox/prod/<volume hash>/`. Changing the prefix leaves existing data at the original location.
 
-## 2. Provision a volume for an account
+The credentials need permission to list the bucket and read, write, and delete objects under volume prefixes. For Alibaba Cloud OSS, use the internal endpoint in the same region as the Workers. Restart Console to apply configuration changes. Workers pick up the settings when they reconnect.
 
-In the operator shell, set the same configuration directory. Set `ACCOUNT_ID` to the Console account that will submit execution requests, then create a volume named `project` for that account.
+## 2. Create a volume through the Console API
+
+Set `CONSOLE_URL` to the Console base URL and `ACCESS_TOKEN` to the execution token for the account that will use the volume. Submit the volume name `project`. Console schedules a Worker with persistent storage configured to initialize the volume.
 
 ```bash
-export WORKER_VOLUME_CONFIG_DIR=/etc/onlyboxes/volume
-worker-docker volume provision "$ACCOUNT_ID" project
+curl -sS "$CONSOLE_URL/api/v1/volumes" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"volume_id":"project"}'
 ```
 
-On a BoxLite host, run `worker-boxlite volume provision "$ACCOUNT_ID" project`. Provision each account’s volume once using either backend.
+The initial request returns `202`. Poll `GET /api/v1/volumes/project` and wait until `status` is `ready` before mounting. Repeating the same request for the account returns the existing volume. Docker and BoxLite sessions can take turns using it.
 
-Provisioning creates an ext4 filesystem with the capacity specified in `size`. Run `df -h /workspace` inside the sandbox to check available space. The operator sets capacity at deployment. The execution API does not expose per-volume quotas, account-wide quotas, or resizing.
+Each new volume is formatted as ext4 with the capacity set by `CONSOLE_VOLUME_SIZE`. The volume details report this capacity as `size_bytes` once ready. Run `df -h /workspace` inside the sandbox to see available space.
 
 ## 3. Read a file from a new session
 
-Set `CONSOLE_URL` to the Console root URL and `ACCESS_TOKEN` to an execution token for the account that owns the volume. Omit `session_id` on the first request to create a session with `project` mounted.
+Omit `session_id` on the first request to create a session with `project` mounted.
 
 ```bash
 curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
@@ -64,10 +69,14 @@ curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
 
 With the task API, set `capability` to `terminalExec` and pass the name in `input.volume_id`. With MCP, pass `volume_id` directly in the `terminalExec` tool arguments. [Console API](/en/docs/console-api) · [MCP tools](/en/docs/mcp-tools)
 
-Each volume serves one sandbox at a time. A request for a busy or unprovisioned volume fails before its command runs. If synchronization fails, the Worker retains the volume and retries cleanup. Running processes and files under `/tmp` belong to the original sandbox.
+Each volume serves one sandbox at a time. A new session can mount the volume once it is ready and idle. If synchronization fails, the Worker retains the volume and retries cleanup. Running processes and files under `/tmp` belong to the original sandbox.
 
 ## Handoff between Docker and BoxLite
 
-Once the original Worker has synced and released the volume, create a new session under the same account with the same `volume_id`. Omit the old `session_id`. The files appear in `/workspace` whether Console schedules the new session on Docker or BoxLite. If the original Worker disconnects, confirm that the old writer has released the volume before mounting it on another Worker.
+Once the original Worker has synced and released the volume, create a new session under the same account with the same `volume_id`. Omit the old `session_id`. The files appear in `/workspace` whether Console schedules the new session on Docker or BoxLite. If the last Worker disconnects, Console waits for it to reconnect and confirm release before allowing another Worker to mount the volume.
 
 A round trip from Docker to BoxLite and back was verified on one Linux amd64 KVM host using the SeaweedFS 4.56 S3 endpoint. BoxLite updated a file through a symbolic link created by Docker. A fresh Docker session read the updated contents and confirmed the file still had mode `0640`.
+
+## List and delete volumes
+
+Use the same execution token with `GET /api/v1/volumes` to list the account's volumes. Use `DELETE /api/v1/volumes/project` to delete the volume and its data. A volume still in use returns `409 volume_in_use`. Once Console accepts deletion, it returns `202` and stops new mounts. A `404` from the volume details endpoint confirms deletion. The bucket's retention policy controls how long historical object versions remain.
