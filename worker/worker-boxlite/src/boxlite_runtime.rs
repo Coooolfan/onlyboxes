@@ -212,9 +212,9 @@ pub(crate) async fn recover_terminal_session_box(
                 .await
                 .map_err(|e| lookup(e.to_string()))?
             {
-                crate::volume::command(&["verify", &lease.id])
+                crate::volume::verify(&lease)
                     .await
-                    .map_err(lookup)?;
+                    .map_err(|err| lookup(err.to_string()))?;
                 if found.is_some() {
                     return Err(lookup("multiple volume boxes for session".into()));
                 }
@@ -310,7 +310,7 @@ pub(crate) async fn release_unused_volumes(cfg: &Config) {
             continue;
         }
         if matches!(rt.get(&lease.box_name()).await, Ok(None)) {
-            if let Err(error) = crate::volume::command(&["release", &lease.id]).await {
+            if let Err(error) = crate::volume::release(&lease.id).await {
                 tracing::warn!(%error, lease = %lease.id, "volume release pending");
             }
         }
@@ -447,7 +447,7 @@ pub(crate) async fn remove_box(cfg: &Config, box_id: &str) {
     match tokio::time::timeout(BOX_CLEANUP_TIMEOUT, runtime.remove(box_id, true)).await {
         Ok(Ok(())) => {
             if let Some(id) = volume_lease {
-                if let Err(error) = crate::volume::command(&["release", &id]).await {
+                if let Err(error) = crate::volume::release(&id).await {
                     tracing::warn!(%error, lease = %id, "volume release pending");
                 }
             }

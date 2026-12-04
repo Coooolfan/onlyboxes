@@ -2664,9 +2664,7 @@ mod tests {
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .try_init();
         let cfg = Config::load();
-        let dir = std::env::var("ONLYBOXES_TEST_VOLUME_CONFIG_DIR")
-            .expect("set ONLYBOXES_TEST_VOLUME_CONFIG_DIR to the storage fixture");
-        assert!(std::path::Path::new(&dir).is_absolute());
+        let dir = crate::volume::install_test_config().await.unwrap();
         let request = |session: &str, command: &str, volume: &str| {
             let mut req = exec_req(session, command, true);
             req.volume_id = volume.into();
@@ -2689,14 +2687,22 @@ mod tests {
         }
         let name = Uuid::new_v4().to_string();
         let scoped = format!("obx:integration:{name}");
-        let operation = serde_json::json!({
+        let operation = serde_json::from_value(serde_json::json!({
             "operation": "create",
             "key": terminal_session_id_hash(&scoped)
-        })
-        .to_string();
-        crate::volume::command(&["lifecycle", &dir, &operation, "0"])
-            .await
-            .unwrap();
+        }))
+        .unwrap();
+        crate::volume::manage(
+            &dir,
+            operation,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+                + 300_000,
+        )
+        .await
+        .unwrap();
         let state = tempfile::NamedTempFile::new().unwrap();
         let status = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([

@@ -2,27 +2,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let protoc = protoc_bin_vendored::protoc_bin_path()?;
     std::env::set_var("PROTOC", protoc);
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR")?);
-    if std::env::var("CARGO_CFG_TARGET_OS")? == "linux" {
-        let arch = match std::env::var("CARGO_CFG_TARGET_ARCH")?.as_str() {
-            "x86_64" => "amd64",
-            "aarch64" => "arm64",
-            other => return Err(format!("unsupported Linux architecture {other}").into()),
-        };
-        println!("cargo:rerun-if-changed=storage");
-        println!("cargo:rerun-if-changed=../worker-docker/internal/volume");
-        let status = std::process::Command::new("go")
-            .current_dir("storage")
-            .env("GOOS", "linux")
-            .env("GOARCH", arch)
-            .env("CGO_ENABLED", "0")
-            .args(["build", "-trimpath", "-o"])
-            .arg(out_dir.join("volume-helper"))
-            .arg(".")
-            .status()?;
-        if !status.success() {
-            return Err("building Linux volume helper failed".into());
-        }
-    }
     let test_server_out_dir = out_dir.join("test-server");
     std::fs::create_dir_all(&test_server_out_dir)?;
 

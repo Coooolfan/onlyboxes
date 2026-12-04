@@ -140,7 +140,7 @@ where
             .await
         }
         "volumelifecycle" => {
-            let Ok(payload) = std::str::from_utf8(&dispatch.payload_json) else {
+            let Ok(request) = serde_json::from_slice(&dispatch.payload_json) else {
                 return command_error_result(
                     &command_id,
                     "invalid_payload",
@@ -155,14 +155,20 @@ where
                     "invalid volume operation",
                 );
             }
-            let deadline = dispatch.deadline_unix_ms.to_string();
-            match crate::volume::command(&["lifecycle", dir, payload, &deadline]).await {
-                Ok(payload_json) => connect_request_from_result(CommandResult {
-                    command_id,
-                    payload_json,
-                    ..Default::default()
-                }),
-                Err(error) if error == "persistent volume is in use" => {
+            match crate::volume::manage(dir, request, dispatch.deadline_unix_ms).await {
+                Ok(result) => match serde_json::to_vec(&result) {
+                    Ok(payload_json) => connect_request_from_result(CommandResult {
+                        command_id,
+                        payload_json,
+                        ..Default::default()
+                    }),
+                    Err(_) => command_error_result(
+                        &command_id,
+                        "encode_failed",
+                        "failed to encode volume operation result",
+                    ),
+                },
+                Err(error) if error.is::<crate::volume::InUse>() => {
                     command_error_result(&command_id, "volume_in_use", "volume is in use")
                 }
                 Err(error) => {
@@ -319,12 +325,8 @@ where
         cfg.volume_config_dir.clone()
     };
     if !decoded.volume_backend.is_empty() {
-        if let Err(error) = crate::volume::command(&[
-            "verify-backend",
-            &volume_config_dir,
-            &decoded.volume_backend,
-        ])
-        .await
+        if let Err(error) =
+            crate::volume::verify_backend(&volume_config_dir, &decoded.volume_backend)
         {
             tracing::warn!(%error, "volume backend verification failed");
             return command_error_result(

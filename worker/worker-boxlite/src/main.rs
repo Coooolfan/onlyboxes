@@ -9,12 +9,24 @@ mod volume;
 
 use tokio_util::sync::CancellationToken;
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    #[cfg(target_os = "linux")]
+    if let Some(result) = volume::run_supervisor_command() {
+        if let Err(err) = result {
+            eprintln!("{err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args_os().len() != 1 {
         eprintln!("worker-boxlite does not accept arguments");
         std::process::exit(2);
     }
+    run_worker();
+}
+
+#[tokio::main]
+async fn run_worker() {
     let cfg = config::Config::load();
     logging::configure(&cfg.log_level, &cfg.log_format, cfg.log_add_source);
     if let Some(path) = cfg.config_file.as_deref() {
