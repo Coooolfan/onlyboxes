@@ -352,14 +352,17 @@ func mapTerminalTaskFailure(task grpcserver.TaskSnapshot) (int, string) {
 		message = "terminal command failed"
 	}
 
+	if status := volumeErrorStatus(code); status != 0 {
+		return status, message
+	}
 	switch code {
-	case terminalExecSessionNotFoundCode, "volume_not_found":
+	case terminalExecSessionNotFoundCode:
 		return http.StatusNotFound, message
-	case terminalExecSessionBusyCode, "volume_in_use", "volume_not_ready":
+	case terminalExecSessionBusyCode:
 		return http.StatusConflict, message
 	case terminalExecSessionCapacityCode:
 		return http.StatusTooManyRequests, message
-	case terminalExecSessionUnavailableCode, "volume_unavailable":
+	case terminalExecSessionUnavailableCode:
 		return http.StatusServiceUnavailable, message
 	case terminalTaskNoWorkerCode:
 		return http.StatusServiceUnavailable, "no online worker supports requested capability"

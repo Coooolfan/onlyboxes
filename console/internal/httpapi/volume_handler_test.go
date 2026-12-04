@@ -52,7 +52,11 @@ func TestVolumeAPIUsesExecutionTokenAndAccountScope(t *testing.T) {
 	const item = path + "/project"
 	request(http.MethodGet, path, "", "", http.StatusUnauthorized)
 	request(http.MethodPost, path, tokenA, `{"volume_id":"project","size_bytes":123}`, http.StatusBadRequest)
-	request(http.MethodPost, path, tokenA, `{"volume_id":"project"}`, http.StatusServiceUnavailable)
+	unavailable := request(http.MethodPost, path, tokenA, `{"volume_id":"project"}`, http.StatusServiceUnavailable)
+	var failure struct{ Code string }
+	if err := json.Unmarshal(unavailable.Body.Bytes(), &failure); err != nil || failure.Code != "volume_unavailable" {
+		t.Fatalf("storage unavailable = %s", unavailable.Body)
+	}
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	created := request(http.MethodPost, path, tokenA, `{"volume_id":"project"}`, http.StatusAccepted)
 	if got := created.Header().Get("Location"); got != item {
@@ -66,7 +70,6 @@ func TestVolumeAPIUsesExecutionTokenAndAccountScope(t *testing.T) {
 	request(http.MethodDelete, item, tokenB, "", http.StatusNotFound)
 	request(http.MethodDelete, item, tokenA, "", http.StatusConflict)
 	request(http.MethodPost, "/api/v1/tasks", tokenA, `{"capability":"volumeLifecycle","input":{"operation":"delete"}}`, http.StatusForbidden)
-	request(http.MethodPost, "/api/v1/tasks", tokenA, `{"capability":"volumeCheck","input":{"operation":"check"}}`, http.StatusForbidden)
 
 	list := request(http.MethodGet, path+"?page_size=1", tokenA, "", http.StatusOK)
 	var body struct {

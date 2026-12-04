@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
+	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/volume"
 )
 
 const (
@@ -52,17 +53,12 @@ type terminalExecPayload struct {
 	Command         string `json:"command"`
 	SessionID       string `json:"session_id,omitempty"`
 	VolumeID        string `json:"volume_id,omitempty"`
+	VolumeBackend   string `json:"volume_backend,omitempty"`
 	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 }
 
-type terminalExecRequest struct {
-	VolumeID        string
-	Command         string
-	SessionID       string
-	CreateIfMissing bool
-	LeaseTTLSec     *int
-}
+type terminalExecRequest = terminalExecPayload
 
 type terminalExecRunResult struct {
 	SessionID          string `json:"session_id"`
@@ -113,7 +109,8 @@ func newTerminalExecError(code string, message string) *terminalExecError {
 
 type terminalSession struct {
 	volumeKey, volumeLease string
-	retryRelease           bool
+	volumeConfigDir        string
+	cleanupMu              sync.Mutex
 	sessionID              string
 	containerName          string
 	containerIP            string
@@ -137,17 +134,17 @@ type terminalSession struct {
 }
 
 type terminalSessionManagerConfig struct {
-	WorkerID, VolumeConfigDir string
-	LeaseMinSec               int
-	LeaseMaxSec               int
-	LeaseDefaultSec           int
-	OutputLimitBytes          int
-	ExportMaxBytes            int
-	DockerImage               string
-	MemoryLimit               string
-	CPULimit                  string
-	PidsLimit                 int
-	DockerNetwork             string
+	WorkerID         string
+	LeaseMinSec      int
+	LeaseMaxSec      int
+	LeaseDefaultSec  int
+	OutputLimitBytes int
+	ExportMaxBytes   int
+	DockerImage      string
+	MemoryLimit      string
+	CPULimit         string
+	PidsLimit        int
+	DockerNetwork    string
 	// SessionMaxInflight caps concurrent commands per session. Defaults to 1,
 	// which preserves the original strictly serial behaviour.
 	SessionMaxInflight int
@@ -165,7 +162,6 @@ type terminalSessionManager struct {
 	mu              sync.Mutex
 	sessions        map[string]*terminalSession
 	retiringVolumes map[string]*terminalSession
-	orphanLeases    map[string]struct{}
 
 	leaseMinSec               int
 	leaseMaxSec               int
@@ -278,8 +274,6 @@ func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessio
 		doneCh:             make(chan struct{}),
 	}
 	manager.retiringVolumes = make(map[string]*terminalSession)
-	manager.orphanLeases = make(map[string]struct{})
-	manager.setVolumeConfigDir(cfg.VolumeConfigDir)
 	go manager.janitorLoop()
 	return manager
 }
@@ -335,6 +329,13 @@ func (m *terminalSessionManager) Execute(ctx context.Context, req terminalExecRe
 		return terminalExecRunResult{}, err
 	}
 
+	volumeDir := m.getVolumeConfigDir()
+	if req.VolumeBackend != "" {
+		if err := volume.VerifyBackend(volumeDir, req.VolumeBackend); err != nil {
+			logging.Warnf("volume backend verification failed: %v", err)
+			return terminalExecRunResult{}, newTerminalExecError("volume_unavailable", "persistent storage is unavailable")
+		}
+	}
 	leaseTarget := time.Now().Add(leaseDuration)
 
 	session, created, err := m.claimSession(strings.TrimSpace(req.SessionID), leaseTarget, req.CreateIfMissing, req.VolumeID)
@@ -342,6 +343,9 @@ func (m *terminalSessionManager) Execute(ctx context.Context, req terminalExecRe
 		return terminalExecRunResult{}, err
 	}
 
+	if created {
+		session.volumeConfigDir = volumeDir
+	}
 	if err := m.awaitSessionReady(ctx, session, created); err != nil {
 		return terminalExecRunResult{}, err
 	}
@@ -492,7 +496,7 @@ func (m *terminalSessionManager) janitorLoop() {
 			return
 		case <-ticker.C:
 			m.cleanupExpiredSessions()
-			m.retryOrphanVolumeLeases()
+			m.releaseUnusedVolumes()
 		}
 	}
 }
@@ -502,13 +506,6 @@ func (m *terminalSessionManager) cleanupExpiredSessions() {
 	expired := make([]*terminalSession, 0)
 
 	m.mu.Lock()
-	for _, session := range m.retiringVolumes {
-		if session.retryRelease {
-			session.retryRelease = false
-			expired = append(expired, session)
-			m.cleanupWG.Add(1)
-		}
-	}
 	for _, session := range m.sessions {
 		if session == nil || session.destroying {
 			continue
@@ -936,20 +933,18 @@ func (m *terminalSessionManager) cleanupSession(session *terminalSession) {
 	}
 	if session.volumeKey != "" {
 		<-session.ready
+		session.cleanupMu.Lock()
+		defer session.cleanupMu.Unlock()
+		m.mu.Lock()
+		reserved := session.capacityReserved
+		m.mu.Unlock()
+		if !reserved {
+			return
+		}
 	}
 	removed := m.forceRemoveContainer(session.containerName)
-	if session.volumeLease != "" {
-		if !removed {
-			m.markVolumeReleasePending(session)
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		if err := releaseVolume(ctx, session.volumeLease); err != nil {
-			m.markVolumeReleasePending(session)
-			logging.Warnf("persistent volume release pending: lease=%s err=%v", session.volumeLease, err)
-			return
-		}
+	if session.volumeLease != "" && (!removed || !releaseUnusedVolume(session.volumeLease)) {
+		return
 	}
 	m.releaseCapacityReservation(session)
 }

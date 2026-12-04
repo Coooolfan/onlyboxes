@@ -23,18 +23,23 @@ func (m *terminalSessionManager) getVolumeConfigDir() string {
 	return ""
 }
 
-var releaseVolume = func(ctx context.Context, id string) error {
+var releaseVolume = volume.Release
+
+func releaseUnusedVolume(id string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 	start := time.Now()
-	if err := volume.Release(ctx, id); err != nil {
-		return err
+	if err := releaseVolume(ctx, id); err != nil {
+		logging.Warnf("volume release pending: lease=%s err=%v", id, err)
+		return false
 	}
 	logging.Infof("persistent volume released: lease=%s duration=%s", id, time.Since(start))
-	return nil
+	return true
 }
 
 func (m *terminalSessionManager) acquireVolume(ctx context.Context, session *terminalSession) (string, error) {
 	start := time.Now()
-	lease, err := volume.Attach(ctx, session.volumeKey, m.getVolumeConfigDir(), m.workerID, session.containerName)
+	lease, err := volume.Attach(ctx, session.volumeKey, session.volumeConfigDir, m.workerID, session.containerName)
 	session.volumeLease = lease.ID
 	if err != nil {
 		return "", err
@@ -42,71 +47,44 @@ func (m *terminalSessionManager) acquireVolume(ctx context.Context, session *ter
 	logging.Infof("persistent volume mounted: key=%s duration=%s", session.volumeKey, time.Since(start))
 	return lease.Mount(), nil
 }
-func (m *terminalSessionManager) markVolumeReleasePending(session *terminalSession) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	session.retryRelease = true
+
+// Sweep durable leases as well as retirements whose release reply may have been lost.
+func (m *terminalSessionManager) releaseUnusedVolumes() {
+	var leases []volume.Lease
+	if m.workerID != "" && volume.Supported() {
+		var err error
+		leases, err = volume.Owned(m.workerID)
+		if err != nil && !(os.IsPermission(err) && m.getVolumeConfigDir() == "") {
+			logging.Warnf("volume lease discovery failed: %v", err)
+		}
+	}
+	m.cleanupUnusedVolumeLeases(leases)
 }
 
-// Recovery runs before the reconnected Worker becomes available for dispatch.
-// A volume supervisor can outlive both the Worker process and its sandbox container.
-func (m *terminalSessionManager) releaseOrphanVolumeLeases(ctx context.Context, expected map[string]struct{}) {
-	worker := m.workerID
-	if worker == "" || !volume.Supported() {
-		return
-	}
-	leases, err := volume.Owned(worker)
-	if err != nil {
-		if os.IsPermission(err) && m.getVolumeConfigDir() == "" {
-			return
-		}
-		logging.Warnf("volume lease discovery failed: %v", err)
-		return
-	}
-	for _, lease := range leases {
-		id, name := lease.ID, lease.Session
-		if _, ok := expected[name]; ok {
-			continue
-		}
-		// A failed Docker removal is not evidence that the old writer has stopped.
-		r := runDockerCommand(ctx, "container", "inspect", name)
-		if r.Err != nil || r.ExitCode == 0 || !isNoSuchContainerMessage(r.Stderr) {
-			continue
-		}
-		m.mu.Lock()
-		tracked := false
-		for _, session := range m.retiringVolumes {
-			if session.containerName == name {
-				tracked = true
-				break
-			}
-		}
-		if _, known := m.orphanLeases[id]; !tracked && !known {
-			m.orphanLeases[id] = struct{}{}
-		}
-		m.mu.Unlock()
-	}
-}
-
-// The janitor serializes release retries after reconnect, including failures
-// inherited from a previous Worker process.
-func (m *terminalSessionManager) retryOrphanVolumeLeases() {
+func (m *terminalSessionManager) cleanupUnusedVolumeLeases(leases []volume.Lease) {
 	m.mu.Lock()
-	var helpers []string
-	for id := range m.orphanLeases {
-		helpers = append(helpers, id)
+	managed := make(map[string]bool, len(m.sessions)+len(m.retiringVolumes))
+	for _, s := range m.sessions {
+		managed[s.containerName] = true
+	}
+	retired := make([]*terminalSession, 0, len(m.retiringVolumes))
+	for _, s := range m.retiringVolumes {
+		managed[s.containerName] = true
+		retired = append(retired, s)
 	}
 	m.mu.Unlock()
-	for _, id := range helpers {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		err := releaseVolume(ctx, id)
-		cancel()
-		if err != nil {
-			logging.Warnf("orphan volume release pending: lease=%s err=%v", id, err)
+	for _, s := range retired {
+		m.cleanupSession(s)
+	}
+	for _, lease := range leases {
+		if managed[lease.Session] {
 			continue
 		}
-		m.mu.Lock()
-		delete(m.orphanLeases, id)
-		m.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), terminalExecInspectTimeout)
+		result := runDockerCommand(ctx, "container", "inspect", lease.Session)
+		cancel()
+		if result.Err == nil && result.ExitCode != 0 && isNoSuchContainerMessage(result.Stderr) {
+			releaseUnusedVolume(lease.ID)
+		}
 	}
 }

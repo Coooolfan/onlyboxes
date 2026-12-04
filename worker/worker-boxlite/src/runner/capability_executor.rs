@@ -140,7 +140,7 @@ where
             )
             .await
         }
-        "volumelifecycle" | "volumecheck" => {
+        "volumelifecycle" => {
             let Ok(request) =
                 serde_json::from_slice::<crate::volume::LifecycleRequest>(&dispatch.payload_json)
             else {
@@ -151,10 +151,7 @@ where
                 );
             };
             let dir = &cfg.volume_config_dir;
-            if dispatch.deadline_unix_ms <= 0
-                || dir.is_empty()
-                || request.is_check() != (capability == "volumecheck")
-            {
+            if dispatch.deadline_unix_ms <= 0 || dir.is_empty() {
                 return command_error_result(
                     &command_id,
                     "invalid_payload",
@@ -661,7 +658,7 @@ pub(crate) fn command_dispatch_summary_for_log(capability: &str, payload: &[u8])
                 decoded.file_path.len()
             )
         }
-        "volumelifecycle" | "volumecheck" => {
+        "volumelifecycle" => {
             #[derive(Deserialize)]
             struct VolumeOperation {
                 operation: String,

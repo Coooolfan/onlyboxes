@@ -74,7 +74,6 @@ func (m *terminalSessionManager) Recover(
 	}
 
 	discovered, orphanCleaned := m.cleanupOrphanContainers(ctx, expectedNames)
-	m.releaseOrphanVolumeLeases(ctx, expectedNames)
 	logging.Infof(
 		"terminal recovery completed: executor_kind=docker discovered=%d candidate=%d recovered=%d missing=%d invalid=%d orphan_cleaned=%d duration_ms=%d recovery_failures=%d",
 		discovered, len(results), recoveredCount, missingCount, invalidCount, orphanCleaned,

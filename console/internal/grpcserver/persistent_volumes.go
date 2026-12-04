@@ -17,7 +17,6 @@ import (
 
 const (
 	volumeLifecycleCapability = "volumelifecycle"
-	volumeCheckCapability     = "volumecheck"
 	volumeOperationTimeout    = 5 * time.Minute
 	volumeCheckTimeout        = 5 * time.Second
 	volumeRetryInterval       = 5 * time.Second
@@ -53,19 +52,15 @@ func (s *RegistryService) configureWorkerVolumes(hello *registryv1.ConnectHello)
 	if hello.GetSupportsManagedVolumes() && s.volumeConfig != nil {
 		config = s.volumeConfig
 	}
-	capabilities := make([]*registryv1.CapabilityDeclaration, 0, len(hello.GetCapabilities())+3)
+	capabilities := make([]*registryv1.CapabilityDeclaration, 0, len(hello.GetCapabilities())+1)
 	for _, capability := range hello.GetCapabilities() {
-		switch normalizeCapability(capability.GetName()) {
-		case "persistentvolume", volumeLifecycleCapability, volumeCheckCapability:
-		default:
+		if normalizeCapability(capability.GetName()) != volumeLifecycleCapability {
 			capabilities = append(capabilities, capability)
 		}
 	}
 	if config != nil {
 		capabilities = append(capabilities,
-			&registryv1.CapabilityDeclaration{Name: "persistentVolume", MaxInflight: 1},
-			&registryv1.CapabilityDeclaration{Name: "volumeLifecycle", MaxInflight: 1},
-			&registryv1.CapabilityDeclaration{Name: "volumeCheck", MaxInflight: 4},
+			&registryv1.CapabilityDeclaration{Name: "volumeLifecycle", MaxInflight: 8},
 		)
 	}
 	if config == nil && len(capabilities) == len(hello.GetCapabilities()) {
@@ -264,7 +259,7 @@ func (s *RegistryService) checkVolumeIdle(ctx context.Context, record sqlc.Persi
 	if err != nil {
 		return err
 	}
-	outcome, err := s.dispatchCommand(ctx, volumeCheckCapability, payload, volumeCheckTimeout, dispatchOptions{
+	outcome, err := s.dispatchCommand(ctx, volumeLifecycleCapability, payload, volumeCheckTimeout, dispatchOptions{
 		ownerID: record.OwnerID, targetNodeID: targetNode,
 	})
 	if isCommandErrorCode(outcome.err, "volume_in_use") {
@@ -289,18 +284,29 @@ func (s *RegistryService) volumeWorkerRemoved(ctx context.Context, nodeID string
 	return false, err
 }
 
-func volumeMountError(err error) *CommandExecutionError {
-	code := "volume_unavailable"
+func VolumeErrorCode(err error) string {
 	switch {
 	case errors.Is(err, ErrVolumeNotFound):
-		code = "volume_not_found"
+		return "volume_not_found"
 	case errors.Is(err, ErrVolumeNotReady):
-		code = "volume_not_ready"
+		return "volume_not_ready"
 	case errors.Is(err, ErrVolumeInUse):
-		code = "volume_in_use"
-	case !errors.Is(err, ErrVolumeWorkerUnavailable):
+		return "volume_in_use"
+	case errors.Is(err, ErrInvalidVolumeID):
+		return "invalid_volume_id"
+	case errors.Is(err, ErrVolumeWorkerUnavailable):
+		return "volume_unavailable"
+	default:
+		return "volume_operation_failed"
+	}
+}
+
+func volumeMountError(err error) *CommandExecutionError {
+	code := VolumeErrorCode(err)
+	if code == "volume_operation_failed" {
 		slog.Error("failed to admit volume mount", "error", err)
 		err = ErrVolumeWorkerUnavailable
+		code = VolumeErrorCode(err)
 	}
 	return &CommandExecutionError{Code: code, Message: err.Error()}
 }
@@ -387,7 +393,7 @@ func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.Pe
 		targetNodeID: operationNode,
 	})
 	if err != nil {
-		retry("volume_worker_unavailable", s.nowFn().Add(volumeRetryInterval))
+		retry("volume_unavailable", s.nowFn().Add(volumeRetryInterval))
 		return
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, volumeOperationTimeout)
@@ -404,9 +410,9 @@ func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.Pe
 		return
 	}
 	operationNode = session.nodeID
-	result, err := s.dispatchCommandAttempt(commandCtx, volumeLifecycleCapability, payload, "", session, 0, nil)
+	result, err := s.dispatchCommandAttempt(commandCtx, volumeLifecycleCapability, payload, nil, "", session, 0, nil)
 	if err != nil || result.outcome.completedAt.IsZero() {
-		retry("volume_worker_unavailable", deadline.Add(volumeRetryInterval))
+		retry("volume_unavailable", deadline.Add(volumeRetryInterval))
 		return
 	}
 	if result.outcome.err != nil {
@@ -414,7 +420,7 @@ func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.Pe
 		switch {
 		case op == "create" && isCommandErrorCode(result.outcome.err, "volume_no_nbd_device"):
 			operationNode = ""
-			code = "volume_worker_unavailable"
+			code = "volume_unavailable"
 		case isCommandErrorCode(result.outcome.err, "volume_in_use"):
 			code = "volume_in_use"
 		}

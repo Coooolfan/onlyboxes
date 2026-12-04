@@ -1171,7 +1171,7 @@ Console 在后台调度支持持久化存储的 Worker 初始化卷。新卷的�
 | `401` | — | Bearer Token 缺失或无效 |
 | `409` | `volume_not_ready` | 同名卷正在删除 |
 | `500` | `volume_operation_failed` | Console 未能保存或读取卷记录 |
-| `503` | `volume_worker_unavailable` | Console 未配置卷存储且卷不存在，或卷服务不可用 |
+| `503` | `volume_unavailable` | Console 未配置卷存储且卷不存在，或卷服务不可用 |
 
 #### 查询卷列表
 
@@ -1214,7 +1214,7 @@ Console 在后台调度支持持久化存储的 Worker 初始化卷。新卷的�
 | `400` | `invalid_request` | 分页参数非法 |
 | `401` | — | Bearer Token 缺失或无效 |
 | `500` | `volume_operation_failed` | Console 未能读取卷列表 |
-| `503` | `volume_worker_unavailable` | 卷服务不可用 |
+| `503` | `volume_unavailable` | 卷服务不可用 |
 
 #### 查询卷详情
 
@@ -1250,7 +1250,7 @@ Console 在后台调度支持持久化存储的 Worker 初始化卷。新卷的�
 | `401` | — | Bearer Token 缺失或无效 |
 | `404` | `volume_not_found` | 当前账号下没有该卷 |
 | `500` | `volume_operation_failed` | Console 未能读取卷记录 |
-| `503` | `volume_worker_unavailable` | 卷服务不可用 |
+| `503` | `volume_unavailable` | 卷服务不可用 |
 
 #### 删除卷
 
@@ -1282,7 +1282,7 @@ Console 在后台调度支持持久化存储的 Worker 初始化卷。新卷的�
 | `409` | `volume_in_use` | 卷仍被挂载，或仍有待完成的挂载 |
 | `409` | `volume_not_ready` | 卷仍在创建 |
 | `500` | `volume_operation_failed` | Console 未能读取或更新卷记录 |
-| `503` | `volume_worker_unavailable` | 卷服务不可用，或 Console 无法让 Worker 确认卷已释放 |
+| `503` | `volume_unavailable` | 卷服务不可用，或 Console 无法让 Worker 确认卷已释放 |
 
 ---
 

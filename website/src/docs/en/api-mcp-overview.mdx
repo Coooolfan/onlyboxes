@@ -1171,7 +1171,7 @@ The named volume is already ready. The response body is the same as the volume d
 | `401` | — | Missing or invalid bearer token |
 | `409` | `volume_not_ready` | The named volume is being deleted |
 | `500` | `volume_operation_failed` | Console could not save or read the volume record |
-| `503` | `volume_worker_unavailable` | Volume storage is unconfigured and the volume does not exist, or the volume service is unavailable |
+| `503` | `volume_unavailable` | Volume storage is unconfigured and the volume does not exist, or the volume service is unavailable |
 
 #### List Volumes
 
@@ -1214,7 +1214,7 @@ Lists the current account's volumes and their states in `volume_id` order. Conso
 | `400` | `invalid_request` | Invalid pagination parameters |
 | `401` | — | Missing or invalid bearer token |
 | `500` | `volume_operation_failed` | Console could not read the volume list |
-| `503` | `volume_worker_unavailable` | Volume service unavailable |
+| `503` | `volume_unavailable` | Volume service unavailable |
 
 #### Get Volume Details
 
@@ -1250,7 +1250,7 @@ The `volume_id` path parameter is a volume name in the current account. Console 
 | `401` | — | Missing or invalid bearer token |
 | `404` | `volume_not_found` | No such volume in the current account |
 | `500` | `volume_operation_failed` | Console could not read the volume record |
-| `503` | `volume_worker_unavailable` | Volume service unavailable |
+| `503` | `volume_unavailable` | Volume service unavailable |
 
 #### Delete Volume
 
@@ -1282,7 +1282,7 @@ Poll the details endpoint until it returns `404 volume_not_found`. Console remov
 | `409` | `volume_in_use` | The volume is mounted or has a pending mount |
 | `409` | `volume_not_ready` | The volume is still being created |
 | `500` | `volume_operation_failed` | Console could not read or update the volume record |
-| `503` | `volume_worker_unavailable` | Volume service unavailable, or Console could not get a Worker to confirm release |
+| `503` | `volume_unavailable` | Volume service unavailable, or Console could not get a Worker to confirm release |
 
 ---
 

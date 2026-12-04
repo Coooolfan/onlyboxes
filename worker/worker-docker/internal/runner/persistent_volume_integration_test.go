@@ -16,10 +16,12 @@ func TestPersistentVolumeHandoff(t *testing.T) {
 	if id == "" {
 		t.Skip("set ONLYBOXES_TEST_SCOPED_VOLUME to a disposable provisioned volume")
 	}
-	cfg := terminalSessionManagerConfig{VolumeConfigDir: os.Getenv("ONLYBOXES_TEST_VOLUME_CONFIG_DIR"), LeaseMinSec: 1, LeaseDefaultSec: 15, LeaseMaxSec: 120, DockerImage: defaultTerminalExecDockerImage}
+	cfg := terminalSessionManagerConfig{LeaseMinSec: 1, LeaseDefaultSec: 15, LeaseMaxSec: 120, DockerImage: defaultTerminalExecDockerImage}
 	first := newTerminalSessionManager(cfg)
+	first.setVolumeConfigDir(os.Getenv("ONLYBOXES_TEST_VOLUME_CONFIG_DIR"))
 	defer first.Close()
 	second := newTerminalSessionManager(cfg)
+	second.setVolumeConfigDir(os.Getenv("ONLYBOXES_TEST_VOLUME_CONFIG_DIR"))
 	defer second.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -81,25 +83,57 @@ func TestVolumeCleanupRetriesAfterSyncFailure(t *testing.T) {
 		return nil
 	}
 	manager.cleanupSession(session)
-	if stopped || manager.ActiveSessionCount() != 1 || !session.retryRelease {
+	if stopped || manager.ActiveSessionCount() != 1 {
 		t.Fatal("failed sync released the helper or its capacity reservation")
 	}
 	if _, _, err := manager.claimSession("writer", time.Now().Add(time.Minute), true, "volume"); err == nil {
 		t.Fatal("session ID was reused during volume cleanup")
 	}
 	failSync = false
-	manager.cleanupExpiredSessions()
+	manager.releaseUnusedVolumes()
 	if !stopped || manager.ActiveSessionCount() != 0 {
 		t.Fatal("successful retry did not finish release")
 	}
 }
 
 func TestMain(m *testing.M) {
-	if len(os.Args) == 5 && os.Args[1] == "volume" && os.Args[2] == "supervise" {
-		if err := volume.Serve(os.Args[3], os.Args[4]); err != nil {
+	if len(os.Args) == 4 && os.Args[1] == volume.SupervisorMode {
+		if err := volume.Serve(os.Args[2], os.Args[3]); err != nil {
 			os.Exit(1)
 		}
 		return
 	}
 	os.Exit(m.Run())
+}
+
+func TestVolumeSweepRequiresConfirmedContainerRemoval(t *testing.T) {
+	// A new session owns its container name before Docker creates the container.
+	manager := &terminalSessionManager{sessions: map[string]*terminalSession{
+		"starting": {containerName: "starting"},
+	}}
+	leases := []volume.Lease{
+		{ID: "a", Session: "starting"}, {ID: "b", Session: "running"},
+		{ID: "c", Session: "unknown"}, {ID: "d", Session: "gone"},
+	}
+	oldDocker, oldRelease := runDockerCommand, releaseVolume
+	defer func() { runDockerCommand, releaseVolume = oldDocker, oldRelease }()
+	runDockerCommand = func(_ context.Context, args ...string) dockerCommandResult {
+		switch args[2] {
+		case "running":
+			return dockerCommandResult{}
+		case "unknown":
+			return dockerCommandResult{ExitCode: 1, Stderr: "Docker daemon unavailable"}
+		case "gone":
+			return dockerCommandResult{ExitCode: 1, Stderr: "No such container: gone"}
+		default:
+			t.Fatalf("unexpected container inspection %v", args)
+			return dockerCommandResult{}
+		}
+	}
+	var released []string
+	releaseVolume = func(_ context.Context, id string) error { released = append(released, id); return nil }
+	manager.cleanupUnusedVolumeLeases(leases)
+	if len(released) != 1 || released[0] != "d" {
+		t.Fatalf("released leases = %v", released)
+	}
 }

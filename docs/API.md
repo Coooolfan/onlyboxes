@@ -767,7 +767,7 @@ Use the same Bearer Token as the terminal execution API. Console derives the vol
 
 `volume_id` is case-sensitive and 1 to 256 characters long. It starts with an ASCII letter or digit and can also contain `.`, `_`, `:`, and `-`. Console sets capacity through `CONSOLE_VOLUME_SIZE`. Details include `volume_id`, `status`, `created_at`, and `updated_at`. The status is `creating`, `ready`, or `deleting`. The response includes `size_bytes` once ready. Console reports the last background failure in `error_code`. If the assigned Worker has been removed and the operation outcome is unknown, Console pauses retries and reports `volume_manual_recovery_required`.
 
-Deletion returns `409 volume_in_use` for an occupied volume, `409 volume_not_ready` during creation, or `503 volume_worker_unavailable` when Console cannot confirm release. New mounts are blocked while the volume is `deleting`. On versioned buckets, the bucket's retention policy controls historical object versions.
+Deletion returns `409 volume_in_use` for an occupied volume, `409 volume_not_ready` during creation, or `503 volume_unavailable` when Console cannot confirm release. New mounts are blocked while the volume is `deleting`. On versioned buckets, the bucket's retention policy controls historical object versions.
 
 ---
 

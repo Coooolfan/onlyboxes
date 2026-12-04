@@ -32,59 +32,31 @@ type volumeStore struct {
 }
 
 func openVolumeStore(config string) (volumeStore, error) {
-	read := func(name string) (string, error) {
-		b, err := os.ReadFile(filepath.Join(config, name))
-		return strings.TrimSpace(string(b)), err
-	}
-	endpoint, err := read("endpoint")
+	cfg, err := readConfig(config)
 	if err != nil {
 		return volumeStore{}, err
 	}
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") ||
-		u.User != nil || u.RawQuery != "" || u.Fragment != "" || !strings.HasSuffix(endpoint, "/") {
+	u, err := url.Parse(cfg.Endpoint)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !strings.HasSuffix(cfg.Endpoint, "/") {
 		return volumeStore{}, errors.New("invalid volume endpoint")
 	}
-	bucket, err := read("bucket")
-	if err != nil {
-		return volumeStore{}, err
-	}
-	if bucket == "" || strings.ContainsAny(bucket, "/\\") {
+	if cfg.Bucket == "" || strings.ContainsAny(cfg.Bucket, "/\\") {
 		return volumeStore{}, errors.New("invalid volume bucket")
 	}
-	region, err := read("region")
-	if err != nil && !os.IsNotExist(err) {
-		return volumeStore{}, err
-	}
-	virtualHost := region != ""
+	virtualHost := cfg.Region != ""
+	region := cfg.Region
 	if region == "" {
 		region = "us-east-1"
 	}
-	access, err := read("access")
-	if err != nil {
-		return volumeStore{}, err
-	}
-	accessID, secret, ok := strings.Cut(access, ":")
-	if !ok || accessID == "" || secret == "" || strings.ContainsAny(access, "\r\n") {
-		return volumeStore{}, errors.New("invalid volume credentials")
-	}
-	prefix, err := readVolumePrefix(config)
-	if err != nil {
-		return volumeStore{}, err
-	}
-	backend := endpoint + "\x00" + bucket + "\x00" + strconv.FormatBool(virtualHost)
-	// Existing volume records already identify the backend at the default prefix.
-	if prefix != defaultVolumePrefix {
-		backend += "\x00" + prefix
-	}
+	backend := strings.Join([]string{cfg.Endpoint, cfg.Bucket, strconv.FormatBool(virtualHost), cfg.Prefix}, "\x00")
 	id := fmt.Sprintf("%x", sha256.Sum256([]byte(backend)))
 	client := s3.New(s3.Options{
 		Region:       region,
-		BaseEndpoint: aws.String(endpoint),
-		Credentials:  credentials.NewStaticCredentialsProvider(accessID, secret, ""),
+		BaseEndpoint: aws.String(cfg.Endpoint),
+		Credentials:  credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
 		UsePathStyle: !virtualHost,
 	})
-	return volumeStore{id: id, bucket: bucket, prefix: prefix, client: client}, nil
+	return volumeStore{id: id, bucket: cfg.Bucket, prefix: cfg.Prefix, client: client}, nil
 }
 
 func VerifyBackend(config, want string) error {

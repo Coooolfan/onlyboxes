@@ -769,7 +769,7 @@ Worker 类型：
 
 `volume_id` 区分大小写，长度为 1 至 256，首字符为英文字母或数字，其余字符还可以使用 `.`、`_`、`:` 和 `-`。容量由 Console 的 `CONSOLE_VOLUME_SIZE` 固定。详情包含 `volume_id`、`status`、`created_at` 和 `updated_at`。状态为 `creating`、`ready` 或 `deleting`，卷就绪后返回 `size_bytes`。详情中的 `error_code` 表示最近一次后台操作失败的原因。如果执行操作的 Worker 已移除且结果不明，Console 暂停重试并返回 `volume_manual_recovery_required`。
 
-删除时，卷仍被占用返回 `409 volume_in_use`，仍在创建返回 `409 volume_not_ready`，无法确认存储已释放返回 `503 volume_worker_unavailable`。卷进入 `deleting` 后停止接受新挂载。桶开启版本管理时，历史对象版本遵循桶的保留策略。
+删除时，卷仍被占用返回 `409 volume_in_use`，仍在创建返回 `409 volume_not_ready`，无法确认存储已释放返回 `503 volume_unavailable`。卷进入 `deleting` 后停止接受新挂载。桶开启版本管理时，历史对象版本遵循桶的保留策略。
 
 ---
 

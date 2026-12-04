@@ -429,7 +429,7 @@ var mcpToolParamCatalog = []struct {
 }{
 	{"echo", []string{"message", "timeout_ms"}},
 	{"pythonExec", []string{"code", "timeout_ms"}},
-	{"terminalExec", []string{"command", "session_id", "volume_id", "create_if_missing", "lease_ttl_sec", "timeout_ms"}},
+	{"terminalExec", []string{"command", "session_id", "create_if_missing", "lease_ttl_sec", "timeout_ms"}},
 	{"computerUse", []string{"command", "worker_id", "timeout_ms", "request_id"}},
 	{"readImage", []string{"session_id", "file_path", "timeout_ms"}},
 	{"exportFile", []string{"session_id", "file_path", "timeout_ms"}},

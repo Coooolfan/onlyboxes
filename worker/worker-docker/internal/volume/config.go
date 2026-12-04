@@ -10,8 +10,6 @@ import (
 	"strings"
 )
 
-const defaultVolumePrefix = "onlyboxes"
-
 type Config struct {
 	Endpoint        string `json:"endpoint"`
 	Bucket          string `json:"bucket"`
@@ -22,17 +20,27 @@ type Config struct {
 	Prefix          string `json:"prefix"`
 }
 
+func (cfg Config) validate() error {
+	if cfg.Endpoint == "" || cfg.Bucket == "" || cfg.AccessKeyID == "" || cfg.SecretAccessKey == "" || cfg.Size == "" || cfg.Prefix == "" || strings.Contains(cfg.AccessKeyID, ":") {
+		return errors.New("incomplete persistent volume configuration")
+	}
+	for _, value := range []string{cfg.Endpoint, cfg.Bucket, cfg.Size, cfg.Prefix, cfg.Region, cfg.AccessKeyID, cfg.SecretAccessKey} {
+		if strings.ContainsAny(value, "\r\n") {
+			return errors.New("persistent volume configuration values must be single lines")
+		}
+	}
+
+	return nil
+}
+
 // InstallConfig writes an immutable snapshot for the existing storage tools.
 // A storage supervisor may still be starting with the previous snapshot.
 func InstallConfig(cfg Config) (string, error) {
 	if !Supported() {
 		return "", errors.New("persistent volumes require a Linux amd64 or arm64 Worker")
 	}
-	if cfg.Endpoint == "" || cfg.Bucket == "" || cfg.AccessKeyID == "" || cfg.SecretAccessKey == "" || cfg.Size == "" || strings.Contains(cfg.AccessKeyID, ":") {
-		return "", errors.New("incomplete persistent volume configuration")
-	}
-	if cfg.Prefix == "" {
-		cfg.Prefix = defaultVolumePrefix
+	if err := cfg.validate(); err != nil {
+		return "", err
 	}
 
 	data, err := json.Marshal(cfg)
@@ -62,20 +70,11 @@ func InstallConfig(cfg Config) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(tmp)
-	files := map[string]string{
-		"endpoint": cfg.Endpoint, "bucket": cfg.Bucket, "size": cfg.Size, "prefix": cfg.Prefix,
-		"access": cfg.AccessKeyID + ":" + cfg.SecretAccessKey,
+	if err := os.WriteFile(filepath.Join(tmp, "settings.json"), data, 0600); err != nil {
+		return "", err
 	}
-	if cfg.Region != "" {
-		files["region"] = cfg.Region
-	}
-	for name, value := range files {
-		if strings.ContainsAny(value, "\r\n") {
-			return "", errors.New("persistent volume configuration values must be single lines")
-		}
-		if err := os.WriteFile(filepath.Join(tmp, name), []byte(value+"\n"), 0600); err != nil {
-			return "", err
-		}
+	if err := os.WriteFile(filepath.Join(tmp, "access"), []byte(cfg.AccessKeyID+":"+cfg.SecretAccessKey+"\n"), 0600); err != nil {
+		return "", err
 	}
 	if err := os.Rename(tmp, dest); err != nil {
 		if _, statErr := os.Stat(dest); statErr != nil {
@@ -85,20 +84,16 @@ func InstallConfig(cfg Config) (string, error) {
 	return dest, nil
 }
 
-// The prefix file may be absent in older runtime snapshots and test fixtures.
-func readVolumePrefix(config string) (string, error) {
-	b, err := os.ReadFile(filepath.Join(config, "prefix"))
-	if os.IsNotExist(err) {
-		return defaultVolumePrefix, nil
-	}
+func readConfig(dir string) (Config, error) {
+	var cfg Config
+	data, err := os.ReadFile(filepath.Join(dir, "settings.json"))
 	if err != nil {
-		return "", err
+		return cfg, err
 	}
-	prefix := strings.TrimSpace(string(b))
-	if prefix == "" {
-		return "", errors.New("empty volume prefix")
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return cfg, err
 	}
-	return prefix, nil
+	return cfg, cfg.validate()
 }
 
 func volumeObjectPrefix(prefix, key string) string {

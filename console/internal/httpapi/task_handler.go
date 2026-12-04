@@ -199,15 +199,14 @@ func mapTaskTerminalStatusToHTTP(task grpcserver.TaskSnapshot) int {
 	case grpcserver.TaskStatusCanceled:
 		return http.StatusConflict
 	case grpcserver.TaskStatusFailed:
+		if status := volumeErrorStatus(task.ErrorCode); status != 0 {
+			return status
+		}
 		switch task.ErrorCode {
 		case "no_capacity", terminalExecSessionCapacityCode:
 			return http.StatusTooManyRequests
-		case "no_worker", terminalExecSessionUnavailableCode, "volume_unavailable":
+		case "no_worker", terminalExecSessionUnavailableCode:
 			return http.StatusServiceUnavailable
-		case "volume_not_found":
-			return http.StatusNotFound
-		case "volume_in_use", "volume_not_ready":
-			return http.StatusConflict
 		default:
 			return http.StatusBadGateway
 		}

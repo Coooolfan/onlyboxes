@@ -58,12 +58,6 @@ pub(crate) struct LifecycleRequest {
     not_before_unix_ms: i64,
 }
 
-impl LifecycleRequest {
-    pub(crate) fn is_check(&self) -> bool {
-        self.operation == Operation::Check
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Operation {
@@ -143,7 +137,7 @@ pub(crate) async fn install_test_config() -> anyhow::Result<String> {
         secret_access_key: secret.into(),
         size: read("size")?,
         region: read("region").unwrap_or_default(),
-        prefix: read("prefix").unwrap_or_default(),
+        prefix: read("prefix")?,
     })
     .await
 }

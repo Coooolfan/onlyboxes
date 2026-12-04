@@ -8,8 +8,6 @@ use sha2::{Digest, Sha256};
 use super::{private_dir, write_private};
 use crate::proto::registryv1::PersistentVolumeConfig;
 
-const DEFAULT_PREFIX: &str = "onlyboxes";
-
 #[derive(Deserialize, Serialize)]
 pub(super) struct Settings {
     pub endpoint: String,
@@ -30,11 +28,7 @@ impl Settings {
             secret_access_key: settings.secret_access_key,
             size: settings.size,
             region: settings.region,
-            prefix: if settings.prefix.is_empty() {
-                DEFAULT_PREFIX.into()
-            } else {
-                settings.prefix
-            },
+            prefix: settings.prefix,
         };
         for field in [
             &config.endpoint,
@@ -117,16 +111,13 @@ impl Settings {
 
     // Console stores this identity and compares it across Docker and BoxLite.
     pub(super) fn backend(&self) -> String {
-        let mut identity = format!(
-            "{}\0{}\0{}",
+        let identity = format!(
+            "{}\0{}\0{}\0{}",
             self.endpoint,
             self.bucket,
-            !self.region.is_empty()
+            !self.region.is_empty(),
+            self.prefix
         );
-        if self.prefix != DEFAULT_PREFIX {
-            identity.push('\0');
-            identity.push_str(&self.prefix);
-        }
         format!("{:x}", Sha256::digest(identity))
     }
 

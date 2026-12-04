@@ -228,7 +228,7 @@ func (s *RegistryService) authorizeDirectProxyRoute(ctx context.Context, session
 	if err != nil {
 		return ProxyAuthorization{}, ErrProxyWorkerUnavailable
 	}
-	attempt, err := s.dispatchCommandAttempt(commandCtx, taskCapabilityTerminalProxy, payload, "", picked, 0, nil)
+	attempt, err := s.dispatchCommandAttempt(commandCtx, taskCapabilityTerminalProxy, payload, nil, "", picked, 0, nil)
 	if err != nil {
 		return ProxyAuthorization{}, ErrProxyWorkerUnavailable
 	}

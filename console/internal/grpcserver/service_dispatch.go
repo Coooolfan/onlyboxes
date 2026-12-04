@@ -130,7 +130,20 @@ func (s *RegistryService) dispatchCommand(
 	}
 	defer cancel()
 
-	terminalSessionID := terminalSessionIDFromPayload(capability, payloadJSON)
+	var mount *terminalExecScopedPayload
+	var terminalSessionID string
+	if capability == taskCapabilityTerminalExec {
+		var terminal terminalExecScopedPayload
+		if err := json.Unmarshal(payloadJSON, &terminal); err != nil {
+			return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid terminalExec payload")
+		}
+		terminalSessionID = strings.TrimSpace(terminal.SessionID)
+		if terminal.VolumeID != "" {
+			mount = &terminal
+		}
+	} else {
+		terminalSessionID = terminalSessionIDFromPayload(capability, payloadJSON)
+	}
 	maxAttempts := 1
 	if capability == taskCapabilityTerminalExec && terminalSessionID != "" {
 		maxAttempts = len(s.listOnlineNodeIDsForCapability(capability, options.ownerID))
@@ -146,22 +159,14 @@ func (s *RegistryService) dispatchCommand(
 		taskID:                options.taskID,
 		targetNodeID:          options.targetNodeID,
 	}
-	if capability == taskCapabilityTerminalExec {
-		var volume struct {
-			VolumeID string `json:"volume_id"`
+	if mount != nil {
+		pickOptions.requiresVolume = true
+		owner, id, ok := parseScopedTerminalSessionID(mount.VolumeID)
+		if !ok || owner != options.ownerID {
+			return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid volume scope")
 		}
-		if err := json.Unmarshal(payloadJSON, &volume); err != nil {
-			return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid terminalExec payload")
-		}
-		pickOptions.requiresVolume = volume.VolumeID != ""
-		if pickOptions.requiresVolume {
-			owner, id, ok := parseScopedTerminalSessionID(volume.VolumeID)
-			if !ok || owner != options.ownerID {
-				return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid volume scope")
-			}
-			if _, err := s.getReadyVolume(commandCtx, owner, id); err != nil {
-				return commandOutcome{err: volumeMountError(err)}, nil
-			}
+		if _, err := s.getReadyVolume(commandCtx, owner, id); err != nil {
+			return commandOutcome{err: volumeMountError(err)}, nil
 		}
 	}
 	var lastCapacityOutcome *commandOutcome
@@ -203,6 +208,7 @@ func (s *RegistryService) dispatchCommand(
 			commandCtx,
 			capability,
 			payloadJSON,
+			mount,
 			terminalSessionID,
 			session,
 			terminalRouteReservationID,
@@ -243,6 +249,7 @@ func (s *RegistryService) dispatchCommandAttempt(
 	commandCtx context.Context,
 	capability string,
 	payloadJSON []byte,
+	mount *terminalExecScopedPayload,
 	terminalSessionID string,
 	session *activeSession,
 	terminalRouteReservationID uint64,
@@ -296,22 +303,14 @@ func (s *RegistryService) dispatchCommandAttempt(
 	}
 
 	mountAttempt := false
-	if capability == taskCapabilityTerminalExec {
-		var req terminalExecScopedPayload
-		if err := json.Unmarshal(payloadJSON, &req); err != nil {
+	if mount != nil {
+		payloadJSON, err = s.admitVolumeMount(commandCtx, terminalSessionID, session.nodeID, commandID, *mount)
+		if err != nil {
 			session.releaseCapability(capability)
 			rollbackTerminalRouteReservation()
-			return dispatchAttemptResult{}, status.Error(codes.InvalidArgument, "invalid terminalExec payload")
+			return dispatchAttemptResult{outcome: commandOutcome{err: volumeMountError(err)}}, nil
 		}
-		if req.VolumeID != "" {
-			payloadJSON, err = s.admitVolumeMount(commandCtx, terminalSessionID, session.nodeID, commandID, req)
-			if err != nil {
-				session.releaseCapability(capability)
-				rollbackTerminalRouteReservation()
-				return dispatchAttemptResult{outcome: commandOutcome{err: volumeMountError(err)}}, nil
-			}
-			mountAttempt = true
-		}
+		mountAttempt = true
 	}
 	mountSettled := true
 	if mountAttempt {
@@ -711,12 +710,6 @@ func terminalSessionIDFromPayload(capability string, payload []byte) string {
 		return ""
 	}
 	switch capability {
-	case taskCapabilityTerminalExec:
-		var decoded terminalExecScopedPayload
-		if err := json.Unmarshal(payload, &decoded); err != nil {
-			return ""
-		}
-		return strings.TrimSpace(decoded.SessionID)
 	case taskCapabilityTerminalLeaseRenew:
 		var decoded terminalLeaseRenewPayload
 		if err := json.Unmarshal(payload, &decoded); err != nil {

@@ -196,13 +196,16 @@ pub(crate) fn validate_host() -> Result<()> {
         unsafe { libc::geteuid() } == 0,
         "persistent volumes require running the Worker as root"
     );
+    let status = fs::read_to_string("/proc/thread-self/status")
+        .context("read effective Linux capabilities")?;
+    let effective = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .context("missing CapEff in thread status")?;
+    let mask =
+        u64::from_str_radix(effective.trim(), 16).context("parse effective Linux capabilities")?;
     ensure!(
-        caps::has_cap(
-            None,
-            caps::CapSet::Effective,
-            caps::Capability::CAP_SYS_ADMIN
-        )
-        .context("read effective Linux capabilities")?,
+        mask & (1 << 21) != 0,
         "persistent volumes require effective CAP_SYS_ADMIN"
     );
     Ok(())

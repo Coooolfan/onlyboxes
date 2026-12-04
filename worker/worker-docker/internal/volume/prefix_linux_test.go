@@ -2,6 +2,7 @@ package volume
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"net/http"
@@ -50,24 +51,24 @@ func TestVolumeStoreUsesConfiguredObjectPrefix(t *testing.T) {
 	defer server.Close()
 
 	dir := t.TempDir()
-	write := func(name, value string) {
+	cfg := Config{Endpoint: server.URL + "/", Bucket: "volumes", AccessKeyID: "test-id", SecretAccessKey: "test-secret", Size: "64M", Prefix: "onlyboxes"}
+	writeConfig := func() {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0600); err != nil {
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "settings.json"), data, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write("endpoint", server.URL+"/")
-	write("bucket", "volumes")
-	write("access", "test-id:test-secret")
+	writeConfig()
 	original, err := openVolumeStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	write("prefix", "onlyboxes")
-	if err := VerifyBackend(dir, original.id); err != nil {
-		t.Fatalf("explicit default prefix changed the backend identity: %v", err)
-	}
-	write("prefix", "sandbox/prod")
+	cfg.Prefix = "sandbox/prod"
+	writeConfig()
 	if err := VerifyBackend(dir, original.id); err == nil {
 		t.Fatal("custom prefix was accepted as the original backend")
 	}

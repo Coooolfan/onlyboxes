@@ -4374,7 +4374,6 @@ dependencies = [
  "aws-sigv4",
  "base64 0.22.1",
  "boxlite",
- "caps",
  "flate2",
  "hmac 0.12.1",
  "libc",

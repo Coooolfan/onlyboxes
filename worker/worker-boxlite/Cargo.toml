@@ -30,7 +30,6 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 aws-credential-types = "1"
 aws-sigv4 = "1"
-caps = "0.5"
 flate2 = "1"
 libc = "0.2"
 md-5 = "0.10"

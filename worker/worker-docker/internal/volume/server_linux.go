@@ -103,34 +103,17 @@ func Serve(key, id string) error {
 func (s *storage) nbdSocket() string { return filepath.Join(root, "control", s.ID+".nbd") }
 
 func (s *storage) startServer(mode string) error {
-	prefix, err := readVolumePrefix(s.Config)
+	cfg, err := readConfig(s.Config)
 	if err != nil {
 		return err
 	}
 	args := []string{"-f", "-U", s.nbdSocket(), filepath.Join(s.tools, "lib", "plugin.so"), "blockSize=64K", "blockCacheSize=1024", "listBlocks=true", "accessFile=" + filepath.Join(s.Config, "access"), "statsFileMirror=" + filepath.Join(s.dir(), "stats"), "statsFileMirrorInterval=1000"}
-	for _, option := range []struct {
-		file, param string
-		required    bool
-	}{{"bucket", "bucket", true}, {"endpoint", "baseURL", true}, {"size", "size", true}, {"region", "region", false}} {
-		// s3backer reads the capacity of existing volumes from S3.
-		if option.file == "size" && mode != "provision" {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(s.Config, option.file))
-		if os.IsNotExist(err) && !option.required {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		v := strings.TrimSpace(string(b))
-		if v == "" {
-			return fmt.Errorf("empty %s", option.file)
-		}
-		if option.file == "bucket" {
-			v += "/" + strings.TrimSuffix(volumeObjectPrefix(prefix, s.Key), "/")
-		}
-		args = append(args, option.param+"="+v)
+	args = append(args, "bucket="+cfg.Bucket+"/"+strings.TrimSuffix(volumeObjectPrefix(cfg.Prefix, s.Key), "/"), "baseURL="+cfg.Endpoint)
+	if mode == "provision" {
+		args = append(args, "size="+cfg.Size)
+	}
+	if cfg.Region != "" {
+		args = append(args, "region="+cfg.Region)
 	}
 	cmd := tool(context.Background(), s.tools, "nbdkit", args...)
 	cmd.Stdout = os.Stdout

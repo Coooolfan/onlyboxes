@@ -127,23 +127,28 @@ func volumeStatusURL(id string) string {
 	return "/api/v1/volumes/" + url.PathEscape(id)
 }
 
-func writeVolumeError(c *gin.Context, err error) {
-	code := "volume_operation_failed"
-	httpStatus := http.StatusInternalServerError
-	switch {
-	case errors.Is(err, grpcserver.ErrVolumeNotFound):
-		code, httpStatus = "volume_not_found", http.StatusNotFound
-	case errors.Is(err, grpcserver.ErrVolumeInUse):
-		code, httpStatus = "volume_in_use", http.StatusConflict
-	case errors.Is(err, grpcserver.ErrVolumeNotReady):
-		code, httpStatus = "volume_not_ready", http.StatusConflict
-	case errors.Is(err, grpcserver.ErrInvalidVolumeID):
-		code, httpStatus = "invalid_volume_id", http.StatusBadRequest
-	case errors.Is(err, grpcserver.ErrVolumeWorkerUnavailable):
-		code, httpStatus = "volume_worker_unavailable", http.StatusServiceUnavailable
+func volumeErrorStatus(code string) int {
+	switch code {
+	case "volume_not_found":
+		return http.StatusNotFound
+	case "volume_in_use", "volume_not_ready":
+		return http.StatusConflict
+	case "invalid_volume_id":
+		return http.StatusBadRequest
+	case "volume_unavailable":
+		return http.StatusServiceUnavailable
+	case "volume_operation_failed":
+		return http.StatusInternalServerError
 	default:
+		return 0
+	}
+}
+
+func writeVolumeError(c *gin.Context, err error) {
+	code := grpcserver.VolumeErrorCode(err)
+	if code == "volume_operation_failed" {
 		slog.Error("volume API operation failed", "error", err)
 		err = errors.New("volume operation failed")
 	}
-	c.JSON(httpStatus, gin.H{"error": err.Error(), "code": code})
+	c.JSON(volumeErrorStatus(code), gin.H{"error": err.Error(), "code": code})
 }

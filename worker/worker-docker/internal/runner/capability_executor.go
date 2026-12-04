@@ -15,10 +15,9 @@ import (
 
 func buildWorkerCommandResult(ctx context.Context, config string, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
 	commandID := dispatch.GetCommandId()
-	volumeCheck := strings.EqualFold(dispatch.GetCapability(), volume.CheckCapability)
-	if volumeCheck || strings.EqualFold(dispatch.GetCapability(), volume.LifecycleCapability) {
+	if strings.EqualFold(dispatch.GetCapability(), volume.LifecycleCapability) {
 		var req volume.LifecycleRequest
-		if json.Unmarshal(dispatch.GetPayloadJson(), &req) != nil || dispatch.GetDeadlineUnixMs() <= 0 || volumeCheck != (req.Operation == "check") {
+		if json.Unmarshal(dispatch.GetPayloadJson(), &req) != nil || dispatch.GetDeadlineUnixMs() <= 0 {
 			return commandErrorResult(commandID, "invalid_payload", "invalid volume operation")
 		}
 		ctx, cancel := context.WithDeadline(ctx, time.UnixMilli(dispatch.GetDeadlineUnixMs()))
@@ -41,17 +40,6 @@ func buildWorkerCommandResult(ctx context.Context, config string, dispatch *regi
 		return &registryv1.ConnectRequest{Payload: &registryv1.ConnectRequest_CommandResult{
 			CommandResult: &registryv1.CommandResult{CommandId: commandID, PayloadJson: payload, CompletedUnixMs: time.Now().UnixMilli()},
 		}}
-	}
-	if strings.EqualFold(dispatch.GetCapability(), terminalExecCapabilityName) {
-		var req struct {
-			Backend string `json:"volume_backend"`
-		}
-		if json.Unmarshal(dispatch.GetPayloadJson(), &req) == nil && req.Backend != "" {
-			if err := volume.VerifyBackend(config, req.Backend); err != nil {
-				logging.Warnf("volume backend verification failed: %v", err)
-				return commandErrorResult(commandID, "volume_unavailable", "persistent storage is unavailable")
-			}
-		}
 	}
 	return buildCommandResultWithContext(ctx, dispatch)
 }
@@ -262,13 +250,7 @@ func buildTerminalExecCommandResult(baseCtx context.Context, commandID string, d
 	}
 	defer cancel()
 
-	execResult, err := runTerminalExec(commandCtx, terminalExecRequest{
-		Command:         decoded.Command,
-		SessionID:       decoded.SessionID,
-		VolumeID:        decoded.VolumeID,
-		CreateIfMissing: decoded.CreateIfMissing,
-		LeaseTTLSec:     decoded.LeaseTTLSec,
-	})
+	execResult, err := runTerminalExec(commandCtx, decoded)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return commandErrorResult(commandID, "deadline_exceeded", "command deadline exceeded")
