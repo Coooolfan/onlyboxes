@@ -1119,18 +1119,168 @@ Sandbox metadata is account-scoped by bearer token. Execution tokens and MCP JIT
 
 ### Persistent Volumes
 
-Use the same Bearer Token as the terminal execution API. Console derives the volume owner from the token. Different accounts can use the same volume name.
+These endpoints accept an execution token or an MCP JIT token in `Authorization: Bearer <token>`. Console derives the account from the token. Different accounts can use the same volume name.
 
-| Endpoint | Behavior |
-| --- | --- |
-| `POST /api/v1/volumes` | Submit `{"volume_id":"project"}`. Returns `202` during creation and `200` when ready. Repeating the request returns the existing volume while it is creating or ready. During deletion it returns `409 volume_not_ready`. The `Location` header points to the details endpoint. |
-| `GET /api/v1/volumes` | Lists volumes by name with `items`, `total`, `page`, and `page_size`. The first page is `1`, with `20` items by default and a maximum of `100`. |
-| `GET /api/v1/volumes/{volume_id}` | Returns volume details, or `404` when the volume does not exist in the account. |
-| `DELETE /api/v1/volumes/{volume_id}` | Deletes an idle volume and its data. Returns `202` with the details URL in `Location`. The details endpoint returns `404` after cleanup. |
+Volume API errors include an error message and code, for example `{"error":"volume is in use","code":"volume_in_use"}`. The `error_code` field in a volume record describes the latest background failure. Reading that record still returns `200`.
 
-`volume_id` is case-sensitive and 1 to 256 characters long. It starts with an ASCII letter or digit and can also contain `.`, `_`, `:`, and `-`. Console sets capacity through `CONSOLE_VOLUME_SIZE`. Details include `volume_id`, `status`, `created_at`, and `updated_at`. The status is `creating`, `ready`, or `deleting`. The response includes `size_bytes` once ready. Console retries failed background operations and reports the last failure in `error_code`.
+#### Create Volume
 
-Deletion returns `409 volume_in_use` for an occupied volume, `409 volume_not_ready` during creation, or `503 volume_worker_unavailable` when Console cannot confirm release. New mounts are blocked while the volume is `deleting`. On versioned buckets, the bucket's retention policy controls historical object versions.
+`POST /api/v1/volumes`
+
+Console schedules a Worker that supports persistent storage to initialize the volume in the background. `CONSOLE_VOLUME_SIZE` sets the logical capacity of new volumes. Once volume storage is configured, Console can accept a create request while no Worker is available.
+
+**Request body**
+
+```json
+{
+  "volume_id": "project"
+}
+```
+
+| Field | Type | Required | Constraints |
+|-------|------|----------|-------------|
+| `volume_id` | string | Yes | 1 to 256 characters, case-sensitive. Starts with an ASCII letter or digit. The remaining characters can also include `.`, `_`, `:`, and `-` |
+
+Use `Content-Type: application/json` and send only the `volume_id` field.
+
+**Response `202`**
+
+The volume is being created. A repeated request for the same name in the same account returns the existing record. The `Location` header points to the details endpoint, for example `/api/v1/volumes/project`.
+
+```json
+{
+  "volume_id": "project",
+  "status": "creating",
+  "created_at": "2026-02-21T00:00:00Z",
+  "updated_at": "2026-02-21T00:00:00Z"
+}
+```
+
+Poll the details endpoint until `status` is `ready`, then pass `volume_id` in a terminal request. If background creation fails, Console keeps the volume in `creating` and retries.
+
+**Response `200`**
+
+The named volume is already ready. The response body is the same as the volume details response, and the `Location` header also points to the details endpoint.
+
+**Error codes**
+
+| Status | Code | Description |
+|--------|------|-------------|
+| `400` | `invalid_request` | Invalid request body or extra fields |
+| `400` | `invalid_volume_id` | The volume name fails validation |
+| `401` | — | Missing or invalid bearer token |
+| `409` | `volume_not_ready` | The named volume is being deleted |
+| `500` | `volume_operation_failed` | Console could not save or read the volume record |
+| `503` | `volume_worker_unavailable` | Volume storage is unconfigured and the volume does not exist, or the volume service is unavailable |
+
+#### List Volumes
+
+`GET /api/v1/volumes`
+
+Lists the current account's volumes and their states in `volume_id` order. Console reads the records from its database.
+
+**Query parameters**
+
+| Parameter | Type | Default | Constraints |
+|-----------|------|---------|-------------|
+| `page` | int | `1` | Positive integer |
+| `page_size` | int | `20` | Positive integer, maximum `100` |
+
+**Response `200`**
+
+`total` is the number of volumes in the account. An empty page has `items: []`.
+
+```json
+{
+  "items": [
+    {
+      "volume_id": "project",
+      "status": "ready",
+      "size_bytes": 1073741824,
+      "created_at": "2026-02-21T00:00:00Z",
+      "updated_at": "2026-02-21T00:00:02Z"
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "page_size": 20
+}
+```
+
+**Error codes**
+
+| Status | Code | Description |
+|--------|------|-------------|
+| `400` | `invalid_request` | Invalid pagination parameters |
+| `401` | — | Missing or invalid bearer token |
+| `500` | `volume_operation_failed` | Console could not read the volume list |
+| `503` | `volume_worker_unavailable` | Volume service unavailable |
+
+#### Get Volume Details
+
+`GET /api/v1/volumes/{volume_id}`
+
+The `volume_id` path parameter is a volume name in the current account. Console reads the record from its database, so the details remain available when Workers are offline.
+
+**Response `200`**
+
+```json
+{
+  "volume_id": "project",
+  "status": "ready",
+  "size_bytes": 1073741824,
+  "created_at": "2026-02-21T00:00:00Z",
+  "updated_at": "2026-02-21T00:00:02Z"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `volume_id` | string | Volume name in the current account |
+| `status` | string | `creating` during initialization, `ready` after initialization, or `deleting` during cleanup. Ready volumes can be mounted when idle |
+| `size_bytes` | int | Logical capacity in bytes recorded at creation. Omitted while creating and included when ready or deleting |
+| `created_at` | string | Creation time in RFC3339 |
+| `updated_at` | string | Last record update in RFC3339 |
+| `error_code` | string | Optional. The latest background error, such as `volume_worker_unavailable`, `volume_operation_failed`, or `volume_in_use` |
+
+**Error codes**
+
+| Status | Code | Description |
+|--------|------|-------------|
+| `401` | — | Missing or invalid bearer token |
+| `404` | `volume_not_found` | No such volume in the current account |
+| `500` | `volume_operation_failed` | Console could not read the volume record |
+| `503` | `volume_worker_unavailable` | Volume service unavailable |
+
+#### Delete Volume
+
+`DELETE /api/v1/volumes/{volume_id}`
+
+The `volume_id` path parameter is a volume name in the current account. The volume must be ready and idle. Console checks for pending mounts and asks a Worker to confirm that the volume has been released. For a volume with a mount record, Console sends this check to the Worker that last mounted it.
+
+**Response `202`**
+
+The volume enters `deleting` and stops accepting new mounts. Repeating the request during deletion also returns `202`. The `Location` header points to the details endpoint.
+
+```json
+{
+  "volume_id": "project",
+  "status": "deleting"
+}
+```
+
+Poll the details endpoint until it returns `404 volume_not_found`. Console removes the volume record after the Worker deletes the objects under the volume prefix. If cleanup fails, Console keeps the volume in `deleting` and retries. On versioned buckets, historical object versions follow the bucket's lifecycle rules.
+
+**Error codes**
+
+| Status | Code | Description |
+|--------|------|-------------|
+| `401` | — | Missing or invalid bearer token |
+| `404` | `volume_not_found` | No such volume in the current account, or deletion is complete |
+| `409` | `volume_in_use` | The volume is mounted or has a pending mount |
+| `409` | `volume_not_ready` | The volume is still being created |
+| `500` | `volume_operation_failed` | Console could not read or update the volume record |
+| `503` | `volume_worker_unavailable` | Volume service unavailable, or Console could not get a Worker to confirm release |
 
 ---
 

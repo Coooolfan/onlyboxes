@@ -1119,18 +1119,168 @@ Sandbox 元数据按 Bearer token 对应账号隔离。执行 Token 与 MCP JIT 
 
 ### 持久化卷
 
-使用与终端执行 API 相同的 Bearer Token。Console 从令牌确定卷所属账号。不同账号可以使用相同的卷名。
+这些接口接受执行 Token 或 MCP JIT Token，使用 `Authorization: Bearer <token>`。Console 从令牌确定账号。同一个卷名可以在不同账号下分别使用。
 
-| 接口 | 行为 |
-| --- | --- |
-| `POST /api/v1/volumes` | 请求体为 `{"volume_id":"project"}`。创建中返回 `202`，已就绪返回 `200`。卷创建中或就绪后重复提交会返回现有卷。卷删除中返回 `409 volume_not_ready`。响应的 `Location` 指向详情。 |
-| `GET /api/v1/volumes` | 按卷名排序，返回 `items`、`total`、`page` 和 `page_size`。页码默认 `1`，每页默认 `20`，最大 `100`。 |
-| `GET /api/v1/volumes/{volume_id}` | 返回卷详情。卷不存在或属于其他账号时返回 `404`。 |
-| `DELETE /api/v1/volumes/{volume_id}` | 删除空闲卷及其数据。接受删除后返回 `202` 和详情 URL，清理完成后详情返回 `404`。 |
+卷接口的业务错误返回 `{"error":"volume is in use","code":"volume_in_use"}` 这样的 JSON。卷记录中的 `error_code` 则表示最近一次后台操作失败，查询卷时仍返回 `200`。
 
-`volume_id` 区分大小写，长度为 1 至 256，首字符为英文字母或数字，其余字符还可以使用 `.`、`_`、`:` 和 `-`。容量由 Console 的 `CONSOLE_VOLUME_SIZE` 固定。详情包含 `volume_id`、`status`、`created_at` 和 `updated_at`。状态为 `creating`、`ready` 或 `deleting`，卷就绪后返回 `size_bytes`。后台操作遇到故障时会重试，详情中的 `error_code` 表示最近一次失败原因。
+#### 创建卷
 
-删除时，卷仍被占用返回 `409 volume_in_use`，仍在创建返回 `409 volume_not_ready`，无法确认存储已释放返回 `503 volume_worker_unavailable`。卷进入 `deleting` 后停止接受新挂载。桶开启版本管理时，历史对象版本遵循桶的保留策略。
+`POST /api/v1/volumes`
+
+Console 在后台调度支持持久化存储的 Worker 初始化卷。新卷的逻辑容量由 `CONSOLE_VOLUME_SIZE` 决定。即使暂时没有可用 Worker，只要 Console 已配置卷存储，也可以先受理创建请求。
+
+**请求体**
+
+```json
+{
+  "volume_id": "project"
+}
+```
+
+| 字段 | 类型 | 必填 | 约束 |
+|------|------|------|------|
+| `volume_id` | string | 是 | 1 至 256 个字符，区分大小写。首字符为英文字母或数字，其余字符还可使用 `.`、`_`、`:` 和 `-` |
+
+请求使用 `Content-Type: application/json`，请求体只接受 `volume_id`。
+
+**响应 `202`**
+
+卷正在创建。同一账号重复提交该卷名时，返回已有的创建记录。响应头 `Location` 指向详情，例如 `/api/v1/volumes/project`。
+
+```json
+{
+  "volume_id": "project",
+  "status": "creating",
+  "created_at": "2026-02-21T00:00:00Z",
+  "updated_at": "2026-02-21T00:00:00Z"
+}
+```
+
+轮询详情，等 `status` 变为 `ready` 后，再在终端请求中传入 `volume_id`。后台创建失败时，Console 保留 `creating` 状态并重试。
+
+**响应 `200`**
+
+同名卷已经就绪。响应体与查询详情相同，响应头仍包含 `Location`。
+
+**错误码**
+
+| 状态码 | 错误码 | 说明 |
+|--------|--------|------|
+| `400` | `invalid_request` | 请求体非法，或包含额外字段 |
+| `400` | `invalid_volume_id` | 卷名不符合约束 |
+| `401` | — | Bearer Token 缺失或无效 |
+| `409` | `volume_not_ready` | 同名卷正在删除 |
+| `500` | `volume_operation_failed` | Console 未能保存或读取卷记录 |
+| `503` | `volume_worker_unavailable` | Console 未配置卷存储且卷不存在，或卷服务不可用 |
+
+#### 查询卷列表
+
+`GET /api/v1/volumes`
+
+按 `volume_id` 排序，返回当前账号的卷及其状态。Console 从数据库读取记录。
+
+**查询参数**
+
+| 参数 | 类型 | 默认值 | 约束 |
+|------|------|--------|------|
+| `page` | int | `1` | 正整数 |
+| `page_size` | int | `20` | 正整数，最大 `100` |
+
+**响应 `200`**
+
+`total` 是当前账号的卷总数。当前页无记录时，`items` 为 `[]`。
+
+```json
+{
+  "items": [
+    {
+      "volume_id": "project",
+      "status": "ready",
+      "size_bytes": 1073741824,
+      "created_at": "2026-02-21T00:00:00Z",
+      "updated_at": "2026-02-21T00:00:02Z"
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "page_size": 20
+}
+```
+
+**错误码**
+
+| 状态码 | 错误码 | 说明 |
+|--------|--------|------|
+| `400` | `invalid_request` | 分页参数非法 |
+| `401` | — | Bearer Token 缺失或无效 |
+| `500` | `volume_operation_failed` | Console 未能读取卷列表 |
+| `503` | `volume_worker_unavailable` | 卷服务不可用 |
+
+#### 查询卷详情
+
+`GET /api/v1/volumes/{volume_id}`
+
+路径参数 `volume_id` 是当前账号下的卷名。Console 从数据库读取卷记录，即使 Worker 离线也可以查询。
+
+**响应 `200`**
+
+```json
+{
+  "volume_id": "project",
+  "status": "ready",
+  "size_bytes": 1073741824,
+  "created_at": "2026-02-21T00:00:00Z",
+  "updated_at": "2026-02-21T00:00:02Z"
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `volume_id` | string | 当前账号的卷名 |
+| `status` | string | `creating` 正在初始化，`ready` 已就绪，`deleting` 正在清理。已就绪的卷在空闲时可挂载 |
+| `size_bytes` | int | 建卷时记录的逻辑容量，单位为字节。创建中省略，就绪和删除中均返回 |
+| `created_at` | string | 创建时间，RFC3339 |
+| `updated_at` | string | 最近一次更新记录的时间，RFC3339 |
+| `error_code` | string | 可选。最近一次后台操作的错误码，例如 `volume_worker_unavailable`、`volume_operation_failed` 或 `volume_in_use` |
+
+**错误码**
+
+| 状态码 | 错误码 | 说明 |
+|--------|--------|------|
+| `401` | — | Bearer Token 缺失或无效 |
+| `404` | `volume_not_found` | 当前账号下没有该卷 |
+| `500` | `volume_operation_failed` | Console 未能读取卷记录 |
+| `503` | `volume_worker_unavailable` | 卷服务不可用 |
+
+#### 删除卷
+
+`DELETE /api/v1/volumes/{volume_id}`
+
+路径参数 `volume_id` 是当前账号下的卷名。卷须处于 `ready` 且空闲。Console 会先确认没有待完成的挂载，再请 Worker 检查卷是否已释放。如果有挂载记录，检查会发给最后一次挂载该卷的 Worker。
+
+**响应 `202`**
+
+卷进入 `deleting` 后停止接受新挂载。仍在删除时重复请求也返回 `202`。响应头 `Location` 指向详情。
+
+```json
+{
+  "volume_id": "project",
+  "status": "deleting"
+}
+```
+
+轮询详情，直到返回 `404 volume_not_found`。Worker 清理卷前缀下的对象后，Console 才删除卷记录。后台清理失败时，Console 保留 `deleting` 状态并重试。若桶开启版本控制，历史对象版本遵循桶的生命周期规则。
+
+**错误码**
+
+| 状态码 | 错误码 | 说明 |
+|--------|--------|------|
+| `401` | — | Bearer Token 缺失或无效 |
+| `404` | `volume_not_found` | 当前账号下没有该卷，或已完成删除 |
+| `409` | `volume_in_use` | 卷仍被挂载，或仍有待完成的挂载 |
+| `409` | `volume_not_ready` | 卷仍在创建 |
+| `500` | `volume_operation_failed` | Console 未能读取或更新卷记录 |
+| `503` | `volume_worker_unavailable` | 卷服务不可用，或 Console 无法让 Worker 确认卷已释放 |
 
 ---
 
