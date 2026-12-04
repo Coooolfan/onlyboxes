@@ -12,10 +12,12 @@ export const meta = {
 
 ## 1. 配置 Console 和 Worker
 
-在 Linux amd64 或 arm64 宿主机上部署 `worker-docker` 或 `worker-boxlite`。单个可执行文件内置 S3 存储工具，首次使用卷时自动解包。准备一个 S3 兼容桶，启用 Linux 内核 NBD 设备，并以具备挂载权限的用户运行 Worker。
+在 Linux amd64 或 arm64 宿主机上部署 `worker-docker` 或 `worker-boxlite`。单个可执行文件内置 S3 存储工具，首次使用卷时自动解包。准备一个 S3 兼容桶，并让 Worker 能使用空闲的 Linux NBD 设备、挂载 ext4 文件系统。
 
-- **Docker**：确保 Docker 守护进程能通过与 Worker 相同的宿主机路径访问挂载目录。
-- **BoxLite**：确保宿主机支持 KVM，并允许 BoxLite 的隔离进程访问其运行时目录和主目录。
+- **Docker**：确保 Docker 守护进程能通过与 Worker 相同的宿主机路径访问挂载目录。若 Worker 本身运行在容器中，以共享挂载传播的方式将宿主机的 `/var/lib/onlyboxes/volumes` 绑定到容器内的同一路径。
+- **BoxLite**：确保宿主机支持 KVM，并允许 BoxLite 的隔离进程访问其运行时目录和主目录。重启 Worker 时保留原有 Worker ID 和 `WORKER_BOXLITE_HOME`，以便恢复会话。
+
+如果由 systemd 管理 Worker，在服务的 `[Service]` 中设置 `KillMode=process`，让卷管理进程在 Worker 重启时继续运行。停止 Worker 所在的容器或关闭宿主机之前，先结束使用卷的会话，并等待同步完成、卷释放。
 
 在 Console 设置以下环境变量。Console 在校验 Worker 凭据后通过注册连接下发配置。Worker 跨不受信任的网络连接 Console 时，使用 TLS 保护 gRPC 连接。
 
@@ -28,7 +30,7 @@ export const meta = {
 | `CONSOLE_VOLUME_PREFIX` | 可选的桶内对象键前缀，默认 `onlyboxes`。 |
 | `CONSOLE_VOLUME_REGION` | 可选的签名地域。设置时使用虚拟主机寻址，省略时使用路径寻址。 |
 
-请在创建卷之前设置前缀。比如前缀为 `sandbox/prod` 时，卷对象存放在 `sandbox/prod/<卷哈希>/`。更改前缀后，已有数据仍留在原位置。
+请在创建卷之前确定容量和前缀。比如前缀为 `sandbox/prod` 时，卷对象存放在 `sandbox/prod/<卷哈希>/`。容量格式和修改设置对已有卷的影响见 [Console 配置](/zh-CN/docs/console-config)。
 
 凭据需要能列举桶，并读写和删除卷前缀下的对象。使用阿里云 OSS 时，建议让 Worker 与桶位于同一地域，使用内网端点。修改配置后重启 Console，Worker 重连时获取配置。
 
@@ -45,7 +47,7 @@ curl -sS "$CONSOLE_URL/api/v1/volumes" \
 
 首次创建返回 `202`。查询 `GET /api/v1/volumes/project`，等 `status` 变为 `ready` 再挂载。用同一账号重复提交同一卷名会返回现有卷。该卷可以供 Docker 和 BoxLite 的会话接力使用。
 
-每个新卷按 Console 的 `CONSOLE_VOLUME_SIZE` 格式化为 ext4。卷就绪后，详情中的 `size_bytes` 表示卷容量。在沙盒内可用 `df -h /workspace` 查看可用空间。
+每个新卷按 Console 的 `CONSOLE_VOLUME_SIZE` 格式化为 ext4。卷就绪后，详情中的 `size_bytes` 表示逻辑容量。在沙盒内可用 `df -h /workspace` 查看文件系统的可用空间。新卷就绪时，S3 里存的是 ext4 初始化产生的非零块。后续存储占用随非零块写入而变化。
 
 ## 3. 在新会话中读回文件
 
@@ -73,10 +75,8 @@ curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
 
 ## Docker 与 BoxLite 之间的交接
 
-等原 Worker 同步并释放卷后，用同一账号和相同的 `volume_id` 创建新会话，省略旧的 `session_id`。无论新会话调度到 Docker 还是 BoxLite，文件都在 `/workspace`。如果上一次挂载卷的 Worker 失联，Console 会等它恢复连接并确认卷已释放，再允许其他 Worker 挂载。
-
-在同一台 Linux amd64 KVM 主机上，使用 SeaweedFS 4.56 的 S3 端点验证了 Docker → BoxLite → Docker 的往返交接。BoxLite 通过 Docker 创建的符号链接修改文件，新的 Docker 会话读回了修改后的内容，文件权限仍为 `0640`。
+等原 Worker 同步并释放卷后，用同一账号和相同的 `volume_id` 创建新会话，省略旧的 `session_id`。只要两个 Worker 使用同一套存储配置，新会话调度到 Docker 或 BoxLite 都能在 `/workspace` 继续使用原有文件。如果上一次挂载卷的 Worker 失联，Console 会等它恢复连接并确认卷已释放，再允许其他 Worker 挂载。
 
 ## 查看和删除卷
 
-用同一执行令牌调用 `GET /api/v1/volumes` 查看该账号的卷。用 `DELETE /api/v1/volumes/project` 删除卷及其数据。卷仍在使用时返回 `409 volume_in_use`。接受删除后返回 `202`，卷停止接受新挂载。查询详情返回 `404` 时，表示删除已完成。对象存储中历史版本的保留时间由桶策略决定。
+用同一执行令牌调用 `GET /api/v1/volumes` 查看该账号的卷。用 `DELETE /api/v1/volumes/project` 删除卷。卷仍在使用时返回 `409 volume_in_use`。接受删除后返回 `202`，卷停止接受新挂载。Worker 清理卷前缀下的 S3 对象后，查询详情返回 `404`。如果桶开启了版本控制，历史对象版本仍按桶的生命周期规则保留。

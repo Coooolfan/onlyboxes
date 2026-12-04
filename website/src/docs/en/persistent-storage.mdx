@@ -12,10 +12,12 @@ Mount a persistent volume when a project needs to keep source files, dependencie
 
 ## 1. Configure Console and the Workers
 
-Deploy `worker-docker` or `worker-boxlite` on a Linux amd64 or arm64 host. The binary includes the S3 storage tools and extracts them on first use. Prepare an S3-compatible bucket, enable kernel NBD devices and run the Worker with permission to mount filesystems.
+Deploy `worker-docker` or `worker-boxlite` on a Linux amd64 or arm64 host. The binary includes the S3 storage tools and extracts them on first use. Prepare an S3-compatible bucket and give the Worker access to free Linux NBD devices and permission to mount ext4 filesystems.
 
-- **Docker** requires the daemon to see the mounted directory at the same host path as the Worker.
-- **BoxLite** requires KVM on the host. The BoxLite jailer must be able to reach its runtime and home directories.
+- **Docker** requires the daemon to see the mounted directory at the same host path as the Worker. If the Worker runs in a container, bind-mount the host's `/var/lib/onlyboxes/volumes` at the same path in the container with shared mount propagation.
+- **BoxLite** requires KVM on the host. The BoxLite jailer must be able to reach its runtime and home directories. Keep the same Worker ID and `WORKER_BOXLITE_HOME` across Worker restarts to recover sessions.
+
+For Workers managed by systemd, set `KillMode=process` in the service's `[Service]` section so volume supervisors survive Worker restarts. Before stopping the container that runs a Worker or shutting down its host, end the sessions using volumes and wait for the Worker to sync and release them.
 
 Set the storage configuration on Console. Console sends it to supported Linux Workers during registration after verifying their credentials. Use a TLS-protected gRPC connection across untrusted networks.
 
@@ -28,7 +30,7 @@ Set the storage configuration on Console. Console sends it to supported Linux Wo
 | `CONSOLE_VOLUME_PREFIX` | Optional object key prefix within the bucket. Defaults to `onlyboxes`. |
 | `CONSOLE_VOLUME_REGION` | Optional signing region. Workers use virtual-host addressing when set and path-style addressing when omitted. |
 
-Set the prefix before creating volumes. A nested prefix such as `sandbox/prod` stores volume objects under `sandbox/prod/<volume hash>/`. Changing the prefix leaves existing data at the original location.
+Choose the capacity and prefix before creating volumes. A nested prefix such as `sandbox/prod` stores volume objects under `sandbox/prod/<volume hash>/`. See [Console configuration](/en/docs/console-config) for the capacity format and how changes affect existing volumes.
 
 The credentials need permission to list the bucket and read, write, and delete objects under volume prefixes. For Alibaba Cloud OSS, use the internal endpoint in the same region as the Workers. Restart Console to apply configuration changes. Workers pick up the settings when they reconnect.
 
@@ -45,7 +47,7 @@ curl -sS "$CONSOLE_URL/api/v1/volumes" \
 
 The initial request returns `202`. Poll `GET /api/v1/volumes/project` and wait until `status` is `ready` before mounting. Repeating the same request for the account returns the existing volume. Docker and BoxLite sessions can take turns using it.
 
-Each new volume is formatted as ext4 with the capacity set by `CONSOLE_VOLUME_SIZE`. The volume details report this capacity as `size_bytes` once ready. Run `df -h /workspace` inside the sandbox to see available space.
+Each new volume is formatted as ext4 with the capacity set by `CONSOLE_VOLUME_SIZE`. The volume details report the logical capacity as `size_bytes` once ready. Run `df -h /workspace` inside the sandbox to see available filesystem space. When a new volume is ready, S3 holds the nonzero blocks written during ext4 initialization. Storage usage then changes as nonzero blocks are written.
 
 ## 3. Read a file from a new session
 
@@ -73,10 +75,8 @@ Each volume serves one sandbox at a time. A new session can mount the volume onc
 
 ## Handoff between Docker and BoxLite
 
-Once the original Worker has synced and released the volume, create a new session under the same account with the same `volume_id`. Omit the old `session_id`. The files appear in `/workspace` whether Console schedules the new session on Docker or BoxLite. If the last Worker disconnects, Console waits for it to reconnect and confirm release before allowing another Worker to mount the volume.
-
-A round trip from Docker to BoxLite and back was verified on one Linux amd64 KVM host using the SeaweedFS 4.56 S3 endpoint. BoxLite updated a file through a symbolic link created by Docker. A fresh Docker session read the updated contents and confirmed the file still had mode `0640`.
+Once the original Worker has synced and released the volume, create a new session under the same account with the same `volume_id`. Omit the old `session_id`. When both Workers use the same storage configuration, the files appear in `/workspace` whether Console schedules the new session on Docker or BoxLite. If the last Worker disconnects, Console waits for it to reconnect and confirm release before allowing another Worker to mount the volume.
 
 ## List and delete volumes
 
-Use the same execution token with `GET /api/v1/volumes` to list the account's volumes. Use `DELETE /api/v1/volumes/project` to delete the volume and its data. A volume still in use returns `409 volume_in_use`. Once Console accepts deletion, it returns `202` and stops new mounts. A `404` from the volume details endpoint confirms deletion. The bucket's retention policy controls how long historical object versions remain.
+Use the same execution token with `GET /api/v1/volumes` to list the account's volumes. Use `DELETE /api/v1/volumes/project` to delete the volume. A volume still in use returns `409 volume_in_use`. Once Console accepts deletion, it returns `202` and stops new mounts. After the Worker removes the S3 objects under the volume prefix, the volume details endpoint returns `404`. If bucket versioning is enabled, historical object versions remain subject to the bucket's lifecycle rules.

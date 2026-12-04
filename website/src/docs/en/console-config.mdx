@@ -125,7 +125,7 @@ These variables enable the MCP `exportFile` tool. The tool is registered in `too
 
 ### Persistent volume storage
 
-Console supplies these settings to authenticated Linux Workers during registration. Set the five required variables together to enable persistent volumes.
+Console supplies these settings during registration to authenticated Linux Workers that support persistent volumes. Set the five required variables together to enable persistent volumes.
 
 | Variable | Required when enabled | Description |
 | --- | --- | --- |
@@ -136,6 +136,10 @@ Console supplies these settings to authenticated Linux Workers during registrati
 | `CONSOLE_VOLUME_SIZE` | Yes | Fixed logical capacity per volume, for example `1G` |
 | `CONSOLE_VOLUME_PREFIX` | No | Object key prefix within the bucket. Defaults to `onlyboxes`. |
 | `CONSOLE_VOLUME_REGION` | No | S3 signing region. Workers use virtual-host addressing when set and path-style addressing when omitted. |
+
+`CONSOLE_VOLUME_SIZE` uses binary units. For example, `64M` means 64 MiB and `1G` means 1 GiB. The capacity must be a positive multiple of 64 KiB. Each volume is formatted at its original capacity. If this setting changes, Workers reject subsequent mounts of volumes with a different capacity.
+
+Each volume is tied to its original endpoint, bucket, prefix, and addressing style. Changing these settings leaves the data in its original location. All four settings must match the original values when mounting or deleting an existing volume.
 
 See the [persistent storage guide](/en/docs/persistent-storage) for Worker host requirements and volume API examples.
 
