@@ -127,7 +127,7 @@ impl Storage {
         bail!("no free Linux NBD device")
     }
 
-    fn start_server(&mut self) -> Result<()> {
+    fn start_server(&mut self, mode: MountMode) -> Result<()> {
         let settings = Settings::read(Path::new(&self.lease.config))?;
         let socket = self.nbd_socket();
         let access = Path::new(&self.lease.config).join("access");
@@ -151,10 +151,13 @@ impl Storage {
                     .trim_end_matches('/')
             ))
             .arg(format!("baseURL={}", settings.endpoint))
-            .arg(format!("size={}", settings.size))
             .arg(format!("accessFile={}", access.display()))
             .arg(format!("statsFileMirror={}", stats.display()))
             .stdin(Stdio::null());
+        // s3backer reads the capacity of existing volumes from S3.
+        if matches!(mode, MountMode::Format) {
+            command.arg(format!("size={}", settings.size));
+        }
         if !settings.region.is_empty() {
             command.arg(format!("region={}", settings.region));
         }
@@ -178,7 +181,7 @@ impl Storage {
     fn attach(&mut self, mode: MountMode) -> Result<Option<u64>> {
         ensure!(self.server.is_none(), "volume already started");
         self.reserve_device()?;
-        self.start_server()?;
+        self.start_server(mode)?;
         tools::run(
             self.tools,
             "nbd-client",

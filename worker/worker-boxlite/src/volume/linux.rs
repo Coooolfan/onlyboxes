@@ -500,6 +500,16 @@ mod tests {
         mounted?;
         release(&lease.id).await?;
 
+        let mut settings = Settings::read(Path::new(&config))?;
+        settings.size = "1G".into();
+        let config = settings.install()?;
+        let adopted = manage(
+            &config,
+            operation(Operation::Create, &backend),
+            cleanup_deadline(),
+        )
+        .await?;
+        assert_eq!(adopted.size_bytes, created.size_bytes);
         let second = attach("test-second", &config, "second", &key, cleanup_deadline()).await?;
         let data = fs::read(Path::new(&second.mount()).join("marker"));
         release(&second.id).await?;
@@ -510,7 +520,6 @@ mod tests {
             cleanup_deadline(),
         )
         .await?;
-        let settings = Settings::read(Path::new(&config))?;
         assert!(Store::new(&settings)?
             .list(&settings.object_prefix(&key), 1, cleanup_deadline())
             .await?
@@ -519,6 +528,27 @@ mod tests {
             !lease_dir(&key).exists(),
             "volume reservation was not released"
         );
+
+        let new_key = format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes()));
+        let created = manage(
+            &config,
+            LifecycleRequest {
+                key: new_key.clone(),
+                ..operation(Operation::Create, "")
+            },
+            cleanup_deadline(),
+        )
+        .await?;
+        manage(
+            &config,
+            LifecycleRequest {
+                key: new_key,
+                ..operation(Operation::Delete, &backend)
+            },
+            cleanup_deadline(),
+        )
+        .await?;
+        assert_eq!(created.size_bytes, Some(1024 * 1024 * 1024));
         Ok(())
     }
 }

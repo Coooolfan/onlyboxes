@@ -84,7 +84,7 @@ func Serve(key, id string) error {
 
 func (s *storage) nbdSocket() string { return filepath.Join(root, "control", s.ID+".nbd") }
 
-func (s *storage) startServer() error {
+func (s *storage) startServer(mode string) error {
 	prefix, err := readVolumePrefix(s.Config)
 	if err != nil {
 		return err
@@ -93,7 +93,11 @@ func (s *storage) startServer() error {
 	for _, option := range []struct {
 		file, param string
 		required    bool
-	}{{"bucket", "bucket", true}, {"endpoint", "baseURL", true}, {"size", "size", false}, {"region", "region", false}} {
+	}{{"bucket", "bucket", true}, {"endpoint", "baseURL", true}, {"size", "size", true}, {"region", "region", false}} {
+		// s3backer reads the capacity of existing volumes from S3.
+		if option.file == "size" && mode != "provision" {
+			continue
+		}
 		b, err := os.ReadFile(filepath.Join(s.Config, option.file))
 		if os.IsNotExist(err) && !option.required {
 			continue
@@ -176,7 +180,7 @@ func (s *storage) attach(mode string) error {
 	if err := s.reserveDevice(); err != nil {
 		return err
 	}
-	if err := s.startServer(); err != nil {
+	if err := s.startServer(mode); err != nil {
 		return err
 	}
 	ctx := context.Background()

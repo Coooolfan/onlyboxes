@@ -137,7 +137,7 @@ Console supplies these settings during registration to authenticated Linux Worke
 | `CONSOLE_VOLUME_PREFIX` | No | Object key prefix within the bucket. Defaults to `onlyboxes`. |
 | `CONSOLE_VOLUME_REGION` | No | S3 signing region. Workers use virtual-host addressing when set and path-style addressing when omitted. |
 
-`CONSOLE_VOLUME_SIZE` uses binary units. For example, `64M` means 64 MiB and `1G` means 1 GiB. The capacity must be a positive multiple of 64 KiB. Each volume is formatted at its original capacity. If this setting changes, Workers reject subsequent mounts of volumes with a different capacity.
+`CONSOLE_VOLUME_SIZE` uses binary units. For example, `64M` means 64 MiB and `1G` means 1 GiB. The capacity must be a positive multiple of 64 KiB. When this setting changes, new volumes use the new capacity and existing volumes continue to mount at their original capacity.
 
 Each volume is tied to its original endpoint, bucket, prefix, and addressing style. Changing these settings leaves the data in its original location. All four settings must match the original values when mounting or deleting an existing volume.
 
