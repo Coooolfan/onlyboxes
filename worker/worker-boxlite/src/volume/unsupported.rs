@@ -3,11 +3,12 @@ use anyhow::{bail, Result};
 use super::{Lease, LifecycleRequest, LifecycleResult};
 use crate::proto::registryv1::PersistentVolumeConfig;
 
-pub(crate) async fn configure(settings: Option<PersistentVolumeConfig>) -> Result<String> {
-    if settings.is_some() {
-        bail!("persistent storage requires Linux");
-    }
-    Ok(String::new())
+pub(crate) fn validate_host() -> Result<()> {
+    bail!("persistent volumes require a Linux amd64 or arm64 Worker")
+}
+
+pub(crate) async fn configure(_: PersistentVolumeConfig) -> Result<String> {
+    bail!("persistent volumes require a Linux amd64 or arm64 Worker")
 }
 
 pub(crate) async fn manage(_: &str, _: LifecycleRequest, _: i64) -> Result<LifecycleResult> {

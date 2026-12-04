@@ -53,6 +53,9 @@ python_exec_max_inflight = 4
 terminal_exec_max_inflight = 4
 terminal_resource_max_inflight = 4
 
+# Opt in to Console-managed persistent volumes on a privileged Linux host.
+persistent_volume_enabled = false
+
 # Public preview proxy. sandbox_ports are the only guest ports that can be routed.
 proxy_enabled = false
 proxy_listen_addr = "0.0.0.0:8091"

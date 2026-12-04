@@ -125,7 +125,7 @@ CONSOLE_MCP_TOOL_TERMINAL_EXEC_PARAM_SESSION_ID_DESCRIPTION=""
 
 ### 持久化卷对象存储
 
-Console 在支持持久化卷的 Linux Worker 注册并通过认证后下发这些设置。启用持久化卷时，需同时设置五个必填项。
+在 Console 同时设置五个必填项。Linux Worker 注册并通过认证后，Console 向设置了 `WORKER_PERSISTENT_VOLUME_ENABLED=true` 的 Worker 下发配置。
 
 | 变量 | 启用时必填 | 说明 |
 | --- | --- | --- |

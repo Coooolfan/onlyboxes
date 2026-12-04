@@ -35,6 +35,8 @@ pub(crate) use terminal_session_manager::shutdown_shared_terminal_sessions;
 pub enum RunnerError {
     #[error("{0}")]
     Message(String),
+    #[error("persistent volume configuration: {0}")]
+    VolumeConfiguration(String),
     #[error(transparent)]
     Status(Box<tonic::Status>),
     #[error(transparent)]
@@ -67,6 +69,11 @@ pub async fn run(shutdown: CancellationToken, cfg: Config) -> Result<(), RunnerE
     }
     validate_terminal_max_active_sessions(cfg.terminal_max_active_sessions)?;
     sandbox_proxy::validate_config(&cfg)?;
+    if cfg.persistent_volume_enabled {
+        crate::volume::validate_host().map_err(|err| {
+            RunnerError::VolumeConfiguration(format!("WORKER_PERSISTENT_VOLUME_ENABLED: {err:#}"))
+        })?;
+    }
     let terminal_manager = terminal_session_manager::shared_terminal_session_manager(&cfg);
     let mut proxy_task = if cfg.proxy_enabled {
         let shutdown = shutdown.clone();
@@ -118,6 +125,7 @@ pub async fn run(shutdown: CancellationToken, cfg: Config) -> Result<(), RunnerE
         match session_result {
             Ok(()) => return Ok(()),
             Err(RunnerError::Cancelled) => return Err(RunnerError::Cancelled),
+            Err(err @ RunnerError::VolumeConfiguration(_)) => return Err(err),
             Err(err) => {
                 if err.grpc_code() == Some(Code::FailedPrecondition) {
                     tracing::warn!(

@@ -45,6 +45,7 @@ pub struct Config {
     pub labels: BTreeMap<String, String>,
     pub boxlite_home: String,
     // The connection supplies this path after the Console handshake.
+    pub persistent_volume_enabled: bool,
     pub(crate) volume_config_dir: String,
     pub python_exec_image: String,
     pub python_exec_memory_mib: u32,
@@ -124,6 +125,7 @@ impl Config {
             node_name: src.get("WORKER_NODE_NAME"),
             executor_kind: DEFAULT_EXECUTOR_KIND.to_owned(),
             labels: parse_labels(&src.get("WORKER_LABELS")),
+            persistent_volume_enabled: src.bool_value("WORKER_PERSISTENT_VOLUME_ENABLED", false),
             volume_config_dir: String::new(),
             boxlite_home: src.get("WORKER_BOXLITE_HOME"),
             python_exec_image: src.string_value(

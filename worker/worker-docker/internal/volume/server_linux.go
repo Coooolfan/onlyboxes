@@ -29,6 +29,24 @@ type storage struct {
 	used                        bool
 }
 
+func ValidateHost() error {
+	if !Supported() {
+		return errors.New("persistent volumes require a Linux amd64 or arm64 Worker")
+	}
+	if os.Geteuid() != 0 {
+		return errors.New("persistent volumes require running the Worker as root")
+	}
+	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var capabilities [2]unix.CapUserData
+	if err := unix.Capget(&header, &capabilities[0]); err != nil {
+		return fmt.Errorf("read effective Linux capabilities: %w", err)
+	}
+	if capabilities[0].Effective&(1<<unix.CAP_SYS_ADMIN) == 0 {
+		return errors.New("persistent volumes require effective CAP_SYS_ADMIN")
+	}
+	return nil
+}
+
 func Serve(key, id string) error {
 	l, err := readLease(key)
 	if err != nil {

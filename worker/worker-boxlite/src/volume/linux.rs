@@ -189,13 +189,25 @@ fn missing(err: &anyhow::Error) -> bool {
         .is_some_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
-pub(crate) async fn configure(settings: Option<PersistentVolumeConfig>) -> Result<String> {
-    match settings {
-        Some(settings) => {
-            tokio::task::spawn_blocking(move || Settings::from_proto(settings)?.install()).await?
-        }
-        None => Ok(String::new()),
-    }
+pub(crate) fn validate_host() -> Result<()> {
+    ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "persistent volumes require running the Worker as root"
+    );
+    ensure!(
+        caps::has_cap(
+            None,
+            caps::CapSet::Effective,
+            caps::Capability::CAP_SYS_ADMIN
+        )
+        .context("read effective Linux capabilities")?,
+        "persistent volumes require effective CAP_SYS_ADMIN"
+    );
+    Ok(())
+}
+
+pub(crate) async fn configure(settings: PersistentVolumeConfig) -> Result<String> {
+    tokio::task::spawn_blocking(move || Settings::from_proto(settings)?.install()).await?
 }
 
 pub(crate) fn verify_backend(config: &str, expected: &str) -> Result<()> {

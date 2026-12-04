@@ -22,6 +22,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+var errPersistentVolumeConfig = errors.New("persistent volume configuration")
+
 func runSession(ctx context.Context, cfg config.Config, manager *terminalSessionManager) error {
 	conn, err := dial(ctx, cfg)
 	if err != nil {
@@ -61,14 +63,18 @@ func runSession(ctx context.Context, cfg config.Config, manager *terminalSession
 	}
 
 	var volumeDir string
-	if settings := ack.GetPersistentVolumeConfig(); settings != nil {
+	if cfg.PersistentVolumeEnabled {
+		settings := ack.GetPersistentVolumeConfig()
+		if settings == nil {
+			return fmt.Errorf("%w: Console did not supply storage settings; configure CONSOLE_VOLUME_*", errPersistentVolumeConfig)
+		}
 		volumeDir, err = volume.InstallConfig(volume.Config{
 			Endpoint: settings.GetEndpoint(), Bucket: settings.GetBucket(),
 			AccessKeyID: settings.GetAccessKeyId(), SecretAccessKey: settings.GetSecretAccessKey(),
 			Size: settings.GetSize(), Region: settings.GetRegion(), Prefix: settings.GetPrefix(),
 		})
 		if err != nil {
-			return fmt.Errorf("install volume configuration: %w", err)
+			return fmt.Errorf("%w: install settings: %w", errPersistentVolumeConfig, err)
 		}
 	}
 	if manager != nil {

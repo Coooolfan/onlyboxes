@@ -64,7 +64,7 @@ pub(crate) fn build_hello(
         },
     ];
     Ok(ConnectHello {
-        supports_managed_volumes: crate::volume::supported(),
+        supports_managed_volumes: cfg.persistent_volume_enabled,
         node_id: cfg.worker_id.clone(),
         node_name,
         executor_kind: cfg.executor_kind.clone(),
@@ -98,6 +98,7 @@ mod tests {
             node_name: String::new(),
             executor_kind: "boxlite".to_owned(),
             labels: Default::default(),
+            persistent_volume_enabled: false,
             volume_config_dir: String::new(),
             boxlite_home: String::new(),
             python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
@@ -149,12 +150,11 @@ mod tests {
     }
 
     #[test]
-    fn configured_linux_worker_advertises_storage() {
-        let cfg = test_config();
-        assert_eq!(
-            build_hello(&cfg, 0).unwrap().supports_managed_volumes,
-            cfg!(target_os = "linux"),
-        );
+    fn hello_advertises_storage_only_when_enabled() {
+        let mut cfg = test_config();
+        assert!(!build_hello(&cfg, 0).unwrap().supports_managed_volumes);
+        cfg.persistent_volume_enabled = true;
+        assert!(build_hello(&cfg, 0).unwrap().supports_managed_volumes);
     }
 
     #[test]

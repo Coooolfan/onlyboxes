@@ -9,7 +9,7 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::run_supervisor_command;
-pub(crate) use linux::{configure, manage, release, verify, verify_backend};
+pub(crate) use linux::{configure, manage, release, validate_host, verify, verify_backend};
 
 use crate::config::Config;
 
@@ -126,7 +126,7 @@ pub(crate) async fn install_test_config() -> anyhow::Result<String> {
     let (key, secret) = access
         .split_once(':')
         .ok_or_else(|| anyhow::anyhow!("storage fixture credentials are invalid"))?;
-    configure(Some(PersistentVolumeConfig {
+    configure(PersistentVolumeConfig {
         endpoint: read("endpoint")?,
         bucket: read("bucket")?,
         access_key_id: key.into(),
@@ -134,6 +134,6 @@ pub(crate) async fn install_test_config() -> anyhow::Result<String> {
         size: read("size")?,
         region: read("region").unwrap_or_default(),
         prefix: read("prefix").unwrap_or_default(),
-    }))
+    })
     .await
 }

@@ -97,7 +97,9 @@ Capability behavior:
 
 ## Persistent terminal workspaces
 
-Linux amd64 and arm64 Workers receive the persistent storage configuration from Console during registration. The Worker embeds the same native storage tools as Docker, including s3backer, and runs its Rust storage supervisor from the same executable. The host needs KVM, free NBD devices, and privileges to mount ext4. Place the BoxLite home and runtime in directories traversable by the BoxLite jailer, for example a service-owned tree under `/var/lib`. [Console storage configuration](../worker-docker/docs/persistent-volumes.md)
+On Linux amd64 and arm64, set `WORKER_PERSISTENT_VOLUME_ENABLED=true` to receive the persistent storage configuration from Console during registration. The default is `false`. An enabled Worker must run as root with effective `CAP_SYS_ADMIN` and exits if its startup checks fail or it cannot receive and install the Console storage settings.
+
+The Worker embeds the same native storage tools as Docker, including s3backer, and runs its Rust storage supervisor from the same executable. The host needs KVM, free NBD devices, and privileges to mount ext4. Place the BoxLite home and runtime in directories traversable by the BoxLite jailer, for example a service-owned tree under `/var/lib`. [Console storage configuration](../worker-docker/docs/persistent-volumes.md)
 
 Create a volume through Console with `POST /api/v1/volumes`. Use the account's execution token and submit `{"volume_id":"project"}`. When `GET /api/v1/volumes/project` reports `ready`, pass `{"volume_id":"project","command":"pwd && echo ready > state.txt"}` to the terminal API. The microVM starts in `/workspace`.
 
@@ -133,6 +135,7 @@ Main environment variables:
 - `WORKER_HEARTBEAT_JITTER_PCT`
 - `WORKER_CALL_TIMEOUT_SEC`
 - `WORKER_BOXLITE_HOME`
+- `WORKER_PERSISTENT_VOLUME_ENABLED`
 - `WORKER_PYTHON_EXEC_BOXLITE_IMAGE`
 - `WORKER_PYTHON_EXEC_MEMORY_MIB`
 - `WORKER_PYTHON_EXEC_CPUS`

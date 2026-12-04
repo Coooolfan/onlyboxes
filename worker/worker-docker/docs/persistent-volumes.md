@@ -4,6 +4,8 @@ Deploy the Linux amd64 or arm64 `worker-docker` binary on the Docker daemon host
 
 Run the Worker with Linux mount and block-device privileges and provide free kernel NBD devices. The Docker daemon must see the Worker’s mount at the same host path. When running the Worker in a container, bind `/var/lib/onlyboxes/volumes` there with shared mount propagation. Configure the service manager to preserve volume supervisors across Worker process restarts (for systemd, use a Worker service drop-in with `KillMode=process`). Drain active volumes before stopping the hosting container or shutting down the host.
 
+Set `WORKER_PERSISTENT_VOLUME_ENABLED=true` on each Worker that should handle volumes. The default is `false`. An enabled Worker must run as root with effective `CAP_SYS_ADMIN` and exits if its startup checks fail or it cannot receive and install the Console storage settings.
+
 Configure the persistent storage backend on Console. Console supplies the settings during the authenticated Worker handshake. Use a TLS-protected gRPC connection across untrusted networks.
 
 | Console environment variable | Value |

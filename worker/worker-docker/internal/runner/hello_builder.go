@@ -8,7 +8,6 @@ import (
 	"github.com/onlyboxes/onlyboxes/api/proxytoken"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/buildinfo"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
-	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/volume"
 )
 
 func buildHello(cfg config.Config) (*registryv1.ConnectHello, error) {
@@ -74,6 +73,6 @@ func buildHello(cfg config.Config) (*registryv1.ConnectHello, error) {
 			},
 		},
 	}
-	hello.SupportsManagedVolumes = volume.Supported()
+	hello.SupportsManagedVolumes = cfg.PersistentVolumeEnabled
 	return hello, nil
 }

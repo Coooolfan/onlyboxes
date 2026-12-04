@@ -19,7 +19,9 @@ Deploy `worker-docker` or `worker-boxlite` on a Linux amd64 or arm64 host. The b
 
 For Workers managed by systemd, set `KillMode=process` in the service's `[Service]` section so volume supervisors survive Worker restarts. Before stopping the container that runs a Worker or shutting down its host, end the sessions using volumes and wait for the Worker to sync and release them.
 
-Set the storage configuration on Console. Console sends it to supported Linux Workers during registration after verifying their credentials. Use a TLS-protected gRPC connection across untrusted networks.
+Set `WORKER_PERSISTENT_VOLUME_ENABLED=true` on each Worker that should handle volumes. It defaults to `false`. An enabled Worker must run as root with effective `CAP_SYS_ADMIN`. It exits with an error if the startup checks fail or if it cannot receive and install the storage configuration from Console.
+
+Set the storage configuration on Console. Console sends it to Workers that have enabled volume support during registration after verifying their credentials. Use a TLS-protected gRPC connection across untrusted networks.
 
 | Console environment variable | Value |
 | --- | --- |

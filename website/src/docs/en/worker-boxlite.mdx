@@ -27,7 +27,7 @@ export const meta = {
 - KVM on Linux amd64 or arm64 hosts. A build is also available for macOS arm64.
 - Network access to the control node gRPC endpoint
 
-Persistent volumes are supported on Linux amd64 and arm64. The host also needs free NBD devices and mount privileges. See [Persistent Storage](/en/docs/persistent-storage).
+On Linux amd64 and arm64, set `WORKER_PERSISTENT_VOLUME_ENABLED=true` to enable persistent volumes. The host also needs free NBD devices and mount privileges. See [Persistent Storage](/en/docs/persistent-storage).
 
 ## Starting the worker
 

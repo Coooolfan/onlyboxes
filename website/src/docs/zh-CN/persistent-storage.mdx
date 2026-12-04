@@ -19,7 +19,9 @@ export const meta = {
 
 如果由 systemd 管理 Worker，在服务的 `[Service]` 中设置 `KillMode=process`，让卷管理进程在 Worker 重启时继续运行。停止 Worker 所在的容器或关闭宿主机之前，先结束使用卷的会话，并等待同步完成、卷释放。
 
-在 Console 设置以下环境变量。Console 在校验 Worker 凭据后通过注册连接下发配置。Worker 跨不受信任的网络连接 Console 时，使用 TLS 保护 gRPC 连接。
+在需要处理卷的 Worker 上设置 `WORKER_PERSISTENT_VOLUME_ENABLED=true`，默认值为 `false`。启用后，Worker 必须以 root 运行并具备有效的 `CAP_SYS_ADMIN`。如果启动检查失败，或者未能从 Console 获取并安装存储配置，Worker 会报错退出。
+
+在 Console 设置以下环境变量。Console 校验 Worker 凭据后，通过注册连接向已启用卷功能的 Worker 下发配置。Worker 跨不受信任的网络连接 Console 时，使用 TLS 保护 gRPC 连接。
 
 | Console 环境变量 | 用途 |
 | --- | --- |

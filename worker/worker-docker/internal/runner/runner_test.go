@@ -130,6 +130,44 @@ func TestBuildHelloAdvertisesExplicitUnlimitedTerminalCapacity(t *testing.T) {
 	}
 }
 
+func TestBuildHelloAdvertisesStorageOnlyWhenEnabled(t *testing.T) {
+	cfg := testConfig()
+	for _, enabled := range []bool{false, true} {
+		cfg.PersistentVolumeEnabled = enabled
+		hello, err := buildHello(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hello.GetSupportsManagedVolumes() != enabled {
+			t.Fatalf("supports_managed_volumes should be %t", enabled)
+		}
+	}
+}
+
+func TestRunSessionRejectsMissingPersistentVolumeConfigWhenEnabled(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	server := grpc.NewServer()
+	t.Cleanup(server.Stop)
+	registryv1.RegisterWorkerRegistryServiceServer(server, &fakeRegistryService{
+		secretByNodeID: map[string]string{"worker-1": "secret-1"},
+	})
+	go func() { _ = server.Serve(listener) }()
+
+	cfg := testConfig()
+	cfg.ConsoleGRPCTarget = listener.Addr().String()
+	cfg.CallTimeout = 2 * time.Second
+	cfg.PersistentVolumeEnabled = true
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := runSession(ctx, cfg, nil); !errors.Is(err, errPersistentVolumeConfig) {
+		t.Fatalf("expected fatal persistent volume configuration error, got %v", err)
+	}
+}
+
 func TestBuildHelloControlsProxyEndpointLabel(t *testing.T) {
 	cfg := testConfig()
 	cfg.Labels = map[string]string{

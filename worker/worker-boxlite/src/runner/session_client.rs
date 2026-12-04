@@ -71,13 +71,19 @@ async fn run_session_with_builder(
         ));
     }
 
-    let volume_config_dir = tokio::time::timeout(
-        cfg.call_timeout,
-        crate::volume::configure(ack.persistent_volume_config),
-    )
-    .await
-    .map_err(|_| RunnerError::Message("volume configuration deadline exceeded".to_owned()))?
-    .map_err(|err| RunnerError::Message(format!("install volume configuration: {err}")))?;
+    let volume_config_dir = if cfg.persistent_volume_enabled {
+        let settings = ack.persistent_volume_config.ok_or_else(|| {
+            RunnerError::VolumeConfiguration(
+                "Console did not supply storage settings; configure CONSOLE_VOLUME_*".to_owned(),
+            )
+        })?;
+        tokio::time::timeout(cfg.call_timeout, crate::volume::configure(settings))
+            .await
+            .map_err(|_| RunnerError::VolumeConfiguration("install settings timed out".to_owned()))?
+            .map_err(|err| RunnerError::VolumeConfiguration(format!("install settings: {err:#}")))?
+    } else {
+        String::new()
+    };
 
     let recovery_results = tokio::select! {
         _ = shutdown.cancelled() => return Err(RunnerError::Message("worker shutdown during terminal session recovery".to_owned())),
@@ -660,6 +666,7 @@ mod tests {
             node_name: "worker-boxlite-test".to_owned(),
             executor_kind: "boxlite".to_owned(),
             labels: BTreeMap::new(),
+            persistent_volume_enabled: false,
             volume_config_dir: String::new(),
             boxlite_home: std::env::temp_dir()
                 .join(format!(
@@ -704,6 +711,21 @@ mod tests {
             Err(RunnerError::Message(message)) if message == "heartbeat ack channel closed" => {}
             other => panic!("unexpected session result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn run_session_rejects_missing_storage_config_when_enabled() {
+        let server = spawn_fake_registry(Vec::new(), true, 1).await;
+        let mut cfg = test_config(&server.target);
+        cfg.persistent_volume_enabled = true;
+        let result = run_session(CancellationToken::new(), &cfg).await;
+        server.shutdown.cancel();
+        server.server_task.await.unwrap().unwrap();
+        assert!(matches!(
+            result,
+            Err(RunnerError::VolumeConfiguration(message))
+                if message.contains("Console did not supply storage settings")
+        ));
     }
 
     #[tokio::test]
