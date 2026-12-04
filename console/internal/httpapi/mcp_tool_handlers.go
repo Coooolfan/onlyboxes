@@ -119,7 +119,6 @@ func handleMCPTerminalExecTool(ctx context.Context, dispatcher CommandDispatcher
 	payloadJSON, err := json.Marshal(terminalExecPayload{
 		Command:         input.Command,
 		SessionID:       strings.TrimSpace(input.SessionID),
-		VolumeID:        input.VolumeID,
 		CreateIfMissing: input.CreateIfMissing,
 		LeaseTTLSec:     input.LeaseTTLSec,
 	})

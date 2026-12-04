@@ -69,7 +69,7 @@ curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
   -d '{"volume_id":"project","command":"cat /workspace/state.txt"}'
 ```
 
-With the task API, set `capability` to `terminalExec` and pass the name in `input.volume_id`. With MCP, pass `volume_id` directly in the `terminalExec` tool arguments. [Console API](/en/docs/console-api) · [MCP tools](/en/docs/mcp-tools)
+With the task API, set `capability` to `terminalExec` and pass the volume name in `input.volume_id`. See the [Console API reference](/en/docs/console-api) for both REST endpoints.
 
 Each volume serves one sandbox at a time. A new session can mount the volume once it is ready and idle. If synchronization fails, the Worker retains the volume and retries cleanup. Running processes and files under `/tmp` belong to the original sandbox.
 

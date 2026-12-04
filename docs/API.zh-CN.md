@@ -1123,7 +1123,6 @@ Task 所有权按账号隔离（由 token 对应账号决定）。
 
 - `command` 必填
 - `session_id` 可选
-- 可选字段 `volume_id` 指定此账号下已置备的持久化卷。创建会话时挂载到 `/workspace`。原 Worker 释放后，新会话可以复用同一卷。
 - `create_if_missing` 可选，默认 `false`
 - `create_if_missing=true` 时拒绝使用保留的 Computer Use 前缀（默认 `CU:`）作为 session ID
 - `lease_ttl_sec` 可选

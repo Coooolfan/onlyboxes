@@ -142,7 +142,7 @@ Executes Python code on a worker and returns the result. Each call runs in an is
 
 ### `terminalExec`
 
-Executes a shell command inside a persistent terminal session, with state preserved across calls (working directory, environment variables, processes).
+Executes a shell command in a terminal session. Reuse the session ID to keep working in the same sandbox while its lease is active.
 
 **Input:**
 
@@ -150,7 +150,6 @@ Executes a shell command inside a persistent terminal session, with state preser
 |-------|------|----------|-------------|
 | `command` | string | Yes | Shell command to execute |
 | `session_id` | string | No | Existing session ID; omit to auto-create a new session |
-| `volume_id` | string | No | Account-scoped volume to mount at `/workspace` when creating a session. [Persistent Storage](/en/docs/persistent-storage) |
 | `create_if_missing` | boolean | No | Auto-create if `session_id` not found, default `false` |
 | `lease_ttl_sec` | integer | No | Session lease duration in seconds; clamped to worker's configured `[min, max]` range (default min/default: `60`, default max: `1800`) |
 | `timeout_ms` | integer | No | `1..600000`, default `60000` |

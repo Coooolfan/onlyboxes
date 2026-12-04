@@ -179,9 +179,9 @@ func (s *RegistryService) admitVolumeMount(ctx context.Context, session, node, c
 	return payload, err
 }
 
-// Every potential attachment is admitted through the volume row, including
-// terminal tasks and MCP. A lost command result keeps its admission until the
-// worker's attach deadline, so an idle probe cannot overtake a delayed attach.
+// Every potential attachment is admitted through the volume row. A lost
+// command result keeps its admission until the worker's attach deadline, so an
+// idle probe cannot overtake a delayed attach.
 func (s *RegistryService) reserveVolumeMount(ctx context.Context, owner, id, session, node, command string) (string, error) {
 	unlock := s.lockVolume(owner, id)
 	defer unlock()

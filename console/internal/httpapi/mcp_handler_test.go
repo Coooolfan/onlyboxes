@@ -271,6 +271,9 @@ func TestMCPToolsList(t *testing.T) {
 	}
 	assertRequiredContains(t, terminalInputSchema["required"], "command")
 	terminalInputProperties := mustObject(t, terminalInputSchema["properties"], "terminalExec.inputSchema.properties")
+	if _, ok := terminalInputProperties["volume_id"]; ok {
+		t.Fatal("terminalExec exposes volume_id")
+	}
 	terminalCommandSchema := mustObject(t, terminalInputProperties["command"], "terminalExec.inputSchema.properties.command")
 	if got := asString(t, terminalCommandSchema["type"]); got != "string" {
 		t.Fatalf("expected terminalExec.command.type=string, got %q", got)
@@ -1816,8 +1819,8 @@ func TestMCPToolCallInvalidParams(t *testing.T) {
 	terminalBlank := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"terminalExec","arguments":{"command":"  "}}}`)
 	assertMCPInvalidParamsError(t, terminalBlank)
 
-	terminalUnknownField := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"terminalExec","arguments":{"command":"pwd","unknown":"x"}}}`)
-	assertMCPInvalidParamsError(t, terminalUnknownField)
+	terminalVolumeField := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"terminalExec","arguments":{"command":"pwd","volume_id":"project"}}}`)
+	assertMCPInvalidParamsError(t, terminalVolumeField)
 
 	computerUseBlank := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"computerUse","arguments":{"command":"  ","worker_id":"worker-1"}}}`)
 	assertMCPInvalidParamsError(t, computerUseBlank)

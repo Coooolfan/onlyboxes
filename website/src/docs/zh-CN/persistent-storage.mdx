@@ -69,7 +69,7 @@ curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
   -d '{"volume_id":"project","command":"cat /workspace/state.txt"}'
 ```
 
-使用任务 API 时，将 `capability` 设为 `terminalExec`，把卷名放在 `input.volume_id`。使用 MCP 时，在 `terminalExec` 的工具参数中直接传入 `volume_id`。[Console API](/zh-CN/docs/console-api) · [MCP 工具](/zh-CN/docs/mcp-tools)
+使用任务 API 时，将 `capability` 设为 `terminalExec`，把卷名放在 `input.volume_id`。两个 REST 接口的参数见 [Console API 参考](/zh-CN/docs/console-api)。
 
 一个卷同时供一个沙盒使用。卷仍被占用或尚未就绪时，Console 拒绝创建挂载该卷的新会话。同步失败时，Worker 保留占用并重试清理。运行中的进程和 `/tmp` 中的文件随原沙盒结束。
 

@@ -1121,7 +1121,6 @@ Input:
 
 - `command` required
 - `session_id` optional
-- Optional `volume_id` selects a provisioned, account-scoped ext4 workspace. Supply it when creating a session. A new session can reuse the volume after the previous Worker releases it.
 - `create_if_missing` optional, default `false`
 - `create_if_missing=true` rejects session IDs using the reserved Computer Use prefix (default `CU:`)
 - `lease_ttl_sec` optional

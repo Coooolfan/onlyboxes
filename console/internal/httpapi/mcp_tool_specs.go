@@ -58,7 +58,6 @@ type mcpPythonExecToolOutput struct {
 type mcpTerminalExecToolInput struct {
 	Command         string `json:"command"`
 	SessionID       string `json:"session_id,omitempty"`
-	VolumeID        string `json:"volume_id,omitempty"`
 	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 	TimeoutMS       *int   `json:"timeout_ms,omitempty"`
@@ -110,7 +109,7 @@ var mcpEchoToolDescription = "Echoes the input message exactly as returned by an
 
 var mcpPythonExecToolDescription = "Executes Python code in an ephemeral container and returns stdout, stderr, and exit_code. Each invocation runs in a fresh, isolated environment that is destroyed immediately upon completion — no filesystem state, installed packages, or variables persist across calls. If you need to retain files or share state between steps, use terminalExec instead. Third-party packages are NOT available by default and cannot be installed via pip at runtime. The only way to use third-party dependencies is PEP 723 inline script metadata: add a '# /// script' block at the top of your code to declare dependencies (e.g. '# dependencies = [\"requests\"]') — they will be automatically installed before execution. Do not use it for long-running jobs. timeout_ms is a synchronous execution timeout in milliseconds (1-600000, default 60000). A non-zero exit_code is returned as normal tool output, not as a protocol error."
 
-var mcpTerminalExecToolDescription = "Executes shell commands in a container-backed terminal session. Sessions are ephemeral by default but can be made persistent by reusing session_id across calls. Commands are executed with sh -lc, and common tools are preinstalled (python3/pip/venv, git, curl/wget, jq, ripgrep, fd-find, tree, file, zip/unzip, sqlite3, agent-browser). For headless browser automation, run `agent-browser --help` for usage. Omitting session_id creates a new session per call with no state carried over — equivalent to a one-shot execution. To retain filesystem state across calls, supply the same session_id on every call. create_if_missing controls what happens when the given session_id does not exist on the worker: false (default) returns a session_not_found error; true creates the session instead. Session IDs using the configured Computer Use prefix (CU: by default) cannot be created by terminalExec. lease_ttl_sec extends session lease within configured bounds. timeout_ms is a synchronous execution timeout in milliseconds (1-600000, default 60000)."
+var mcpTerminalExecToolDescription = "Executes shell commands in a container-backed terminal session. Reuse session_id across calls to continue in the same sandbox while its lease is active. Commands are executed with sh -lc, and common tools are preinstalled (python3/pip/venv, git, curl/wget, jq, ripgrep, fd-find, tree, file, zip/unzip, sqlite3, agent-browser). For headless browser automation, run `agent-browser --help` for usage. Omitting session_id creates a new session per call with no state carried over — equivalent to a one-shot execution. To retain filesystem state across calls, supply the same session_id on every call. create_if_missing controls what happens when the given session_id does not exist on the worker: false (default) returns a session_not_found error; true creates the session instead. Session IDs using the configured Computer Use prefix (CU: by default) cannot be created by terminalExec. lease_ttl_sec extends session lease within configured bounds. timeout_ms is a synchronous execution timeout in milliseconds (1-600000, default 60000)."
 
 var mcpComputerUseToolDescription = "Lists caller-owned worker-sys instances when worker_id is omitted. When worker_id is provided, executes a shell command directly on that worker's host OS via /bin/sh -lc. Host execution is not container-isolated and is stateless. timeout_ms is a synchronous execution timeout in milliseconds (1-600000, default 60000). request_id provides idempotency for retries."
 
@@ -201,7 +200,6 @@ var mcpTerminalExecInputSchema = map[string]any{
 			"type":        "string",
 			"description": "Optional session identifier. Reuse it to keep filesystem state.",
 		},
-		"volume_id": map[string]any{"type": "string", "description": "Account-scoped persistent volume to mount at /workspace when creating a session."},
 		"create_if_missing": map[string]any{
 			"type":        "boolean",
 			"description": "When true and session_id is missing on worker, create the session instead of returning session_not_found. IDs using the reserved Computer Use prefix are rejected.",
