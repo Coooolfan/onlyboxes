@@ -84,3 +84,32 @@ During a temporary disconnection, Console waits for the original Worker to recon
 ## List and delete volumes
 
 Use the same execution token with `GET /api/v1/volumes` to list the account's volumes. Use `DELETE /api/v1/volumes/project` to delete the volume. A volume still in use returns `409 volume_in_use`. Once Console accepts deletion, it returns `202` and stops new mounts. After the Worker removes the S3 objects under the volume prefix, the volume details endpoint returns `404`. If bucket versioning is enabled, historical object versions remain subject to the bucket's lifecycle rules.
+
+
+## Manually recover a blocked volume
+
+Use this procedure when the original Worker has retired, the volume is still `ready`, and new mounts or deletion remain blocked. If the original Worker is temporarily offline, reconnect it with its original Worker ID and runtime directory. End the session using the volume or wait for its lease to expire, then let the Worker finish syncing and release the volume before retrying.
+
+1. **Identify the volume and the original Worker.** Call `GET /api/v1/volumes/{volume_id}` with an execution token from the affected account. In the Console SQLite database, look up `persistent_volumes` by `owner_id` and `volume_id`. Check `status`, `mount_node`, and `mount_session`. Check `persistent_volume_mount_attempts` for unresolved mounts and their `expires_at_unix_ms` values for the same volume. `CONSOLE_DB_PATH` identifies the database. The cleanup below applies to `ready` volumes. Console handles volumes in `creating` or `deleting` through background operations.
+2. **Confirm the original Worker has stopped writing.** On the original host and in the Worker's mount namespace, verify that the sandbox, volume supervisor, and NBD storage process have stopped and that `/var/lib/onlyboxes/volumes/active/<volume-hash>/data` is unmounted. If the host is unreachable, use the infrastructure controls to confirm that it has been shut down and will stay off, or that it has been destroyed. Keep the volume blocked until you can rule out further writes. Preserve local state for recovery if the original host contains unsynced data. A shutdown rules out further writes, but unsynced data can still be lost. If the Worker is still registered in Console, remove it after confirming it has retired.
+3. **Back up the volume and clear the stale marker.** Stop Console and back up its SQLite database and the volume's objects on the original S3 backend. The volume hash is the hexadecimal SHA-256 digest of the UTF-8 string `obx:<account_id>:<volume_id>`. Use the original bucket and prefix to locate `<prefix>/<volume-hash>/s3backer-mounted`. Once you have confirmed that no writer owns the marker, delete only that object and keep the other objects under the volume prefix.
+4. **Clear expired mount attempts.** If unresolved mount attempts remain, wait until their deadlines have all passed, then run the SQL below against the database while Console remains stopped. Replace `acc_example` and `project` with the affected account ID and volume name. The SQL clears only expired attempts for that volume and leaves its record and last mount location available for the next Worker to check S3.
+
+```sql
+BEGIN IMMEDIATE;
+DELETE FROM persistent_volume_mount_attempts
+WHERE owner_id = 'acc_example' AND volume_id = 'project'
+  AND expires_at_unix_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000
+  AND EXISTS (
+    SELECT 1 FROM persistent_volumes AS v
+    WHERE v.owner_id = 'acc_example' AND v.volume_id = 'project'
+      AND v.status = 'ready' AND v.mount_node <> ''
+      AND NOT EXISTS (
+        SELECT 1 FROM worker_nodes AS w WHERE w.node_id = v.mount_node
+      )
+  );
+SELECT changes();
+COMMIT;
+```
+
+Restart Console and connect a Worker that uses the original S3 backend. Use the affected account and the same `volume_id` to start a new session, omit the old `session_id`, and read a known file from `/workspace`. If the goal is to delete the volume, call the delete API and verify that the details endpoint eventually returns `404`.
