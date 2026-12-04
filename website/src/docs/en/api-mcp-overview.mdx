@@ -1241,7 +1241,7 @@ The `volume_id` path parameter is a volume name in the current account. Console 
 | `size_bytes` | int | Logical capacity in bytes recorded at creation. Omitted while creating and included when ready or deleting |
 | `created_at` | string | Creation time in RFC3339 |
 | `updated_at` | string | Last record update in RFC3339 |
-| `error_code` | string | Optional. The latest background error, such as `volume_worker_unavailable`, `volume_operation_failed`, or `volume_in_use` |
+| `error_code` | string | Optional. The latest background error. `volume_manual_recovery_required` means Console has paused retries because the assigned Worker was removed. See [manual volume recovery](/en/docs/persistent-storage). |
 
 **Error codes**
 

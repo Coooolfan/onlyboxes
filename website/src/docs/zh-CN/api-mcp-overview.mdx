@@ -1241,7 +1241,7 @@ Console 在后台调度支持持久化存储的 Worker 初始化卷。新卷的�
 | `size_bytes` | int | 建卷时记录的逻辑容量，单位为字节。创建中省略，就绪和删除中均返回 |
 | `created_at` | string | 创建时间，RFC3339 |
 | `updated_at` | string | 最近一次更新记录的时间，RFC3339 |
-| `error_code` | string | 可选。最近一次后台操作的错误码，例如 `volume_worker_unavailable`、`volume_operation_failed` 或 `volume_in_use` |
+| `error_code` | string | 可选。最近一次后台操作的错误码。`volume_manual_recovery_required` 表示执行操作的 Worker 已移除，Console 已暂停重试。参见[管理员手动恢复卷](/zh-CN/docs/persistent-storage)。 |
 
 **错误码**
 

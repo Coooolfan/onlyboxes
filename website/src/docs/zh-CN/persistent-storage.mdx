@@ -85,15 +85,19 @@ curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
 
 用同一执行令牌调用 `GET /api/v1/volumes` 查看该账号的卷。用 `DELETE /api/v1/volumes/project` 删除卷。卷仍在使用时返回 `409 volume_in_use`。接受删除后返回 `202`，卷停止接受新挂载。Worker 清理卷前缀下的 S3 对象后，查询详情返回 `404`。如果桶开启了版本控制，历史对象版本仍按桶的生命周期规则保留。
 
-
 ## 管理员手动恢复卷
 
-本节适用于原 Worker 已退役、卷仍处于 `ready`，但新挂载或删除一直被拒绝的情况。原 Worker 只是临时离线时，先让同一台 Worker 使用原 ID 和原运行目录重连。结束占用该卷的会话或等租约到期，让 Worker 完成同步和释放，再重试。
+原 Worker 只是临时离线时，先让同一台 Worker 使用原 ID 和原运行目录重连。如果卷仍有会话占用，结束该会话或等租约到期，让 Worker 完成同步和释放。
 
-1. **确认卷和原 Worker。** 使用受影响账号的执行令牌查询 `GET /api/v1/volumes/{volume_id}`。在 Console 的 SQLite 数据库中按 `owner_id` 和 `volume_id` 查询 `persistent_volumes`，核对 `status`、`mount_node` 和 `mount_session`，并在 `persistent_volume_mount_attempts` 中检查同一卷的待确认挂载和 `expires_at_unix_ms`。数据库位置由 `CONSOLE_DB_PATH` 指定。处于 `creating` 或 `deleting` 的卷由后台任务处理，本节的清理步骤仅适用于 `ready` 卷。
+原 Worker 已退役时，先按下面的步骤核对卷并确认停写。卷为 `creating` 或 `deleting` 且详情返回 `volume_manual_recovery_required` 时，Console 已暂停后台重试。
+
+1. **确认卷和原 Worker。** 使用受影响账号的执行令牌查询 `GET /api/v1/volumes/{volume_id}`。在 Console 的 SQLite 数据库中按 `owner_id` 和 `volume_id` 查询 `persistent_volumes`，核对 `status`、`mount_node` 和 `mount_session`，并在 `persistent_volume_mount_attempts` 中检查同一卷的待确认挂载和 `expires_at_unix_ms`。数据库位置由 `CONSOLE_DB_PATH` 指定。对于 `creating` 或 `deleting`，在卷记录中查看 `operation_node` 和 `operation_until_unix_ms`，并等操作截止时间过去。
 2. **确认原 Worker 已停止写入。** 在原宿主机及 Worker 所用的挂载命名空间中，核对对应沙盒、卷管理进程和 NBD 存储进程均已停止，且 `/var/lib/onlyboxes/volumes/active/<卷哈希>/data` 已卸载。若原宿主机不可达，通过基础设施确认它已关机且不会重新启动，或已销毁。在确认停写前保留阻塞。若原宿主机有未同步的数据，先保留本地状态用于恢复。确认宿主机关机只能排除继续写入，磁盘上未同步的数据仍可能丢失。若 Worker 仍在 Console 中登记，确认它退役后通过 Console 移除该 Worker。
 3. **备份并清理残留标记。** 停止 Console，备份 SQLite 数据库和该卷在原 S3 后端的对象。卷哈希是 UTF-8 字符串 `obx:<account_id>:<volume_id>` 的 SHA-256 十六进制值。用原来的桶和前缀定位 `<前缀>/<卷哈希>/s3backer-mounted`。确认标记已无活动写入者后，仅删除这个标记对象，保留卷前缀下的其他对象。
-4. **清理已失效的挂载记录。** 如果仍有未确认的挂载记录，等这些记录的截止时间全部过去，然后在仍处于停止状态的 Console 数据库中执行下面的 SQL。将 `acc_example` 和 `project` 替换为实际的账号 ID 和卷名。SQL 只清理该卷已过期的挂载尝试，保留卷记录和最后挂载位置，由其他 Worker 再检查 S3。
+
+### 恢复 `ready` 卷
+
+如果仍有未确认的挂载记录，等这些记录的截止时间全部过去，然后在仍处于停止状态的 Console 数据库中执行下面的 SQL。将 `acc_example` 和 `project` 替换为实际的账号 ID 和卷名。SQL 只清理该卷已过期的挂载尝试，保留卷记录和最后挂载位置，由其他 Worker 再检查 S3。
 
 ```sql
 BEGIN IMMEDIATE;
@@ -113,3 +117,28 @@ COMMIT;
 ```
 
 重启 Console，让使用原 S3 后端的 Worker 连接。用受影响的账号和同一 `volume_id` 发起新会话，省略旧的 `session_id`，在 `/workspace` 读回已知文件。如果原意是删除卷，改用卷删除 API 并确认详情最终返回 `404`。
+
+### 恢复 `creating` 或 `deleting` 卷
+
+完成前面的停写确认和备份后，核对 Console 当前使用的是这次操作原来的 S3 后端。确认桶和对象前缀后，根据卷状态处理。
+
+- **`deleting`**：保留前缀下剩余的卷对象，让 Worker 继续删除。
+- **`creating`**：如果前缀下没有卷数据，Worker 会重新初始化。如果已有数据，先确认其中的 ext4 文件系统已完成初始化，再交给 Worker 接续。如果只留下部分初始化数据，保留备份，并在确认可以舍弃该卷数据后清空该卷前缀再重试。
+
+保持 Console 停止，将下面的账号 ID、卷名和原 Worker 的节点 ID 替换为实际值后执行。确认 SQL 返回 `1`，再启动 Console。后台任务会为该卷选择 Worker。创建完成时卷变为 `ready`，删除完成时详情返回 `404`。
+
+```sql
+BEGIN IMMEDIATE;
+UPDATE persistent_volumes
+SET operation_node = '', operation_until_unix_ms = 0, last_error = ''
+WHERE owner_id = 'acc_example' AND volume_id = 'project'
+  AND status IN ('creating', 'deleting')
+  AND operation_node = 'old-worker-id'
+  AND last_error = 'volume_manual_recovery_required'
+  AND operation_until_unix_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000
+  AND NOT EXISTS (
+    SELECT 1 FROM worker_nodes WHERE node_id = 'old-worker-id'
+  );
+SELECT changes();
+COMMIT;
+```
