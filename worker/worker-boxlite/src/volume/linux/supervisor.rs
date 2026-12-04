@@ -17,7 +17,7 @@ use super::{
     control_path, lease_dir, private_dir, remaining, tools, try_lock, Command, Lease, MountMode,
     Reply,
 };
-use crate::volume::ROOT;
+use crate::volume::{NoNbdDevice, ROOT};
 
 pub(super) fn serve(lease: Lease, listener: UnixListener) -> Result<()> {
     let mut storage = Storage {
@@ -57,13 +57,14 @@ pub(super) fn serve(lease: Lease, listener: UnixListener) -> Result<()> {
         let reply = match result {
             Ok(size_bytes) => Reply {
                 size_bytes,
-                error: None,
+                ..Reply::default()
             },
             Err(err) => {
                 eprintln!("{err:#}");
                 Reply {
                     error: Some(format!("{err:#}")),
-                    size_bytes: None,
+                    no_nbd_device: err.is::<NoNbdDevice>(),
+                    ..Reply::default()
                 }
             }
         };
@@ -124,7 +125,7 @@ impl Storage {
                 return Ok(());
             }
         }
-        bail!("no free Linux NBD device")
+        Err(NoNbdDevice.into())
     }
 
     fn start_server(&mut self, mode: MountMode) -> Result<()> {

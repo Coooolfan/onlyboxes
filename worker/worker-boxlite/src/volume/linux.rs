@@ -18,7 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use uuid::Uuid;
 
-use super::{InUse, Lease, LifecycleRequest, LifecycleResult, Operation, ROOT};
+use super::{InUse, Lease, LifecycleRequest, LifecycleResult, NoNbdDevice, Operation, ROOT};
 use crate::proto::registryv1::PersistentVolumeConfig;
 use config::Settings;
 use s3::{Store, MOUNT_TOKEN};
@@ -50,6 +50,8 @@ struct Reply {
     error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     size_bytes: Option<u64>,
+    #[serde(default)]
+    no_nbd_device: bool,
 }
 
 fn now_ms() -> i64 {
@@ -241,6 +243,9 @@ async fn request(id: &str, command: &Command, deadline: i64) -> Result<Reply> {
         let mut response = String::new();
         BufReader::new(stream).read_line(&mut response).await?;
         let reply: Reply = serde_json::from_str(&response)?;
+        if reply.no_nbd_device {
+            return Err(NoNbdDevice.into());
+        }
         if let Some(err) = &reply.error {
             bail!("{err}");
         }

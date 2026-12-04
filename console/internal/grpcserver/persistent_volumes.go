@@ -17,6 +17,7 @@ import (
 
 const (
 	volumeLifecycleCapability = "volumelifecycle"
+	volumeCheckCapability     = "volumecheck"
 	volumeOperationTimeout    = 5 * time.Minute
 	volumeCheckTimeout        = 5 * time.Second
 	volumeRetryInterval       = 5 * time.Second
@@ -51,10 +52,10 @@ func (s *RegistryService) configureWorkerVolumes(hello *registryv1.ConnectHello)
 	if hello.GetSupportsManagedVolumes() && s.volumeConfig != nil {
 		config = s.volumeConfig
 	}
-	capabilities := make([]*registryv1.CapabilityDeclaration, 0, len(hello.GetCapabilities())+2)
+	capabilities := make([]*registryv1.CapabilityDeclaration, 0, len(hello.GetCapabilities())+3)
 	for _, capability := range hello.GetCapabilities() {
 		switch normalizeCapability(capability.GetName()) {
-		case "persistentvolume", volumeLifecycleCapability:
+		case "persistentvolume", volumeLifecycleCapability, volumeCheckCapability:
 		default:
 			capabilities = append(capabilities, capability)
 		}
@@ -63,6 +64,7 @@ func (s *RegistryService) configureWorkerVolumes(hello *registryv1.ConnectHello)
 		capabilities = append(capabilities,
 			&registryv1.CapabilityDeclaration{Name: "persistentVolume", MaxInflight: 1},
 			&registryv1.CapabilityDeclaration{Name: "volumeLifecycle", MaxInflight: 1},
+			&registryv1.CapabilityDeclaration{Name: "volumeCheck", MaxInflight: 4},
 		)
 	}
 	if config == nil && len(capabilities) == len(hello.GetCapabilities()) {
@@ -156,7 +158,7 @@ func (s *RegistryService) DeleteVolume(ctx context.Context, owner, id string) er
 		return err
 	}
 	return s.store.Persistence().Queries.BeginPersistentVolumeDeletion(ctx, sqlc.BeginPersistentVolumeDeletionParams{
-		OwnerID: owner, VolumeID: id, OperationNode: record.MountNode, UpdatedAtUnixMs: s.nowFn().UnixMilli(),
+		OwnerID: owner, VolumeID: id, UpdatedAtUnixMs: s.nowFn().UnixMilli(),
 	})
 }
 
@@ -238,6 +240,21 @@ func (s *RegistryService) checkVolumeIdle(ctx context.Context, record sqlc.Persi
 	if deadline > s.nowFn().UnixMilli() {
 		return ErrVolumeInUse
 	}
+	targetNode := record.MountNode
+	if targetNode != "" && s.getSession(targetNode) == nil {
+		_, err := q.GetWorkerNodeByID(ctx, targetNode)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			// Only another Worker can inspect S3 after the old registration
+			// is removed. A lost mount reply still needs the original host.
+			if deadline != 0 {
+				return ErrVolumeWorkerUnavailable
+			}
+			targetNode = ""
+		case err != nil:
+			return err
+		}
+	}
 	// The previous worker also checks this deadline on its own clock before
 	// reporting idle, even if Console has already waited out the dispatch.
 	req := volumeLifecycleRequest{
@@ -248,8 +265,8 @@ func (s *RegistryService) checkVolumeIdle(ctx context.Context, record sqlc.Persi
 	if err != nil {
 		return err
 	}
-	outcome, err := s.dispatchCommand(ctx, volumeLifecycleCapability, payload, volumeCheckTimeout, dispatchOptions{
-		ownerID: record.OwnerID, targetNodeID: record.MountNode,
+	outcome, err := s.dispatchCommand(ctx, volumeCheckCapability, payload, volumeCheckTimeout, dispatchOptions{
+		ownerID: record.OwnerID, targetNodeID: targetNode,
 	})
 	if isCommandErrorCode(outcome.err, "volume_in_use") {
 		return ErrVolumeInUse
@@ -322,13 +339,14 @@ func (s *RegistryService) RunVolumeOperations(ctx context.Context) {
 
 func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.PersistentVolume) {
 	q := s.store.Persistence().Queries
+	operationNode := record.OperationNode
 	retry := func(code string, after time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
 		if err := q.RetryPersistentVolumeOperation(ctx, sqlc.RetryPersistentVolumeOperationParams{
 			OwnerID: record.OwnerID, VolumeID: record.VolumeID, OperationUntilUnixMs: after.UnixMilli(),
-			UpdatedAtUnixMs: s.nowFn().UnixMilli(), LastError: code,
+			UpdatedAtUnixMs: s.nowFn().UnixMilli(), LastError: code, OperationNode: operationNode,
 		}); err != nil {
 			slog.Warn("failed to reschedule volume operation", "error", err)
 		}
@@ -346,7 +364,7 @@ func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.Pe
 		return
 	}
 	session, _, err := s.pickSessionForDispatch(volumeLifecycleCapability, record.OwnerID, "", sessionPickOptions{
-		targetNodeID: record.OperationNode,
+		targetNodeID: operationNode,
 	})
 	if err != nil {
 		retry("volume_worker_unavailable", s.nowFn().Add(volumeRetryInterval))
@@ -365,6 +383,7 @@ func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.Pe
 		retry("volume_operation_failed", s.nowFn().Add(volumeRetryInterval))
 		return
 	}
+	operationNode = session.nodeID
 	result, err := s.dispatchCommandAttempt(commandCtx, volumeLifecycleCapability, payload, "", session, 0, nil)
 	if err != nil || result.outcome.completedAt.IsZero() {
 		retry("volume_worker_unavailable", deadline.Add(volumeRetryInterval))
@@ -372,7 +391,11 @@ func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.Pe
 	}
 	if result.outcome.err != nil {
 		code := "volume_operation_failed"
-		if isCommandErrorCode(result.outcome.err, "volume_in_use") {
+		switch {
+		case op == "create" && isCommandErrorCode(result.outcome.err, "volume_no_nbd_device"):
+			operationNode = ""
+			code = "volume_worker_unavailable"
+		case isCommandErrorCode(result.outcome.err, "volume_in_use"):
 			code = "volume_in_use"
 		}
 		retry(code, s.nowFn().Add(volumeRetryInterval))

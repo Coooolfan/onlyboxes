@@ -188,7 +188,7 @@ func (s *storage) reserveDevice() error {
 		}
 		lock.Close()
 	}
-	return errors.New("no free Linux NBD device")
+	return ErrNoNBDDevice
 }
 
 func (s *storage) attach(mode string) error {

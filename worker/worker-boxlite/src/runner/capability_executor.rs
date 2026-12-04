@@ -103,7 +103,8 @@ where
         );
     }
 
-    match dispatch.capability.trim().to_ascii_lowercase().as_str() {
+    let capability = dispatch.capability.trim().to_ascii_lowercase();
+    match capability.as_str() {
         ECHO_CAPABILITY_NAME => build_echo_result(&command_id, &dispatch.payload_json),
         PYTHON_EXEC_CAPABILITY_NAME => {
             build_python_exec_result(
@@ -139,8 +140,10 @@ where
             )
             .await
         }
-        "volumelifecycle" => {
-            let Ok(request) = serde_json::from_slice(&dispatch.payload_json) else {
+        "volumelifecycle" | "volumecheck" => {
+            let Ok(request) =
+                serde_json::from_slice::<crate::volume::LifecycleRequest>(&dispatch.payload_json)
+            else {
                 return command_error_result(
                     &command_id,
                     "invalid_payload",
@@ -148,7 +151,10 @@ where
                 );
             };
             let dir = &cfg.volume_config_dir;
-            if dispatch.deadline_unix_ms <= 0 || dir.is_empty() {
+            if dispatch.deadline_unix_ms <= 0
+                || dir.is_empty()
+                || request.is_check() != (capability == "volumecheck")
+            {
                 return command_error_result(
                     &command_id,
                     "invalid_payload",
@@ -170,6 +176,9 @@ where
                 },
                 Err(error) if error.is::<crate::volume::InUse>() => {
                     command_error_result(&command_id, "volume_in_use", "volume is in use")
+                }
+                Err(error) if error.is::<crate::volume::NoNbdDevice>() => {
+                    command_error_result(&command_id, "volume_no_nbd_device", &error.to_string())
                 }
                 Err(error) => {
                     tracing::warn!(%error, "volume operation failed");
@@ -652,7 +661,7 @@ pub(crate) fn command_dispatch_summary_for_log(capability: &str, payload: &[u8])
                 decoded.file_path.len()
             )
         }
-        "volumelifecycle" => {
+        "volumelifecycle" | "volumecheck" => {
             #[derive(Deserialize)]
             struct VolumeOperation {
                 operation: String,

@@ -310,7 +310,7 @@ func (q *Queries) ListPersistentVolumes(ctx context.Context, arg ListPersistentV
 }
 
 const retryPersistentVolumeOperation = `-- name: RetryPersistentVolumeOperation :exec
-UPDATE persistent_volumes SET operation_until_unix_ms = ?, updated_at_unix_ms = ?, last_error = ?
+UPDATE persistent_volumes SET operation_until_unix_ms = ?, updated_at_unix_ms = ?, last_error = ?, operation_node = ?
 WHERE owner_id = ? AND volume_id = ?
 `
 
@@ -318,6 +318,7 @@ type RetryPersistentVolumeOperationParams struct {
 	OperationUntilUnixMs int64  `json:"operation_until_unix_ms"`
 	UpdatedAtUnixMs      int64  `json:"updated_at_unix_ms"`
 	LastError            string `json:"last_error"`
+	OperationNode        string `json:"operation_node"`
 	OwnerID              string `json:"owner_id"`
 	VolumeID             string `json:"volume_id"`
 }
@@ -327,6 +328,7 @@ func (q *Queries) RetryPersistentVolumeOperation(ctx context.Context, arg RetryP
 		arg.OperationUntilUnixMs,
 		arg.UpdatedAtUnixMs,
 		arg.LastError,
+		arg.OperationNode,
 		arg.OwnerID,
 		arg.VolumeID,
 	)

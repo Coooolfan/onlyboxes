@@ -158,6 +158,9 @@ func Request(ctx context.Context, id, op string) error {
 	if err = json.NewDecoder(c).Decode(&msg); err != nil {
 		return err
 	}
+	if msg == ErrNoNBDDevice.Error() {
+		return ErrNoNBDDevice
+	}
 	if msg != "" {
 		return errors.New(msg)
 	}

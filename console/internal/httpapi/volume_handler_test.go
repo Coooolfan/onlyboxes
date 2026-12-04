@@ -66,6 +66,7 @@ func TestVolumeAPIUsesExecutionTokenAndAccountScope(t *testing.T) {
 	request(http.MethodDelete, item, tokenB, "", http.StatusNotFound)
 	request(http.MethodDelete, item, tokenA, "", http.StatusConflict)
 	request(http.MethodPost, "/api/v1/tasks", tokenA, `{"capability":"volumeLifecycle","input":{"operation":"delete"}}`, http.StatusForbidden)
+	request(http.MethodPost, "/api/v1/tasks", tokenA, `{"capability":"volumeCheck","input":{"operation":"check"}}`, http.StatusForbidden)
 
 	list := request(http.MethodGet, path+"?page_size=1", tokenA, "", http.StatusOK)
 	var body struct {

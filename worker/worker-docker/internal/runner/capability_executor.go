@@ -15,9 +15,10 @@ import (
 
 func buildWorkerCommandResult(ctx context.Context, config string, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
 	commandID := dispatch.GetCommandId()
-	if strings.EqualFold(dispatch.GetCapability(), volume.LifecycleCapability) {
+	volumeCheck := strings.EqualFold(dispatch.GetCapability(), volume.CheckCapability)
+	if volumeCheck || strings.EqualFold(dispatch.GetCapability(), volume.LifecycleCapability) {
 		var req volume.LifecycleRequest
-		if json.Unmarshal(dispatch.GetPayloadJson(), &req) != nil || dispatch.GetDeadlineUnixMs() <= 0 {
+		if json.Unmarshal(dispatch.GetPayloadJson(), &req) != nil || dispatch.GetDeadlineUnixMs() <= 0 || volumeCheck != (req.Operation == "check") {
 			return commandErrorResult(commandID, "invalid_payload", "invalid volume operation")
 		}
 		ctx, cancel := context.WithDeadline(ctx, time.UnixMilli(dispatch.GetDeadlineUnixMs()))
@@ -25,6 +26,9 @@ func buildWorkerCommandResult(ctx context.Context, config string, dispatch *regi
 		result, err := volume.Manage(ctx, config, req)
 		if errors.Is(err, volume.ErrInUse) {
 			return commandErrorResult(commandID, "volume_in_use", "volume is in use")
+		}
+		if errors.Is(err, volume.ErrNoNBDDevice) {
+			return commandErrorResult(commandID, "volume_no_nbd_device", err.Error())
 		}
 		if err != nil {
 			logging.Warnf("volume operation %s failed: %v", req.Operation, err)

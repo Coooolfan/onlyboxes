@@ -27,7 +27,7 @@ UPDATE persistent_volumes SET operation_node = ?, operation_until_unix_ms = ?, u
 WHERE owner_id = ? AND volume_id = ?;
 
 -- name: RetryPersistentVolumeOperation :exec
-UPDATE persistent_volumes SET operation_until_unix_ms = ?, updated_at_unix_ms = ?, last_error = ?
+UPDATE persistent_volumes SET operation_until_unix_ms = ?, updated_at_unix_ms = ?, last_error = ?, operation_node = ?
 WHERE owner_id = ? AND volume_id = ?;
 
 -- name: CompletePersistentVolumeCreation :exec

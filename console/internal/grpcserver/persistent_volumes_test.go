@@ -27,6 +27,7 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 		Capabilities: []*registryv1.CapabilityDeclaration{
 			{Name: taskCapabilityTerminalExec, MaxInflight: 2},
 			{Name: volumeLifecycleCapability, MaxInflight: 1},
+			{Name: volumeCheckCapability, MaxInflight: 1},
 		},
 	}
 	if err := store.Upsert(hello, "worker-session", time.Now()); err != nil {
@@ -43,7 +44,11 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := volumeLifecycleRequest{Operation: op, Key: volumeKey("alice", "project"), Backend: backend}
-		if dispatch.GetCapability() != volumeLifecycleCapability || payload != want {
+		capability := volumeLifecycleCapability
+		if op == "check" {
+			capability = volumeCheckCapability
+		}
+		if dispatch.GetCapability() != capability || payload != want {
 			t.Fatalf("operation got %s %#v, want %#v", dispatch.GetCapability(), payload, want)
 		}
 	}
@@ -97,6 +102,9 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	if err := <-mountDone; err != nil {
 		t.Fatalf("mount = %v", err)
 	}
+	if !worker.tryAcquireCapability(volumeLifecycleCapability) {
+		t.Fatal("could not reserve the background operation slot")
+	}
 	deleteDone := make(chan error, 1)
 	go func() { deleteDone <- svc.DeleteVolume(ctx, "alice", "project") }()
 	dispatch = receiveCommandDispatch(t, worker)
@@ -105,6 +113,7 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	if err := <-deleteDone; !errors.Is(err, ErrVolumeInUse) {
 		t.Fatalf("delete while mounted = %v", err)
 	}
+	worker.releaseCapability(volumeLifecycleCapability)
 
 	go func() { deleteDone <- svc.DeleteVolume(ctx, "alice", "project") }()
 	dispatch = receiveCommandDispatch(t, worker)
@@ -159,6 +168,152 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	restarted := NewRegistryService(store, nil, 5, 15, time.Minute)
 	if err := restarted.DeleteVolume(ctx, "alice", "project"); !errors.Is(err, ErrVolumeInUse) {
 		t.Fatalf("delete after lost mount result and restart = %v", err)
+	}
+}
+
+func addVolumeWorker(t *testing.T, svc *RegistryService, nodeID string, online bool) *activeSession {
+	t.Helper()
+	hello := &registryv1.ConnectHello{
+		NodeId: nodeID,
+		Capabilities: []*registryv1.CapabilityDeclaration{
+			{Name: volumeLifecycleCapability, MaxInflight: 1},
+			{Name: volumeCheckCapability, MaxInflight: 1},
+		},
+	}
+	if err := svc.store.Upsert(hello, nodeID+"-session", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	worker := newActiveSessionAt(nodeID, nodeID+"-session", hello, time.Now())
+	if online {
+		worker.markRecoveryComplete()
+		svc.swapSession(worker)
+	}
+	return worker
+}
+
+func TestVolumeCheckAfterWorkerRetirement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	store := registrytest.NewStore(t)
+	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
+	worker := addVolumeWorker(t, svc, "replacement", true)
+	q := store.Persistence().Queries
+	if _, err := svc.CreateVolume(ctx, "alice", "project"); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.CompletePersistentVolumeCreation(ctx, sqlc.CompletePersistentVolumeCreationParams{
+		OwnerID: "alice", VolumeID: "project", SizeBytes: 64 << 20, Backend: "test-backend",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.SetPersistentVolumeMount(ctx, sqlc.SetPersistentVolumeMountParams{
+		OwnerID: "alice", VolumeID: "project", MountNode: "original", MountSession: "old-session",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	addVolumeWorker(t, svc, "original", false)
+	if err := svc.DeleteVolume(ctx, "alice", "project"); !errors.Is(err, ErrVolumeWorkerUnavailable) {
+		t.Fatalf("delete while the original Worker is offline: %v", err)
+	}
+	if deleted, err := svc.DeleteProvisionedWorker("original"); err != nil || !deleted {
+		t.Fatalf("remove Worker: deleted=%t, err=%v", deleted, err)
+	}
+	if err := q.CreatePersistentVolumeMountAttempt(ctx, sqlc.CreatePersistentVolumeMountAttemptParams{
+		OwnerID: "alice", VolumeID: "project", CommandID: "unknown-mount", ExpiresAtUnixMs: time.Now().Add(-time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeleteVolume(ctx, "alice", "project"); !errors.Is(err, ErrVolumeWorkerUnavailable) {
+		t.Fatalf("delete with an unresolved mount on the retired Worker: %v", err)
+	}
+	if err := q.CompletePersistentVolumeMountAttempt(ctx, "unknown-mount"); err != nil {
+		t.Fatal(err)
+	}
+
+	deleteDone := make(chan error, 1)
+	for _, reply := range []*registryv1.CommandError{{Code: "volume_in_use"}, nil} {
+		go func() { deleteDone <- svc.DeleteVolume(ctx, "alice", "project") }()
+		dispatch := receiveCommandDispatch(t, worker)
+		var request volumeLifecycleRequest
+		if json.Unmarshal(dispatch.GetPayloadJson(), &request) != nil || request.Backend != "test-backend" ||
+			request.Operation != "check" || dispatch.GetCapability() != volumeCheckCapability {
+			t.Fatalf("unexpected replacement Worker check: %v", dispatch)
+		}
+		worker.resolvePending(&registryv1.CommandResult{CommandId: dispatch.GetCommandId(), PayloadJson: []byte("{}"), Error: reply})
+		err := <-deleteDone
+		if reply != nil && !errors.Is(err, ErrVolumeInUse) || reply == nil && err != nil {
+			t.Fatalf("deletion after replacement Worker check: %v", err)
+		}
+	}
+	record, err := svc.GetVolume(ctx, "alice", "project")
+	if err != nil || record.Status != "deleting" || record.OperationNode != "" {
+		t.Fatalf("delete operation remained pinned: %#v, %v", record, err)
+	}
+	done := make(chan struct{})
+	go func() {
+		svc.runVolumeOperation(ctx, record)
+		close(done)
+	}()
+	dispatch := receiveCommandDispatch(t, worker)
+	if dispatch.GetCapability() != volumeLifecycleCapability {
+		t.Fatalf("unexpected delete dispatch: %v", dispatch)
+	}
+	worker.resolvePending(&registryv1.CommandResult{CommandId: dispatch.GetCommandId(), PayloadJson: []byte("{}")})
+	<-done
+	if _, err := svc.GetVolume(ctx, "alice", "project"); !errors.Is(err, ErrVolumeNotFound) {
+		t.Fatalf("get after delete: %v", err)
+	}
+}
+
+func TestVolumeCreateRetriesOnAnotherWorkerOnlyBeforeNBDMount(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	store := registrytest.NewStore(t)
+	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
+	available := addVolumeWorker(t, svc, "a-available", true)
+	original := addVolumeWorker(t, svc, "z-original", true)
+
+	run := func(record sqlc.PersistentVolume, worker *activeSession, commandError *registryv1.CommandError) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			svc.runVolumeOperation(ctx, record)
+			close(done)
+		}()
+		dispatch := receiveCommandDispatch(t, worker)
+		worker.resolvePending(&registryv1.CommandResult{
+			CommandId: dispatch.GetCommandId(), PayloadJson: []byte(`{"size_bytes":67108864,"backend":"test-backend"}`),
+			Error: commandError,
+		})
+		<-done
+	}
+
+	for _, failure := range []string{"volume_operation_failed", "volume_no_nbd_device"} {
+		record, err := svc.CreateVolume(ctx, "alice", failure)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record.OperationNode = original.nodeID
+		run(record, original, &registryv1.CommandError{Code: failure})
+		record, err = svc.GetVolume(ctx, record.OwnerID, record.VolumeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if failure == "volume_operation_failed" {
+			if record.OperationNode != original.nodeID {
+				t.Fatal("uncertain operation lost its original Worker")
+			}
+			continue
+		}
+		if record.OperationNode != "" || record.LastError != "volume_worker_unavailable" {
+			t.Fatalf("failure to reserve an NBD device did not unpin the operation: %#v", record)
+		}
+		run(record, available, nil)
+		if ready, err := svc.GetVolume(ctx, record.OwnerID, record.VolumeID); err != nil || ready.Status != "ready" {
+			t.Fatalf("retry on another Worker: %#v, %v", ready, err)
+		}
 	}
 }
 

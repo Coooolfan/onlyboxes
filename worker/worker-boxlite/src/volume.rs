@@ -58,6 +58,12 @@ pub(crate) struct LifecycleRequest {
     not_before_unix_ms: i64,
 }
 
+impl LifecycleRequest {
+    pub(crate) fn is_check(&self) -> bool {
+        self.operation == Operation::Check
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Operation {
@@ -77,6 +83,10 @@ pub(crate) struct LifecycleResult {
 #[derive(Debug, thiserror::Error)]
 #[error("persistent volume is in use")]
 pub(crate) struct InUse;
+
+#[derive(Debug, thiserror::Error)]
+#[error("no free Linux NBD device")]
+pub(crate) struct NoNbdDevice;
 
 fn owner(cfg: &Config) -> String {
     use sha2::{Digest, Sha256};
