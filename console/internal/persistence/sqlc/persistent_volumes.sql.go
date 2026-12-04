@@ -223,6 +223,7 @@ func (q *Queries) LatestPersistentVolumeMountDeadline(ctx context.Context, arg L
 const listPendingVolumeOperations = `-- name: ListPendingVolumeOperations :many
 SELECT owner_id, volume_id, status, size_bytes, backend, created_at_unix_ms, updated_at_unix_ms, operation_node, operation_until_unix_ms, last_error, mount_node, mount_session FROM persistent_volumes
 WHERE status IN ('creating', 'deleting') AND operation_until_unix_ms <= ?
+  AND last_error <> 'volume_manual_recovery_required'
 ORDER BY updated_at_unix_ms LIMIT 32
 `
 

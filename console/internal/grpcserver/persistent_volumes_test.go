@@ -317,6 +317,73 @@ func TestVolumeCreateRetriesOnAnotherWorkerOnlyBeforeNBDMount(t *testing.T) {
 	}
 }
 
+func TestVolumeOperationsPauseWhenAssignedWorkerIsRemoved(t *testing.T) {
+	for _, state := range []string{"creating", "deleting"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := context.Background()
+			store := registrytest.NewStore(t)
+			svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+			svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
+			addVolumeWorker(t, svc, "original", false)
+			addVolumeWorker(t, svc, "replacement", true)
+			q := store.Persistence().Queries
+			if _, err := svc.CreateVolume(ctx, "alice", "project"); err != nil {
+				t.Fatal(err)
+			}
+			if state == "deleting" {
+				if err := q.CompletePersistentVolumeCreation(ctx, sqlc.CompletePersistentVolumeCreationParams{
+					OwnerID: "alice", VolumeID: "project", SizeBytes: 64 << 20, Backend: "test-backend",
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := q.BeginPersistentVolumeDeletion(ctx, sqlc.BeginPersistentVolumeDeletionParams{
+					OwnerID: "alice", VolumeID: "project",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			now := time.Now()
+			svc.nowFn = func() time.Time { return now }
+			if err := q.BeginPersistentVolumeOperation(ctx, sqlc.BeginPersistentVolumeOperationParams{
+				OwnerID: "alice", VolumeID: "project", OperationNode: "original",
+				OperationUntilUnixMs: now.Add(-time.Second).UnixMilli(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			pending, err := q.ListPendingVolumeOperations(ctx, now.UnixMilli())
+			if err != nil || len(pending) != 1 {
+				t.Fatalf("pending operations: %#v, %v", pending, err)
+			}
+			svc.runVolumeOperation(ctx, pending[0])
+			offline, err := svc.GetVolume(ctx, "alice", "project")
+			if err != nil || offline.OperationNode != "original" || offline.LastError != "volume_worker_unavailable" {
+				t.Fatalf("operation while the registered Worker is offline: %#v, %v", offline, err)
+			}
+			if deleted, err := svc.DeleteProvisionedWorker("original"); err != nil || !deleted {
+				t.Fatalf("remove Worker: deleted=%t, err=%v", deleted, err)
+			}
+			now = time.UnixMilli(offline.OperationUntilUnixMs + 1)
+			pending, err = q.ListPendingVolumeOperations(ctx, now.UnixMilli())
+			if err != nil || len(pending) != 1 {
+				t.Fatalf("pending operations after removal: %#v, %v", pending, err)
+			}
+			svc.runVolumeOperation(ctx, pending[0])
+			blocked, err := svc.GetVolume(ctx, "alice", "project")
+			if err != nil || blocked.Status != state || blocked.OperationNode != "original" ||
+				blocked.OperationUntilUnixMs != offline.OperationUntilUnixMs || blocked.LastError != volumeManualRecoveryCode {
+				t.Fatalf("operation did not pause for manual recovery: %#v, %v", blocked, err)
+			}
+			if _, err := svc.CreateVolume(ctx, "alice", "other"); err != nil {
+				t.Fatal(err)
+			}
+			pending, err = q.ListPendingVolumeOperations(ctx, now.Add(time.Hour).UnixMilli())
+			if err != nil || len(pending) != 1 || pending[0].VolumeID != "other" {
+				t.Fatalf("paused volume remained in the queue: %#v, %v", pending, err)
+			}
+		})
+	}
+}
+
 func TestConnectSendsPersistentVolumeConfigOnlyToAuthenticatedSupportedWorker(t *testing.T) {
 	store := registrytest.NewStore(t)
 	svc := NewRegistryService(store, map[string]string{"worker": "worker-secret"}, 5, 15, time.Minute)

@@ -20,6 +20,7 @@ WHERE owner_id = ? AND volume_id = ?;
 -- name: ListPendingVolumeOperations :many
 SELECT * FROM persistent_volumes
 WHERE status IN ('creating', 'deleting') AND operation_until_unix_ms <= ?
+  AND last_error <> 'volume_manual_recovery_required'
 ORDER BY updated_at_unix_ms LIMIT 32;
 
 -- name: BeginPersistentVolumeOperation :exec

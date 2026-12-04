@@ -21,6 +21,7 @@ const (
 	volumeOperationTimeout    = 5 * time.Minute
 	volumeCheckTimeout        = 5 * time.Second
 	volumeRetryInterval       = 5 * time.Second
+	volumeManualRecoveryCode  = "volume_manual_recovery_required"
 )
 
 var (
@@ -241,19 +242,17 @@ func (s *RegistryService) checkVolumeIdle(ctx context.Context, record sqlc.Persi
 		return ErrVolumeInUse
 	}
 	targetNode := record.MountNode
-	if targetNode != "" && s.getSession(targetNode) == nil {
-		_, err := q.GetWorkerNodeByID(ctx, targetNode)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			// Only another Worker can inspect S3 after the old registration
-			// is removed. A lost mount reply still needs the original host.
-			if deadline != 0 {
-				return ErrVolumeWorkerUnavailable
-			}
-			targetNode = ""
-		case err != nil:
-			return err
+	removed, err := s.volumeWorkerRemoved(ctx, targetNode)
+	if err != nil {
+		return err
+	}
+	if removed {
+		// Only another Worker can inspect S3 after the old registration
+		// is removed. A lost mount reply still needs the original host.
+		if deadline != 0 {
+			return ErrVolumeWorkerUnavailable
 		}
+		targetNode = ""
 	}
 	// The previous worker also checks this deadline on its own clock before
 	// reporting idle, even if Console has already waited out the dispatch.
@@ -277,6 +276,17 @@ func (s *RegistryService) checkVolumeIdle(ctx context.Context, record sqlc.Persi
 	return q.ClearPersistentVolumeMountAttempts(ctx, sqlc.ClearPersistentVolumeMountAttemptsParams{
 		OwnerID: record.OwnerID, VolumeID: record.VolumeID,
 	})
+}
+
+func (s *RegistryService) volumeWorkerRemoved(ctx context.Context, nodeID string) (bool, error) {
+	if nodeID == "" || s.getSession(nodeID) != nil {
+		return false, nil
+	}
+	_, err := s.store.Persistence().Queries.GetWorkerNodeByID(ctx, nodeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	return false, err
 }
 
 func volumeMountError(err error) *CommandExecutionError {
@@ -350,6 +360,16 @@ func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.Pe
 		}); err != nil {
 			slog.Warn("failed to reschedule volume operation", "error", err)
 		}
+	}
+	removed, err := s.volumeWorkerRemoved(ctx, operationNode)
+	if err != nil {
+		retry("volume_operation_failed", s.nowFn().Add(volumeRetryInterval))
+		return
+	}
+	if removed {
+		// Registration removal does not establish that the operation stopped.
+		retry(volumeManualRecoveryCode, time.UnixMilli(record.OperationUntilUnixMs))
+		return
 	}
 	op := "create"
 	if record.Status == "deleting" {
