@@ -77,7 +77,9 @@ curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
 
 ## Docker 与 BoxLite 之间的交接
 
-等原 Worker 同步并释放卷后，用同一账号和相同的 `volume_id` 创建新会话，省略旧的 `session_id`。只要两个 Worker 使用同一套存储配置，新会话调度到 Docker 或 BoxLite 都能在 `/workspace` 继续使用原有文件。如果上一次挂载卷的 Worker 失联，Console 会等它恢复连接并确认卷已释放，再允许其他 Worker 挂载。
+等原 Worker 同步并释放卷后，用同一账号和相同的 `volume_id` 创建新会话，省略旧的 `session_id`。只要两个 Worker 使用同一套存储配置，新会话调度到 Docker 或 BoxLite 都能在 `/workspace` 继续使用原有文件。
+
+原 Worker 临时失联时，Console 会等它重连并确认卷已释放。原 Worker 从 Console 移除后，如果之前的挂载尝试都已有结果，使用同一存储后端的其他 Worker 可以通过 S3 确认卷是否已释放。如果仍有挂载结果不明，或卷的 S3 挂载标记一直存在，新挂载和删除会保持阻塞，需要管理员手动处理。
 
 ## 查看和删除卷
 

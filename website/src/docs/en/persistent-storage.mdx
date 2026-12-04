@@ -77,7 +77,9 @@ Each volume serves one sandbox at a time. A new session can mount the volume onc
 
 ## Handoff between Docker and BoxLite
 
-Once the original Worker has synced and released the volume, create a new session under the same account with the same `volume_id`. Omit the old `session_id`. When both Workers use the same storage configuration, the files appear in `/workspace` whether Console schedules the new session on Docker or BoxLite. If the last Worker disconnects, Console waits for it to reconnect and confirm release before allowing another Worker to mount the volume.
+Once the original Worker has synced and released the volume, create a new session under the same account with the same `volume_id`. Omit the old `session_id`. When both Workers use the same storage configuration, the files appear in `/workspace` whether Console schedules the new session on Docker or BoxLite.
+
+During a temporary disconnection, Console waits for the original Worker to reconnect and confirm release. After that Worker is removed from Console, another Worker on the same storage backend can use S3 to confirm release if all earlier mount attempts have reported a result. If a mount attempt remains unresolved or the S3 mount marker persists, new mounts and deletion stay blocked until an administrator resolves the issue manually.
 
 ## List and delete volumes
 

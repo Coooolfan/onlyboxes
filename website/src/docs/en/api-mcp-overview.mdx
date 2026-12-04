@@ -1256,7 +1256,9 @@ The `volume_id` path parameter is a volume name in the current account. Console 
 
 `DELETE /api/v1/volumes/{volume_id}`
 
-The `volume_id` path parameter is a volume name in the current account. The volume must be ready and idle. Console checks for pending mounts and asks a Worker to confirm that the volume has been released. For a volume with a mount record, Console sends this check to the Worker that last mounted it.
+The `volume_id` path parameter is a volume name in the current account. The volume must be ready and idle. Console checks for pending mounts and asks the Worker that last mounted the volume to confirm release. If that Worker has been removed from Console and there are no unresolved mount attempts, another Worker on the same storage backend can check the S3 mount marker. A volume with no mount record can be checked by any Worker on that backend.
+
+After the last Worker to mount the volume is removed, Console rejects deletion while a mount attempt remains unresolved or the S3 mount marker persists. An administrator must resolve the issue manually.
 
 **Response `202`**
 
