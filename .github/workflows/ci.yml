@@ -57,6 +57,7 @@ jobs:
             worker-boxlite:
               - *shared
               - 'worker/worker-boxlite/**'
+              - 'worker/worker-docker/internal/volume/assets/linux_*.tar.gz'
             worker-bridge-e2b:
               - *shared
               - 'worker/worker-bridge-e2b/**'
