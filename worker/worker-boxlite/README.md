@@ -95,6 +95,20 @@ Capability behavior:
   - `path_is_directory`
   - `file_too_large`
 
+## Persistent terminal workspaces
+
+On Linux amd64 and arm64, set `WORKER_PERSISTENT_VOLUME_ENABLED=true` to receive the persistent storage configuration from Console during registration. The default is `false`. An enabled Worker must run as root with effective `CAP_SYS_ADMIN` and exits if its startup checks fail or it cannot receive and install the Console storage settings.
+
+The Worker embeds the shared `onlyboxes-volume` storage helper built from `pkg/volume` (including `s3backer` and `nbdkit`). The host needs KVM, free NBD devices, and privileges to mount ext4. Place the BoxLite home and runtime in directories traversable by the BoxLite jailer, for example a service-owned tree under `/var/lib`. [Console storage configuration](../../docs/persistent-volumes.md)
+
+Create a volume through Console with `POST /api/v1/volumes`. Use the account's execution token and submit `{"volume_id":"project"}`. When `GET /api/v1/volumes/project` reports `ready`, pass `{"volume_id":"project","command":"pwd && echo ready > state.txt"}` to the terminal API. The microVM starts in `/workspace`.
+
+BoxLite and Docker can use the same volume. After the previous session ends and its Worker releases the volume, create a new session with the same account and `volume_id` and omit the old `session_id`. Use `DELETE /api/v1/volumes/project` to delete an idle volume.
+
+Keep the Worker identity and BoxLite home stable across restarts. The Worker verifies the existing supervisor and mount when recovering a persistent Box. Configure the service manager to preserve detached Boxes and storage supervisors across Worker process restarts. On systemd use `KillMode=process` and drain active volumes before shutting down the host.
+
+To run the KVM storage integration test, use an isolated Worker identity, a dedicated BoxLite home, and a disposable S3 bucket. Point `ONLYBOXES_TEST_VOLUME_CONFIG_DIR` at an installed private volume configuration directory containing `settings.json` and `access` (`64M` volume size), and run `cargo test persistent_volume_survives_box_replacement -- --ignored --nocapture` with the same mount privileges as the Worker.
+
 Defaults:
 - Console target: `127.0.0.1:50051`
 - Heartbeat interval: `5s`
@@ -121,6 +135,7 @@ Main environment variables:
 - `WORKER_HEARTBEAT_JITTER_PCT`
 - `WORKER_CALL_TIMEOUT_SEC`
 - `WORKER_BOXLITE_HOME`
+- `WORKER_PERSISTENT_VOLUME_ENABLED`
 - `WORKER_PYTHON_EXEC_BOXLITE_IMAGE`
 - `WORKER_PYTHON_EXEC_MEMORY_MIB`
 - `WORKER_PYTHON_EXEC_CPUS`

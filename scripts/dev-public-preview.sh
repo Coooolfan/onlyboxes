@@ -256,6 +256,12 @@ provision_worker() {
     echo "• 已创建 worker-docker 凭据（scripts/.dev/worker-docker.env）"
 }
 
+compile_linux_worker() {
+    local arch="$1" output="$2"
+    mkdir -p "$(dirname "$output")"
+    (cd "$ROOT_DIR/worker/worker-docker" && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "$output" ./cmd/worker-docker)
+}
+
 build_worker_linux() {
     require_command go
     local docker_arch go_arch rebuild=0
@@ -267,12 +273,12 @@ build_worker_linux() {
     esac
     if [ ! -x "$WORKER_BINARY" ]; then
         rebuild=1
-    elif find "$ROOT_DIR/worker/worker-docker" "$ROOT_DIR/api" -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -newer "$WORKER_BINARY" -print -quit | grep -q .; then
+    elif find "$ROOT_DIR/worker/worker-docker" "$ROOT_DIR/pkg/volume" "$ROOT_DIR/api" -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name '*.tar.gz' \) -newer "$WORKER_BINARY" -print -quit | grep -q .; then
         rebuild=1
     fi
     if [ "$rebuild" -eq 1 ]; then
         echo "• 正在编译 Linux/$go_arch worker-docker"
-        (cd "$ROOT_DIR/worker/worker-docker" && CGO_ENABLED=0 GOOS=linux GOARCH="$go_arch" go build -o "$WORKER_BINARY" ./cmd/worker-docker)
+        compile_linux_worker "$go_arch" "$WORKER_BINARY"
     fi
 }
 
@@ -389,6 +395,7 @@ logs_component() {
 }
 
 case "${1:-}" in
+    package-worker) compile_linux_worker "$2" "$3" ;;
     runner) worker_runner ;;
     provision-worker) provision_worker ;;
     start-worker-orb) start_worker_orb ;;

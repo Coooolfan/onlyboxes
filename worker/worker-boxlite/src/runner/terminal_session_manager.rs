@@ -104,8 +104,9 @@ print(json.dumps({
 
 static TERMINAL_SESSION_MANAGER: OnceLock<Arc<TerminalSessionManager>> = OnceLock::new();
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct TerminalExecRequest {
+    pub volume_key: String,
     pub command: String,
     pub session_id: String,
     pub create_if_missing: bool,
@@ -241,27 +242,58 @@ fn port_not_enabled_message(requested_port: u16, enabled_ports: &[u16]) -> Strin
     format!("sandbox port {requested_port} is not enabled for proxy access; enabled ports: {ports}")
 }
 
+pub(crate) struct CreatedVolumeBox {
+    pub box_id: String,
+    pub volume_lease: String,
+}
+
+pub(crate) struct VolumeBoxCreateError {
+    pub error: TerminalOperationError,
+    pub box_id: String,
+    pub volume_lease: String,
+}
+
+impl From<TerminalOperationError> for VolumeBoxCreateError {
+    fn from(error: TerminalOperationError) -> Self {
+        Self {
+            error,
+            box_id: String::new(),
+            volume_lease: String::new(),
+        }
+    }
+}
+
 #[async_trait]
 pub(crate) trait TerminalBackend: Send + Sync {
     async fn create_session_box(
         &self,
+        session_id: &str,
+        volume_key: &str,
         shutdown: CancellationToken,
         deadline_unix_ms: i64,
     ) -> Result<String, TerminalOperationError>;
-    async fn create_session_box_for_session(
+    async fn create_volume_session_box(
         &self,
-        _session_id: &str,
+        session_id: &str,
+        volume_key: &str,
         shutdown: CancellationToken,
         deadline_unix_ms: i64,
-    ) -> Result<String, TerminalOperationError> {
-        self.create_session_box(shutdown, deadline_unix_ms).await
+    ) -> Result<CreatedVolumeBox, VolumeBoxCreateError> {
+        let box_id = self
+            .create_session_box(session_id, volume_key, shutdown, deadline_unix_ms)
+            .await?;
+        Ok(CreatedVolumeBox {
+            box_id,
+            volume_lease: String::new(),
+        })
     }
     async fn recover_session_box(
         &self,
         _session_id: &str,
-    ) -> Result<Option<String>, TerminalOperationError> {
+    ) -> Result<Option<(String, String, String)>, TerminalOperationError> {
         Ok(None)
     }
+    async fn release_unused_volumes(&self, _managed_sessions: &HashSet<String>) {}
     async fn cleanup_orphan_session_boxes(&self, _expected_names: &HashSet<String>) -> usize {
         0
     }
@@ -287,6 +319,13 @@ pub(crate) trait TerminalBackend: Send + Sync {
         deadline_unix_ms: i64,
     ) -> Result<(), BoxliteCommandError>;
     async fn remove_box(&self, box_id: &str);
+    async fn remove_volume_box(&self, box_id: &str) -> bool {
+        self.remove_box(box_id).await;
+        true
+    }
+    async fn release_volume(&self, _lease_id: &str) -> bool {
+        true
+    }
     /// Guest ports allowed for direct BoxLite tunnels, used for authorization and diagnostics.
     fn proxy_ports(&self) -> Vec<u16> {
         Vec::new()
@@ -303,6 +342,8 @@ enum SessionReadyState {
 
 #[derive(Debug)]
 struct TerminalSession {
+    volume_key: String,
+    volume_lease: String,
     session_id: String,
     box_id: String,
     lease_expires_at: SystemTime,
@@ -320,6 +361,14 @@ struct TerminalSession {
     ready_tx: watch::Sender<SessionReadyState>,
 }
 
+#[derive(Debug)]
+struct RetiringVolume {
+    box_id: String,
+    volume_lease: String,
+    capacity_reserved: bool,
+    cleaning: Arc<AtomicBool>,
+}
+
 #[derive(Clone)]
 pub(crate) struct TerminalSessionManagerConfig {
     pub lease_min_sec: u32,
@@ -335,6 +384,7 @@ pub(crate) struct TerminalSessionManagerConfig {
 pub(crate) struct TerminalSessionManager {
     backend: Arc<dyn TerminalBackend>,
     sessions: Mutex<HashMap<String, TerminalSession>>,
+    retiring_volumes: Mutex<HashMap<String, RetiringVolume>>,
     lease_min_sec: u32,
     lease_max_sec: u32,
     lease_default_sec: u32,
@@ -393,10 +443,17 @@ pub(crate) async fn shared_recover_terminal_sessions(
         .await
 }
 
-struct RetiredSession {
-    box_id: String,
-    capacity_reserved: bool,
-    cleanup_tracked: bool,
+enum RetiredSession {
+    Ephemeral {
+        box_id: String,
+        capacity_reserved: bool,
+        cleanup_tracked: bool,
+    },
+    Volume {
+        session_id: String,
+        cleaning: Arc<AtomicBool>,
+        cleanup_tracked: bool,
+    },
 }
 
 struct PendingCreationGuard<'a> {
@@ -418,29 +475,19 @@ struct RetiredCleanupGuard<'a> {
     manager: &'a TerminalSessionManager,
     capacity_reserved: bool,
     cleanup_tracked: bool,
+    cleaning: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for RetiredCleanupGuard<'_> {
     fn drop(&mut self) {
+        if let Some(cleaning) = &self.cleaning {
+            cleaning.store(false, Ordering::SeqCst);
+        }
         if self.capacity_reserved {
-            let released = self.manager.active_session_reservations.fetch_update(
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-                |count| count.checked_sub(1),
-            );
-            debug_assert!(released.is_ok(), "terminal capacity reservation underflow");
+            self.manager.release_capacity_reservation();
         }
         if self.cleanup_tracked {
-            let released = self.manager.pending_cleanups.fetch_update(
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-                |count| count.checked_sub(1),
-            );
-            debug_assert!(
-                released.is_ok(),
-                "pending terminal cleanup counter underflow"
-            );
-            self.manager.cleanup_done.notify_one();
+            self.manager.finish_tracked_cleanup();
         }
     }
 }
@@ -465,6 +512,7 @@ impl TerminalSessionManager {
         let manager = Arc::new(Self {
             backend,
             sessions: Mutex::new(HashMap::new()),
+            retiring_volumes: Mutex::new(HashMap::new()),
             lease_min_sec,
             lease_max_sec,
             lease_default_sec,
@@ -507,39 +555,86 @@ impl TerminalSessionManager {
         let lease_target = add_duration(SystemTime::now(), lease_duration);
         let session_id = req.session_id.trim().to_owned();
 
+        if !req.volume_key.is_empty() && !crate::volume::is_valid_key(&req.volume_key) {
+            return Err(TerminalExecError {
+                code: TERMINAL_EXEC_CODE_INVALID_PAYLOAD.to_owned(),
+                message: "invalid volume_key".to_owned(),
+            }
+            .into());
+        }
         let claimed = self
-            .claim_session_for_exec(session_id, req.create_if_missing, lease_target)
+            .claim_session_for_exec(
+                session_id,
+                req.create_if_missing,
+                lease_target,
+                &req.volume_key,
+            )
             .await?;
 
         let box_id = if claimed.created {
             let _creation_guard = PendingCreationGuard { manager: self };
-            match self
-                .backend
-                .create_session_box_for_session(
-                    &claimed.session_id,
-                    self.shutdown.clone(),
-                    req.deadline_unix_ms,
-                )
-                .await
-            {
-                Ok(box_id) => {
+            let created = if req.volume_key.is_empty() {
+                self.backend
+                    .create_session_box(
+                        &claimed.session_id,
+                        "",
+                        self.shutdown.clone(),
+                        req.deadline_unix_ms,
+                    )
+                    .await
+                    .map(|box_id| CreatedVolumeBox {
+                        box_id,
+                        volume_lease: String::new(),
+                    })
+                    .map_err(VolumeBoxCreateError::from)
+            } else {
+                self.backend
+                    .create_volume_session_box(
+                        &claimed.session_id,
+                        &req.volume_key,
+                        self.shutdown.clone(),
+                        req.deadline_unix_ms,
+                    )
+                    .await
+            };
+            match created {
+                Ok(created) => {
                     if !self
-                        .publish_session_ready(&claimed.session_id, &box_id)
+                        .publish_session_ready(
+                            &claimed.session_id,
+                            &created.box_id,
+                            &created.volume_lease,
+                        )
                         .await
                     {
                         // close() may have retired a creation that ignored the
                         // shutdown token. Clean up if it returns later.
-                        self.backend.remove_box(&box_id).await;
+                        self.cleanup_untracked_creation(
+                            !req.volume_key.is_empty(),
+                            &created.box_id,
+                            &created.volume_lease,
+                        )
+                        .await;
                         return Err(TerminalOperationError::ExecutionFailed(
                             TERMINAL_MANAGER_CLOSED_MESSAGE.to_owned(),
                         ));
                     }
-                    box_id
+                    created.box_id
                 }
-                Err(err) => {
-                    self.publish_session_failed(&claimed.session_id, &err).await;
+                Err(failure) => {
+                    if !self
+                        .publish_session_failed(&claimed.session_id, &failure)
+                        .await
+                    {
+                        self.cleanup_untracked_creation(
+                            !req.volume_key.is_empty(),
+                            &failure.box_id,
+                            &failure.volume_lease,
+                        )
+                        .await;
+                    }
                     self.release_and_destroy_session(&claimed.session_id).await;
-                    return Err(err);
+                    return Err(failure.error);
                 }
             }
         } else {
@@ -903,25 +998,35 @@ impl TerminalSessionManager {
 
         let sessions = {
             let mut sessions = self.sessions.lock().await;
-            sessions
-                .drain()
-                .map(|(_, session)| RetiredSession {
-                    box_id: session.box_id,
-                    capacity_reserved: session.capacity_reserved,
-                    cleanup_tracked: false,
-                })
-                .collect::<Vec<_>>()
+            let mut retiring = self.retiring_volumes.lock().await;
+            let mut retired = Vec::with_capacity(sessions.len());
+            for (session_id, session) in sessions.drain() {
+                if preserve {
+                    if session.capacity_reserved {
+                        self.release_capacity_reservation();
+                    }
+                } else {
+                    retired.push(self.retire_session_locked(
+                        &mut retiring,
+                        session_id,
+                        session,
+                        false,
+                    ));
+                }
+            }
+            retired
         };
 
         self.wait_for_pending_cleanups().await;
         for session in sessions {
-            if preserve {
-                if session.capacity_reserved {
-                    self.active_session_reservations
-                        .fetch_sub(1, Ordering::SeqCst);
-                }
-            } else {
-                self.cleanup_retired_session(session).await;
+            self.cleanup_retired_session(session).await;
+        }
+        if !preserve {
+            self.retry_retiring_volumes().await;
+        }
+        for (_, retiring) in self.retiring_volumes.lock().await.drain() {
+            if retiring.capacity_reserved {
+                self.release_capacity_reservation();
             }
         }
     }
@@ -952,27 +1057,25 @@ impl TerminalSessionManager {
 
         for candidate in candidates {
             let session_id = candidate.session_id.trim();
-            let lease_expires_at = system_time_from_unix_millis(candidate.lease_expires_unix_ms);
-            let status = if session_id.is_empty()
-                || lease_expires_at.is_none()
-                || lease_expires_at.is_some_and(|lease| lease <= now)
+            let status = match system_time_from_unix_millis(candidate.lease_expires_unix_ms)
+                .filter(|&lease| !session_id.is_empty() && lease > now)
             {
-                terminal_session_recovery_result::Status::Invalid
-            } else {
-                let lease_expires_at = lease_expires_at.expect("validated lease");
-                match self.recover_one_session(session_id, lease_expires_at).await {
-                    Ok(true) => {
-                        recovered_names.insert(terminal_session_resource_name(session_id));
-                        terminal_session_recovery_result::Status::Recovered
-                    }
-                    Ok(false) => terminal_session_recovery_result::Status::Missing,
-                    Err(err) => {
-                        tracing::warn!(
-                            session_id_hash = %terminal_session_id_hash(session_id),
-                            error = %err,
-                            "terminal Box recovery failed"
-                        );
-                        terminal_session_recovery_result::Status::Invalid
+                None => terminal_session_recovery_result::Status::Invalid,
+                Some(lease_expires_at) => {
+                    match self.recover_one_session(session_id, lease_expires_at).await {
+                        Ok(true) => {
+                            recovered_names.insert(terminal_session_resource_name(session_id));
+                            terminal_session_recovery_result::Status::Recovered
+                        }
+                        Ok(false) => terminal_session_recovery_result::Status::Missing,
+                        Err(err) => {
+                            tracing::warn!(
+                                session_id_hash = %terminal_session_id_hash(session_id),
+                                error = %err,
+                                "terminal Box recovery failed"
+                            );
+                            terminal_session_recovery_result::Status::Invalid
+                        }
                     }
                 }
             };
@@ -1026,12 +1129,20 @@ impl TerminalSessionManager {
                         "terminal session is not recoverable".to_owned(),
                     ));
                 }
-                session.lease_expires_at = lease_expires_at;
-                return Ok(true);
+                if session.volume_key.is_empty() {
+                    session.lease_expires_at = lease_expires_at;
+                    return Ok(true);
+                }
+            } else if self.retiring_volumes.lock().await.contains_key(session_id) {
+                return Err(TerminalOperationError::ExecutionFailed(
+                    "terminal session is not recoverable".to_owned(),
+                ));
             }
         }
 
-        let Some(box_id) = self.backend.recover_session_box(session_id).await? else {
+        let Some((box_id, volume_key, volume_lease)) =
+            self.backend.recover_session_box(session_id).await?
+        else {
             return Ok(false);
         };
 
@@ -1042,8 +1153,22 @@ impl TerminalSessionManager {
             ));
         }
         if let Some(session) = sessions.get_mut(session_id) {
+            if session.destroying
+                || session.box_id != box_id
+                || session.volume_key != volume_key
+                || session.volume_lease != volume_lease
+            {
+                return Err(TerminalOperationError::ExecutionFailed(
+                    "recovered Box or volume changed".into(),
+                ));
+            }
             session.lease_expires_at = lease_expires_at;
             return Ok(true);
+        }
+        if self.retiring_volumes.lock().await.contains_key(session_id) {
+            return Err(TerminalOperationError::ExecutionFailed(
+                "terminal session is not recoverable".to_owned(),
+            ));
         }
 
         let (ready_tx, _) = watch::channel(SessionReadyState::Ready(box_id.clone()));
@@ -1052,6 +1177,8 @@ impl TerminalSessionManager {
             TerminalSession {
                 session_id: session_id.to_owned(),
                 box_id,
+                volume_key,
+                volume_lease,
                 lease_expires_at,
                 inflight: 0,
                 destroying: false,
@@ -1062,6 +1189,42 @@ impl TerminalSessionManager {
         self.active_session_reservations
             .fetch_add(1, Ordering::SeqCst);
         Ok(true)
+    }
+
+    fn retire_session_locked(
+        &self,
+        retiring_volumes: &mut HashMap<String, RetiringVolume>,
+        session_id: String,
+        session: TerminalSession,
+        cleanup_tracked: bool,
+    ) -> RetiredSession {
+        if cleanup_tracked {
+            self.pending_cleanups.fetch_add(1, Ordering::SeqCst);
+        }
+        if session.volume_key.is_empty()
+            || (session.box_id.trim().is_empty() && session.volume_lease.trim().is_empty())
+        {
+            return RetiredSession::Ephemeral {
+                box_id: session.box_id,
+                capacity_reserved: session.capacity_reserved,
+                cleanup_tracked,
+            };
+        }
+        let cleaning = Arc::new(AtomicBool::new(true));
+        retiring_volumes.insert(
+            session_id.clone(),
+            RetiringVolume {
+                box_id: session.box_id,
+                volume_lease: session.volume_lease,
+                capacity_reserved: session.capacity_reserved,
+                cleaning: cleaning.clone(),
+            },
+        );
+        RetiredSession::Volume {
+            session_id,
+            cleaning,
+            cleanup_tracked,
+        }
     }
 
     pub(crate) async fn cleanup_expired_sessions(&self) {
@@ -1076,16 +1239,12 @@ impl TerminalSessionManager {
                 .map(|(session_id, _)| session_id.clone())
                 .collect::<Vec<_>>();
 
+            let mut retiring = self.retiring_volumes.lock().await;
             expired_ids
                 .into_iter()
-                .filter_map(|session_id| sessions.remove(&session_id))
-                .map(|session| {
-                    self.pending_cleanups.fetch_add(1, Ordering::SeqCst);
-                    RetiredSession {
-                        box_id: session.box_id,
-                        capacity_reserved: session.capacity_reserved,
-                        cleanup_tracked: true,
-                    }
+                .filter_map(|session_id| {
+                    let session = sessions.remove(&session_id)?;
+                    Some(self.retire_session_locked(&mut retiring, session_id, session, true))
                 })
                 .collect::<Vec<_>>()
         };
@@ -1104,17 +1263,126 @@ impl TerminalSessionManager {
         }
     }
 
+    fn release_capacity_reservation(&self) {
+        let released = self.active_session_reservations.fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |count| count.checked_sub(1),
+        );
+        debug_assert!(released.is_ok(), "terminal capacity reservation underflow");
+    }
+
+    fn finish_tracked_cleanup(&self) {
+        let released =
+            self.pending_cleanups
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                    count.checked_sub(1)
+                });
+        debug_assert!(
+            released.is_ok(),
+            "pending terminal cleanup counter underflow"
+        );
+        self.cleanup_done.notify_one();
+    }
+
     async fn cleanup_retired_session(&self, session: RetiredSession) {
-        // Drop releases local capacity even if this async cleanup is cancelled.
-        // The backend attempt is no longer in progress once the future is dropped.
-        let _cleanup_guard = RetiredCleanupGuard {
-            manager: self,
-            capacity_reserved: session.capacity_reserved,
-            cleanup_tracked: session.cleanup_tracked,
-        };
-        if !session.box_id.trim().is_empty() {
-            self.backend.remove_box(&session.box_id).await;
+        match session {
+            RetiredSession::Ephemeral {
+                box_id,
+                capacity_reserved,
+                cleanup_tracked,
+            } => {
+                // Drop releases local capacity even if this async cleanup is cancelled.
+                // The backend attempt is no longer in progress once the future is dropped.
+                let _cleanup_guard = RetiredCleanupGuard {
+                    manager: self,
+                    capacity_reserved,
+                    cleanup_tracked,
+                    cleaning: None,
+                };
+                if !box_id.trim().is_empty() {
+                    self.backend.remove_box(&box_id).await;
+                }
+            }
+            RetiredSession::Volume {
+                session_id,
+                cleaning,
+                cleanup_tracked,
+            } => {
+                self.cleanup_retiring_volume(&session_id, cleaning, cleanup_tracked)
+                    .await;
+            }
         }
+    }
+
+    async fn cleanup_retiring_volume(
+        &self,
+        session_id: &str,
+        cleaning: Arc<AtomicBool>,
+        cleanup_tracked: bool,
+    ) {
+        let _guard = RetiredCleanupGuard {
+            manager: self,
+            capacity_reserved: false,
+            cleanup_tracked,
+            cleaning: Some(cleaning),
+        };
+        let (box_id, volume_lease) = {
+            let retiring = self.retiring_volumes.lock().await;
+            let Some(entry) = retiring.get(session_id) else {
+                return;
+            };
+            (entry.box_id.clone(), entry.volume_lease.clone())
+        };
+        if !box_id.trim().is_empty() {
+            if !self.backend.remove_volume_box(&box_id).await {
+                return;
+            }
+            if let Some(entry) = self.retiring_volumes.lock().await.get_mut(session_id) {
+                entry.box_id.clear();
+            }
+        }
+        if !volume_lease.trim().is_empty() && !self.backend.release_volume(&volume_lease).await {
+            return;
+        }
+        if let Some(done) = self.retiring_volumes.lock().await.remove(session_id) {
+            if done.capacity_reserved {
+                self.release_capacity_reservation();
+            }
+        }
+    }
+
+    pub(crate) async fn retry_retiring_volumes(&self) {
+        let pending = {
+            let retiring = self.retiring_volumes.lock().await;
+            let mut tasks = Vec::new();
+            for (session_id, entry) in retiring.iter() {
+                if !entry.cleaning.swap(true, Ordering::SeqCst) {
+                    self.pending_cleanups.fetch_add(1, Ordering::SeqCst);
+                    tasks.push((session_id.clone(), entry.cleaning.clone()));
+                }
+            }
+            tasks
+        };
+        for (session_id, cleaning) in pending {
+            self.cleanup_retiring_volume(&session_id, cleaning, true)
+                .await;
+        }
+    }
+
+    async fn managed_volume_session_names(&self) -> HashSet<String> {
+        let sessions = self.sessions.lock().await;
+        let retiring = self.retiring_volumes.lock().await;
+        let mut names = HashSet::with_capacity(sessions.len() + retiring.len());
+        for (session_id, session) in sessions.iter() {
+            if !session.volume_key.is_empty() {
+                names.insert(terminal_session_resource_name(session_id));
+            }
+        }
+        for session_id in retiring.keys() {
+            names.insert(terminal_session_resource_name(session_id));
+        }
+        names
     }
 
     async fn janitor_loop(self: Arc<Self>) {
@@ -1123,6 +1391,9 @@ impl TerminalSessionManager {
                 _ = self.shutdown.cancelled() => break,
                 _ = tokio::time::sleep(TERMINAL_EXEC_JANITOR_INTERVAL) => {
                     self.cleanup_expired_sessions().await;
+                    self.retry_retiring_volumes().await;
+                    let managed = self.managed_volume_session_names().await;
+                    self.backend.release_unused_volumes(&managed).await;
                 }
             }
         }
@@ -1154,6 +1425,7 @@ impl TerminalSessionManager {
         session_id: String,
         create_if_missing: bool,
         lease_target: SystemTime,
+        volume_key: &str,
     ) -> Result<ClaimedSession, TerminalOperationError> {
         let mut sessions = self.sessions.lock().await;
         if self.closed.load(Ordering::SeqCst) {
@@ -1166,11 +1438,19 @@ impl TerminalSessionManager {
                 &mut sessions,
                 Uuid::new_v4().to_string(),
                 lease_target,
+                volume_key,
             );
         }
 
         match sessions.get_mut(&session_id) {
             Some(session) if !session.destroying => {
+                if !volume_key.is_empty() && session.volume_key != volume_key {
+                    return Err(TerminalExecError {
+                        code: TERMINAL_EXEC_CODE_INVALID_PAYLOAD.into(),
+                        message: "session volume mismatch".into(),
+                    }
+                    .into());
+                }
                 if session.inflight >= self.session_max_inflight {
                     return Err(TerminalExecError {
                         code: TERMINAL_EXEC_CODE_SESSION_BUSY.to_owned(),
@@ -1196,6 +1476,13 @@ impl TerminalSessionManager {
             }
             .into()),
             None => {
+                if self.retiring_volumes.lock().await.contains_key(&session_id) {
+                    return Err(TerminalExecError {
+                        code: TERMINAL_EXEC_CODE_SESSION_BUSY.to_owned(),
+                        message: "volume release pending".to_owned(),
+                    }
+                    .into());
+                }
                 if !create_if_missing {
                     return Err(TerminalExecError {
                         code: TERMINAL_EXEC_CODE_SESSION_NOT_FOUND.to_owned(),
@@ -1203,7 +1490,7 @@ impl TerminalSessionManager {
                     }
                     .into());
                 }
-                self.insert_pending_session(&mut sessions, session_id, lease_target)
+                self.insert_pending_session(&mut sessions, session_id, lease_target, volume_key)
             }
         }
     }
@@ -1213,6 +1500,7 @@ impl TerminalSessionManager {
         sessions: &mut HashMap<String, TerminalSession>,
         session_id: String,
         lease_target: SystemTime,
+        volume_key: &str,
     ) -> Result<ClaimedSession, TerminalOperationError> {
         if self.max_active_sessions > 0
             && self.active_session_reservations.load(Ordering::SeqCst) >= self.max_active_sessions
@@ -1229,6 +1517,8 @@ impl TerminalSessionManager {
             session_id.clone(),
             TerminalSession {
                 session_id: session_id.clone(),
+                volume_key: volume_key.to_owned(),
+                volume_lease: String::new(),
                 box_id: String::new(),
                 lease_expires_at: lease_target,
                 inflight: 1,
@@ -1283,12 +1573,18 @@ impl TerminalSessionManager {
 
     /// Publishes a successfully created box to everyone waiting on the session.
     /// Returns false when shutdown already retired the pending session.
-    async fn publish_session_ready(&self, session_id: &str, box_id: &str) -> bool {
+    async fn publish_session_ready(
+        &self,
+        session_id: &str,
+        box_id: &str,
+        volume_lease: &str,
+    ) -> bool {
         let mut sessions = self.sessions.lock().await;
         let Some(session) = sessions.get_mut(session_id) else {
             return false;
         };
         session.box_id = box_id.to_owned();
+        session.volume_lease = volume_lease.to_owned();
         let _ = session
             .ready_tx
             .send(SessionReadyState::Ready(box_id.to_owned()));
@@ -1297,12 +1593,34 @@ impl TerminalSessionManager {
 
     /// Publishes a creation failure so waiters fail with the creator's error
     /// instead of hanging or running against a box that never existed.
-    async fn publish_session_failed(&self, session_id: &str, error: &TerminalOperationError) {
-        let sessions = self.sessions.lock().await;
-        if let Some(session) = sessions.get(session_id) {
-            let _ = session
-                .ready_tx
-                .send(SessionReadyState::Failed(error.clone()));
+    async fn publish_session_failed(
+        &self,
+        session_id: &str,
+        failure: &VolumeBoxCreateError,
+    ) -> bool {
+        let mut sessions = self.sessions.lock().await;
+        let Some(session) = sessions.get_mut(session_id) else {
+            return false;
+        };
+        session.box_id = failure.box_id.clone();
+        session.volume_lease = failure.volume_lease.clone();
+        let _ = session
+            .ready_tx
+            .send(SessionReadyState::Failed(failure.error.clone()));
+        true
+    }
+
+    async fn cleanup_untracked_creation(&self, is_volume: bool, box_id: &str, volume_lease: &str) {
+        let removed = if box_id.is_empty() {
+            true
+        } else if is_volume {
+            self.backend.remove_volume_box(box_id).await
+        } else {
+            self.backend.remove_box(box_id).await;
+            true
+        };
+        if removed && !volume_lease.is_empty() {
+            self.backend.release_volume(volume_lease).await;
         }
     }
 
@@ -1354,11 +1672,9 @@ impl TerminalSessionManager {
             let lease = session.lease_expires_at;
             let reclaim = session.destroying && session.inflight == 0;
             let retired = if reclaim {
-                self.pending_cleanups.fetch_add(1, Ordering::SeqCst);
-                sessions.remove(session_id).map(|session| RetiredSession {
-                    box_id: session.box_id,
-                    capacity_reserved: session.capacity_reserved,
-                    cleanup_tracked: true,
+                let mut retiring = self.retiring_volumes.lock().await;
+                sessions.remove(session_id).map(|session| {
+                    self.retire_session_locked(&mut retiring, session_id.to_owned(), session, true)
                 })
             } else {
                 None
@@ -1383,11 +1699,14 @@ impl TerminalSessionManager {
                     session.destroying = true;
                     session.inflight = session.inflight.saturating_sub(1);
                     if session.inflight == 0 {
-                        self.pending_cleanups.fetch_add(1, Ordering::SeqCst);
-                        sessions.remove(session_id).map(|session| RetiredSession {
-                            box_id: session.box_id,
-                            capacity_reserved: session.capacity_reserved,
-                            cleanup_tracked: true,
+                        let mut retiring = self.retiring_volumes.lock().await;
+                        sessions.remove(session_id).map(|session| {
+                            self.retire_session_locked(
+                                &mut retiring,
+                                session_id.to_owned(),
+                                session,
+                                true,
+                            )
                         })
                     } else {
                         None
@@ -1417,6 +1736,8 @@ impl TerminalSessionManager {
             TerminalSession {
                 session_id: session_id.to_owned(),
                 box_id: box_id.to_owned(),
+                volume_key: String::new(),
+                volume_lease: String::new(),
                 lease_expires_at,
                 inflight,
                 destroying: false,
@@ -1496,39 +1817,77 @@ impl BoxliteTerminalBackend {
 impl TerminalBackend for BoxliteTerminalBackend {
     async fn create_session_box(
         &self,
-        shutdown: CancellationToken,
-        deadline_unix_ms: i64,
-    ) -> Result<String, TerminalOperationError> {
-        let name = format!("worker-boxlite-terminal-{}", Uuid::new_v4());
-        boxlite_runtime::create_terminal_session_box(&self.cfg, &name, shutdown, deadline_unix_ms)
-            .await
-            .map_err(|err| match err {
-                BoxliteCommandError::DeadlineExceeded => TerminalOperationError::DeadlineExceeded,
-                BoxliteCommandError::MissingBox => TerminalOperationError::ExecutionFailed(
-                    "terminalExec box disappeared during creation".to_owned(),
-                ),
-                BoxliteCommandError::ExecutionFailed(message) => {
-                    TerminalOperationError::ExecutionFailed(message)
-                }
-            })
-    }
-
-    async fn create_session_box_for_session(
-        &self,
         session_id: &str,
+        _volume_key: &str,
         shutdown: CancellationToken,
         deadline_unix_ms: i64,
     ) -> Result<String, TerminalOperationError> {
         let name = terminal_session_resource_name(session_id);
-        boxlite_runtime::create_terminal_session_box(&self.cfg, &name, shutdown, deadline_unix_ms)
-            .await
-            .map_err(map_boxlite_terminal_error)
+        boxlite_runtime::create_terminal_session_box(
+            &self.cfg,
+            &name,
+            None,
+            shutdown,
+            deadline_unix_ms,
+        )
+        .await
+        .map_err(|(err, _)| map_boxlite_terminal_error(err))
+    }
+
+    async fn create_volume_session_box(
+        &self,
+        session_id: &str,
+        volume_key: &str,
+        shutdown: CancellationToken,
+        deadline_unix_ms: i64,
+    ) -> Result<CreatedVolumeBox, VolumeBoxCreateError> {
+        let name = terminal_session_resource_name(session_id);
+        let unavailable = || TerminalExecError {
+            code: "volume_unavailable".into(),
+            message: "persistent volume could not be acquired".into(),
+        };
+        let (_guard, lease) = boxlite_runtime::await_with_shutdown_and_deadline(
+            async {
+                let guard = crate::volume::LIFECYCLE.read().await;
+                let lease = crate::volume::attach(&self.cfg, &name, volume_key, deadline_unix_ms)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, "persistent volume attach failed");
+                        TerminalOperationError::from(unavailable())
+                    })?;
+                Ok((guard, lease))
+            },
+            &shutdown,
+            deadline_unix_ms,
+            || TerminalOperationError::ExecutionFailed(TERMINAL_MANAGER_CLOSED_MESSAGE.into()),
+            || TerminalOperationError::DeadlineExceeded,
+        )
+        .await?;
+        match boxlite_runtime::create_terminal_session_box(
+            &self.cfg,
+            &lease.box_name(),
+            Some(&lease),
+            shutdown,
+            deadline_unix_ms,
+        )
+        .await
+        {
+            Ok(box_id) => Ok(CreatedVolumeBox {
+                box_id,
+                volume_lease: lease.id,
+            }),
+            Err((err, surviving_box_id)) => Err(VolumeBoxCreateError {
+                error: map_boxlite_terminal_error(err),
+                box_id: surviving_box_id,
+                volume_lease: lease.id,
+            }),
+        }
     }
 
     async fn recover_session_box(
         &self,
         session_id: &str,
-    ) -> Result<Option<String>, TerminalOperationError> {
+    ) -> Result<Option<(String, String, String)>, TerminalOperationError> {
         boxlite_runtime::recover_terminal_session_box(
             &self.cfg,
             &terminal_session_resource_name(session_id),
@@ -1537,6 +1896,9 @@ impl TerminalBackend for BoxliteTerminalBackend {
         .map_err(map_boxlite_terminal_error)
     }
 
+    async fn release_unused_volumes(&self, managed_sessions: &HashSet<String>) {
+        boxlite_runtime::release_unused_volumes(&self.cfg, managed_sessions).await;
+    }
     async fn cleanup_orphan_session_boxes(&self, expected_names: &HashSet<String>) -> usize {
         boxlite_runtime::cleanup_orphan_terminal_session_boxes(&self.cfg, expected_names).await
     }
@@ -1587,7 +1949,21 @@ impl TerminalBackend for BoxliteTerminalBackend {
     }
 
     async fn remove_box(&self, box_id: &str) {
-        boxlite_runtime::remove_box(&self.cfg, box_id).await;
+        let _ = boxlite_runtime::remove_box(&self.cfg, box_id).await;
+    }
+
+    async fn remove_volume_box(&self, box_id: &str) -> bool {
+        boxlite_runtime::remove_box(&self.cfg, box_id).await
+    }
+
+    async fn release_volume(&self, lease_id: &str) -> bool {
+        match crate::volume::release(lease_id).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, lease = %lease_id, "volume release pending");
+                false
+            }
+        }
     }
 
     fn proxy_ports(&self) -> Vec<u16> {
@@ -1805,6 +2181,8 @@ mod tests {
     impl TerminalBackend for RecoveryBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             _shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -1816,8 +2194,14 @@ mod tests {
         async fn recover_session_box(
             &self,
             session_id: &str,
-        ) -> Result<Option<String>, TerminalOperationError> {
-            Ok(self.boxes.lock().await.get(session_id).cloned())
+        ) -> Result<Option<(String, String, String)>, TerminalOperationError> {
+            Ok(self
+                .boxes
+                .lock()
+                .await
+                .get(session_id)
+                .cloned()
+                .map(|id| (id, String::new(), String::new())))
         }
 
         async fn cleanup_orphan_session_boxes(&self, expected_names: &HashSet<String>) -> usize {
@@ -1886,6 +2270,8 @@ mod tests {
     impl TerminalBackend for StatefulShellBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             _shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -2004,6 +2390,8 @@ mod tests {
     impl TerminalBackend for GatedCapacityBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -2094,6 +2482,8 @@ mod tests {
     impl TerminalBackend for CreationDeadlineBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             shutdown: CancellationToken,
             deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -2158,6 +2548,8 @@ mod tests {
     impl TerminalBackend for BlockingShellBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             _shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -2217,6 +2609,8 @@ mod tests {
     impl TerminalBackend for BlockingMixedBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             _shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -2275,6 +2669,8 @@ mod tests {
     impl TerminalBackend for EmptyResourceBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             _shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -2326,6 +2722,8 @@ mod tests {
     impl TerminalBackend for TimeoutShellBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             _shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -2375,6 +2773,8 @@ mod tests {
     impl TerminalBackend for ResourceTimeoutBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             _shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -2429,6 +2829,8 @@ mod tests {
     impl TerminalBackend for DomainResourceBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             _shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -2556,6 +2958,121 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires KVM, privileged NBD mounts and a disposable S3 bucket"]
+    async fn persistent_volume_survives_box_replacement() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .try_init();
+        let cfg = Config::load();
+        crate::volume::set_test_config_dir(
+            std::env::var("ONLYBOXES_TEST_VOLUME_CONFIG_DIR").unwrap(),
+        );
+        let request = |session: &str, command: &str, scoped: &str| {
+            let mut req = exec_req(session, command, true);
+            if !scoped.is_empty() {
+                req.volume_key = terminal_session_id_hash(scoped);
+            }
+            req
+        };
+        if let Ok(state) = std::env::var("BOXLITE_VOLUME_TEST_STATE") {
+            let manager = shared_terminal_session_manager(&cfg);
+            let scoped = std::env::var("BOXLITE_VOLUME_TEST_SCOPED_ID").unwrap();
+            let first = manager
+                .execute(request("", "pwd && echo persisted > marker", &scoped))
+                .await
+                .unwrap();
+            assert_eq!((first.exit_code, first.stdout.trim()), (0, "/workspace"));
+            std::fs::write(state, serde_json::to_vec(&first).unwrap()).unwrap();
+            manager.close_preserving().await;
+            return;
+        }
+        let name = Uuid::new_v4().to_string();
+        let scoped = format!("obx:integration:{name}");
+        let operation = serde_json::to_vec(&serde_json::json!({
+            "operation": "create",
+            "key": terminal_session_id_hash(&scoped)
+        }))
+        .unwrap();
+        crate::volume::manage(&operation, boxlite_runtime::now_unix_ms() + 300_000)
+            .await
+            .unwrap();
+        let state = build_export_temp_path();
+        let _state_guard = TempPathGuard::new(state.clone());
+        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "persistent_volume_survives_box_replacement",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("BOXLITE_VOLUME_TEST_STATE", &state)
+            .env("BOXLITE_VOLUME_TEST_SCOPED_ID", &scoped)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let first: TerminalExecRunResult =
+            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        let manager = shared_terminal_session_manager(&cfg);
+        let contender = manager
+            .execute(request("", "true", &scoped))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(contender, TerminalOperationError::Terminal(e) if e.code()=="volume_unavailable")
+        );
+        let candidates = [TerminalSessionRecoveryCandidate {
+            session_id: first.session_id.clone(),
+            lease_expires_unix_ms: first.lease_expires_unix_ms,
+        }];
+        let recovered = manager.recover_sessions(&candidates).await;
+        assert_eq!(
+            recovered[0].status,
+            terminal_session_recovery_result::Status::Recovered as i32
+        );
+        assert_eq!(
+            manager
+                .execute(request(&first.session_id, "cat marker", ""))
+                .await
+                .unwrap()
+                .stdout
+                .trim(),
+            "persisted"
+        );
+        assert!(manager
+            .execute(request(&first.session_id, "true", "obx:other:test"))
+            .await
+            .is_err());
+
+        // The fixture uses a 64 MiB block device.
+        let full = manager.execute(request(&first.session_id,
+            "LC_ALL=C dd if=/dev/zero of=fill bs=1M count=65; result=$?; rm -f fill; exit $result", "")).await.unwrap();
+        assert_ne!(full.exit_code, 0);
+        assert!(full.stderr.contains("No space left on device"), "{full:?}");
+        manager.release_and_destroy_session(&first.session_id).await;
+        assert!(crate::volume::owned(&cfg).await.unwrap().is_empty());
+        let next = manager
+            .execute(request("", "pwd && cat marker", &scoped))
+            .await
+            .unwrap();
+        assert_ne!(first.session_id, next.session_id);
+        assert_eq!(
+            (next.exit_code, next.stdout.trim()),
+            (0, "/workspace\npersisted")
+        );
+        manager.release_and_destroy_session(&next.session_id).await;
+        assert!(crate::volume::owned(&cfg).await.unwrap().is_empty());
+        let missing = manager
+            .execute(request("", "true", &format!("{scoped}-missing")))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(missing, TerminalOperationError::Terminal(e) if e.code()=="volume_unavailable")
+        );
+        manager.close().await;
+    }
+
     #[tokio::test]
     async fn session_reuse_preserves_box_state() {
         let backend = StatefulShellBackend::new();
@@ -2566,8 +3083,7 @@ mod tests {
                 command: "set-persist-value".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2579,8 +3095,7 @@ mod tests {
                 command: "get-persist-value".to_owned(),
                 session_id: first.session_id.clone(),
                 create_if_missing: false,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2600,7 +3115,7 @@ mod tests {
                 session_id: String::new(),
                 create_if_missing: false,
                 lease_ttl_sec: Some(60),
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .expect("create session");
@@ -2632,8 +3147,7 @@ mod tests {
                 command: "true".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2702,8 +3216,7 @@ mod tests {
                     command: "block-command".to_owned(),
                     session_id: String::new(),
                     create_if_missing: false,
-                    lease_ttl_sec: None,
-                    deadline_unix_ms: 0,
+                    ..Default::default()
                 })
                 .await
         });
@@ -2723,8 +3236,7 @@ mod tests {
                 command: "any-command".to_owned(),
                 session_id,
                 create_if_missing: false,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -2753,8 +3265,8 @@ mod tests {
                 command: "timeout-command".to_owned(),
                 session_id: "timeout-session".to_owned(),
                 create_if_missing: true,
-                lease_ttl_sec: None,
                 deadline_unix_ms: 1,
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -2778,7 +3290,7 @@ mod tests {
                 session_id: String::new(),
                 create_if_missing: false,
                 lease_ttl_sec: Some(high),
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2794,7 +3306,7 @@ mod tests {
                 session_id: first.session_id.clone(),
                 create_if_missing: false,
                 lease_ttl_sec: Some(low),
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2813,8 +3325,7 @@ mod tests {
                 command: "你好世界".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -3214,8 +3725,7 @@ mod tests {
                 command: "seed".to_owned(),
                 session_id: "resource-timeout".to_owned(),
                 create_if_missing: true,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -3257,8 +3767,7 @@ mod tests {
                     command: "block-command".to_owned(),
                     session_id: "sess-shared".to_owned(),
                     create_if_missing: true,
-                    lease_ttl_sec: None,
-                    deadline_unix_ms: 0,
+                    ..Default::default()
                 })
                 .await
         });
@@ -3314,8 +3823,7 @@ mod tests {
                     command: "block-command".to_owned(),
                     session_id: "sess-exec".to_owned(),
                     create_if_missing: true,
-                    lease_ttl_sec: None,
-                    deadline_unix_ms: 0,
+                    ..Default::default()
                 })
                 .await
         });
@@ -3408,8 +3916,7 @@ mod tests {
                     command: "seed".to_owned(),
                     session_id: session_id.to_owned(),
                     create_if_missing: true,
-                    lease_ttl_sec: None,
-                    deadline_unix_ms: 0,
+                    ..Default::default()
                 })
                 .await
                 .unwrap();
@@ -3421,8 +3928,7 @@ mod tests {
                 command: "overflow".to_owned(),
                 session_id: "session-c".to_owned(),
                 create_if_missing: true,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -3443,8 +3949,7 @@ mod tests {
                 command: "missing".to_owned(),
                 session_id: "missing".to_owned(),
                 create_if_missing: false,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -3460,8 +3965,7 @@ mod tests {
                 command: "reuse".to_owned(),
                 session_id: "session-a".to_owned(),
                 create_if_missing: false,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -3506,8 +4010,7 @@ mod tests {
                     command: "seed".to_owned(),
                     session_id: session_id.to_owned(),
                     create_if_missing: true,
-                    lease_ttl_sec: None,
-                    deadline_unix_ms: 0,
+                    ..Default::default()
                 })
                 .await
                 .unwrap();
@@ -3545,8 +4048,7 @@ mod tests {
                     command: "create".to_owned(),
                     session_id: "creating".to_owned(),
                     create_if_missing: true,
-                    lease_ttl_sec: None,
-                    deadline_unix_ms: 0,
+                    ..Default::default()
                 })
                 .await
         });
@@ -3558,8 +4060,7 @@ mod tests {
                 command: "overflow".to_owned(),
                 session_id: "second".to_owned(),
                 create_if_missing: true,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -3583,8 +4084,7 @@ mod tests {
                 command: "failed".to_owned(),
                 session_id: String::new(),
                 create_if_missing: false,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await;
         assert!(failed.is_err());
@@ -3595,8 +4095,7 @@ mod tests {
                 command: "replacement".to_owned(),
                 session_id: "replacement".to_owned(),
                 create_if_missing: true,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -3630,8 +4129,7 @@ mod tests {
                     command: "creator".to_owned(),
                     session_id: "waiter-deadline".to_owned(),
                     create_if_missing: true,
-                    lease_ttl_sec: None,
-                    deadline_unix_ms: 0,
+                    ..Default::default()
                 })
                 .await
         });
@@ -3642,8 +4140,8 @@ mod tests {
                 command: "waiter".to_owned(),
                 session_id: "waiter-deadline".to_owned(),
                 create_if_missing: true,
-                lease_ttl_sec: None,
                 deadline_unix_ms: to_unix_millis(SystemTime::now()) + 50,
+                ..Default::default()
             })
             .await
             .expect_err("waiter should exceed its own deadline");
@@ -3686,8 +4184,8 @@ mod tests {
                     command: "creator".to_owned(),
                     session_id: "creation-deadline".to_owned(),
                     create_if_missing: true,
-                    lease_ttl_sec: None,
                     deadline_unix_ms,
+                    ..Default::default()
                 })
                 .await
         });
@@ -3700,8 +4198,8 @@ mod tests {
                     command: "waiter".to_owned(),
                     session_id: "creation-deadline".to_owned(),
                     create_if_missing: true,
-                    lease_ttl_sec: None,
                     deadline_unix_ms,
+                    ..Default::default()
                 })
                 .await
         });
@@ -3757,8 +4255,7 @@ mod tests {
                 command: "seed".to_owned(),
                 session_id: "expired".to_owned(),
                 create_if_missing: true,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -3784,8 +4281,7 @@ mod tests {
                 command: "overflow".to_owned(),
                 session_id: "replacement".to_owned(),
                 create_if_missing: true,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -3835,8 +4331,7 @@ mod tests {
                 command: "seed".to_owned(),
                 session_id: "cancelled-cleanup".to_owned(),
                 create_if_missing: true,
-                lease_ttl_sec: None,
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -3890,8 +4385,7 @@ mod tests {
                     command: "create".to_owned(),
                     session_id: "creating-on-close".to_owned(),
                     create_if_missing: true,
-                    lease_ttl_sec: None,
-                    deadline_unix_ms: 0,
+                    ..Default::default()
                 })
                 .await
         });
@@ -3934,8 +4428,7 @@ mod tests {
                     command: "create".to_owned(),
                     session_id: "stuck-creation".to_owned(),
                     create_if_missing: true,
-                    lease_ttl_sec: None,
-                    deadline_unix_ms: 0,
+                    ..Default::default()
                 })
                 .await
         });
@@ -4026,6 +4519,8 @@ mod tests {
     impl TerminalBackend for GatedCreateBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             _shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -4095,6 +4590,8 @@ mod tests {
     impl TerminalBackend for SiblingBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             _shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -4157,8 +4654,7 @@ mod tests {
             command: command.to_owned(),
             session_id: session_id.to_owned(),
             create_if_missing,
-            lease_ttl_sec: None,
-            deadline_unix_ms: 0,
+            ..Default::default()
         }
     }
 
@@ -4187,6 +4683,8 @@ mod tests {
     impl TerminalBackend for ConcurrentExecBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             _shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -4547,6 +5045,8 @@ mod tests {
     impl TerminalBackend for ExecBlockingResourceFreeBackend {
         async fn create_session_box(
             &self,
+            _session_id: &str,
+            _volume_key: &str,
             _shutdown: CancellationToken,
             _deadline_unix_ms: i64,
         ) -> Result<String, TerminalOperationError> {
@@ -4814,5 +5314,253 @@ mod tests {
         assert_eq!(name.len(), "onlyboxes-terminal-v1-".len() + 64);
         assert!(!name.contains("owner-secret"));
         assert_eq!(name, terminal_session_resource_name(session_id));
+    }
+
+    struct VolumeReleaseBackend {
+        fail_create_after_attach: AtomicBool,
+        remove_box_ok: AtomicBool,
+        release_volume_ok: AtomicBool,
+        removed_boxes: Mutex<Vec<String>>,
+        released_leases: Mutex<Vec<String>>,
+    }
+
+    impl VolumeReleaseBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                fail_create_after_attach: AtomicBool::new(false),
+                remove_box_ok: AtomicBool::new(true),
+                release_volume_ok: AtomicBool::new(true),
+                removed_boxes: Mutex::new(Vec::new()),
+                released_leases: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl TerminalBackend for VolumeReleaseBackend {
+        async fn create_session_box(
+            &self,
+            session_id: &str,
+            _volume_key: &str,
+            _shutdown: CancellationToken,
+            _deadline_unix_ms: i64,
+        ) -> Result<String, TerminalOperationError> {
+            Ok(format!("ephemeral-{session_id}"))
+        }
+
+        async fn create_volume_session_box(
+            &self,
+            session_id: &str,
+            _volume_key: &str,
+            _shutdown: CancellationToken,
+            _deadline_unix_ms: i64,
+        ) -> Result<CreatedVolumeBox, VolumeBoxCreateError> {
+            let box_id = format!("vol-box-{session_id}");
+            let volume_lease = format!("lease-{session_id}");
+            if self.fail_create_after_attach.load(Ordering::SeqCst) {
+                return Err(VolumeBoxCreateError {
+                    error: TerminalOperationError::ExecutionFailed("start failed".to_owned()),
+                    box_id,
+                    volume_lease,
+                });
+            }
+            Ok(CreatedVolumeBox {
+                box_id,
+                volume_lease,
+            })
+        }
+
+        async fn exec_shell_command(
+            &self,
+            _box_id: &str,
+            _command: &str,
+            _deadline_unix_ms: i64,
+        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
+            Ok(CollectedExecOutput {
+                exit_code: 0,
+                stdout: "ok".to_owned(),
+                stderr: String::new(),
+            })
+        }
+
+        async fn exec_resource_probe(
+            &self,
+            _box_id: &str,
+            _action: &str,
+            _file_path: &str,
+            _max_read_bytes: usize,
+            _deadline_unix_ms: i64,
+        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
+            unreachable!()
+        }
+
+        async fn copy_out_file(
+            &self,
+            _box_id: &str,
+            _container_src: &str,
+            _host_dst: &Path,
+            _deadline_unix_ms: i64,
+        ) -> Result<(), BoxliteCommandError> {
+            unreachable!()
+        }
+
+        async fn remove_box(&self, box_id: &str) {
+            self.removed_boxes.lock().await.push(box_id.to_owned());
+        }
+
+        async fn remove_volume_box(&self, box_id: &str) -> bool {
+            self.removed_boxes.lock().await.push(box_id.to_owned());
+            self.remove_box_ok.load(Ordering::SeqCst)
+        }
+
+        async fn release_volume(&self, lease_id: &str) -> bool {
+            self.released_leases.lock().await.push(lease_id.to_owned());
+            self.release_volume_ok.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn retiring_volume_retains_capacity_until_box_and_lease_cleanup_succeed() {
+        let backend = VolumeReleaseBackend::new();
+        let manager = TerminalSessionManager::new(
+            TerminalSessionManagerConfig {
+                lease_min_sec: 60,
+                lease_max_sec: 1800,
+                lease_default_sec: 60,
+                output_limit_bytes: 1024,
+                export_max_bytes: 0,
+                session_max_inflight: 1,
+                max_active_sessions: 1,
+            },
+            backend.clone(),
+        );
+        let volume_key = "a".repeat(64);
+
+        manager
+            .execute(TerminalExecRequest {
+                command: "echo hi".to_owned(),
+                session_id: "vol-1".to_owned(),
+                create_if_missing: true,
+                volume_key: volume_key.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("create volume session");
+        assert_eq!(manager.active_session_count().await, 1);
+
+        {
+            let mut sessions = manager.sessions.lock().await;
+            sessions.get_mut("vol-1").expect("session").lease_expires_at = SystemTime::UNIX_EPOCH;
+        }
+        backend.remove_box_ok.store(false, Ordering::SeqCst);
+        backend.release_volume_ok.store(false, Ordering::SeqCst);
+        manager.cleanup_expired_sessions().await;
+
+        assert_eq!(manager.active_session_count().await, 1);
+        assert!(manager
+            .managed_volume_session_names()
+            .await
+            .contains(&terminal_session_resource_name("vol-1")));
+
+        let busy_err = manager
+            .execute(TerminalExecRequest {
+                command: "echo retry".to_owned(),
+                session_id: "vol-1".to_owned(),
+                create_if_missing: true,
+                volume_key,
+                ..Default::default()
+            })
+            .await
+            .expect_err("retiring session must report busy");
+        assert!(matches!(
+            &busy_err,
+            TerminalOperationError::Terminal(err) if err.code == TERMINAL_EXEC_CODE_SESSION_BUSY
+        ));
+
+        let cap_err = manager
+            .execute(exec_req("other-session", "echo hi", true))
+            .await
+            .expect_err("retiring volume must hold capacity slot");
+        assert!(matches!(
+            &cap_err,
+            TerminalOperationError::Terminal(err)
+                if err.code == TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED
+        ));
+
+        let recovery = manager
+            .recover_sessions(&[TerminalSessionRecoveryCandidate {
+                session_id: "vol-1".to_owned(),
+                lease_expires_unix_ms: to_unix_millis(SystemTime::now() + Duration::from_secs(60)),
+            }])
+            .await;
+        assert_eq!(
+            recovery[0].status,
+            terminal_session_recovery_result::Status::Invalid as i32
+        );
+
+        backend.remove_box_ok.store(true, Ordering::SeqCst);
+        manager.retry_retiring_volumes().await;
+        assert_eq!(manager.active_session_count().await, 1);
+        assert_eq!(backend.removed_boxes.lock().await.len(), 2);
+        assert_eq!(backend.released_leases.lock().await.len(), 1);
+
+        backend.release_volume_ok.store(true, Ordering::SeqCst);
+        manager.retry_retiring_volumes().await;
+        assert_eq!(manager.active_session_count().await, 0);
+        assert_eq!(backend.removed_boxes.lock().await.len(), 2);
+        assert_eq!(backend.released_leases.lock().await.len(), 2);
+
+        manager
+            .execute(exec_req("other-session", "echo hi", true))
+            .await
+            .expect("capacity freed after volume release");
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_volume_box_creation_retains_capacity_until_lease_released() {
+        let backend = VolumeReleaseBackend::new();
+        backend
+            .fail_create_after_attach
+            .store(true, Ordering::SeqCst);
+        backend.release_volume_ok.store(false, Ordering::SeqCst);
+        let manager = TerminalSessionManager::new(
+            TerminalSessionManagerConfig {
+                lease_min_sec: 60,
+                lease_max_sec: 1800,
+                lease_default_sec: 60,
+                output_limit_bytes: 1024,
+                export_max_bytes: 0,
+                session_max_inflight: 1,
+                max_active_sessions: 1,
+            },
+            backend.clone(),
+        );
+
+        manager
+            .execute(TerminalExecRequest {
+                command: "echo hi".to_owned(),
+                session_id: "vol-fail".to_owned(),
+                create_if_missing: true,
+                volume_key: "b".repeat(64),
+                ..Default::default()
+            })
+            .await
+            .expect_err("creation must fail");
+
+        assert_eq!(manager.active_session_count().await, 1);
+        assert_eq!(
+            backend.removed_boxes.lock().await.as_slice(),
+            ["vol-box-vol-fail"]
+        );
+        assert_eq!(
+            backend.released_leases.lock().await.as_slice(),
+            ["lease-vol-fail"]
+        );
+
+        backend.release_volume_ok.store(true, Ordering::SeqCst);
+        manager.retry_retiring_volumes().await;
+        assert_eq!(manager.active_session_count().await, 0);
+        manager.close().await;
     }
 }

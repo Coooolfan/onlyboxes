@@ -30,9 +30,10 @@ const (
 	terminalSessionIntentKnownNew
 )
 
-type terminalExecScopedPayload struct {
+type TerminalExecPayload struct {
 	Command         string `json:"command"`
 	SessionID       string `json:"session_id,omitempty"`
+	VolumeID        string `json:"volume_id,omitempty"`
 	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 }
@@ -71,8 +72,12 @@ func scopeTerminalSessionID(ownerID string, externalSessionID string) string {
 	}, taskOwnerScopeSeparator)
 }
 
+func isValidExternalID(id string) bool {
+	return externalTerminalSessionIDPattern.MatchString(id)
+}
+
 func validateExternalTerminalSessionID(sessionID string) error {
-	if !externalTerminalSessionIDPattern.MatchString(sessionID) {
+	if !isValidExternalID(sessionID) {
 		return status.Error(codes.InvalidArgument, "session_id must contain only letters, numbers, '.', '_', ':', or '-'")
 	}
 	return nil
@@ -119,7 +124,7 @@ func terminalSessionIntentForTaskInput(capability string, inputJSON []byte) term
 	if normalizeCapability(capability) != taskCapabilityTerminalExec || len(inputJSON) == 0 {
 		return terminalSessionIntentUnknown
 	}
-	payload := terminalExecScopedPayload{}
+	payload := TerminalExecPayload{}
 	if err := json.Unmarshal(inputJSON, &payload); err != nil {
 		return terminalSessionIntentUnknown
 	}
@@ -137,9 +142,12 @@ func (s *RegistryService) scopeTaskInputByOwner(capability string, ownerID strin
 
 	switch capability {
 	case taskCapabilityTerminalExec:
-		payload := terminalExecScopedPayload{}
+		payload := TerminalExecPayload{}
 		if err := json.Unmarshal(inputJSON, &payload); err != nil {
 			return inputJSON, nil
+		}
+		if payload.VolumeID != "" && !isValidExternalID(payload.VolumeID) {
+			return nil, status.Error(codes.InvalidArgument, "invalid volume_id")
 		}
 		sessionID := strings.TrimSpace(payload.SessionID)
 		if sessionID == "" {

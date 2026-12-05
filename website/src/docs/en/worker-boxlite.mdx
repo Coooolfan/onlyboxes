@@ -24,8 +24,10 @@ export const meta = {
 
 ## Prerequisites
 
-- KVM available on the host
+- KVM on Linux amd64 or arm64 hosts. A build is also available for macOS arm64.
 - Network access to the control node gRPC endpoint
+
+On Linux amd64 and arm64, set `WORKER_PERSISTENT_VOLUME_ENABLED=true` to enable persistent volumes. The host also needs free NBD devices and mount privileges. See [Persistent Storage](/en/docs/persistent-storage).
 
 ## Starting the worker
 
@@ -73,8 +75,9 @@ See the [annotated configuration template](https://github.com/Coooolfan/onlyboxe
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `WORKER_NODE_NAME` | No | | Human-readable node name |
-| `WORKER_VERSION` | No | build version | Version reported to console |
 | `WORKER_LABELS` | No | | CSV labels, e.g. `region=us,owner=team-a` |
+
+The Worker reports its embedded build version to Console.
 
 ### Boxlite
 
@@ -139,6 +142,7 @@ The Worker advertises `terminalLeaseRenew` as an internal Console-only capabilit
 
 ## Related docs
 
+- [Persistent Storage](/en/docs/persistent-storage)
 - [Architecture](/en/docs/architecture)
 - [Docker Runtime](/en/docs/worker-docker)
 - [System Process Runtime](/en/docs/worker-sys)

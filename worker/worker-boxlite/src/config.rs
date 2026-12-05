@@ -44,6 +44,7 @@ pub struct Config {
     pub executor_kind: String,
     pub labels: BTreeMap<String, String>,
     pub boxlite_home: String,
+    pub persistent_volume_enabled: bool,
     pub python_exec_image: String,
     pub python_exec_memory_mib: u32,
     pub python_exec_cpus: u32,
@@ -122,6 +123,7 @@ impl Config {
             node_name: src.get("WORKER_NODE_NAME"),
             executor_kind: DEFAULT_EXECUTOR_KIND.to_owned(),
             labels: parse_labels(&src.get("WORKER_LABELS")),
+            persistent_volume_enabled: src.bool_value("WORKER_PERSISTENT_VOLUME_ENABLED", false),
             boxlite_home: src.get("WORKER_BOXLITE_HOME"),
             python_exec_image: src.string_value(
                 "WORKER_PYTHON_EXEC_BOXLITE_IMAGE",

@@ -1,0 +1,144 @@
+export const meta = {
+  title: 'Persistent Storage',
+  description: 'Configure S3-compatible storage so a new terminal session can reopen an existing workspace.',
+  section: 'Integrations',
+  order: 75,
+  slug: 'persistent-storage',
+}
+
+# Persistent Storage
+
+Mount a persistent volume when a project needs to keep source files, dependencies, or build artifacts after its sandbox closes. The terminal starts in `/workspace`. Once the old session ends and its Worker releases the volume, a new session can open those files even if Console schedules it on another storage-enabled Worker.
+
+## 1. Configure Console and the Workers
+
+Deploy `worker-docker` or `worker-boxlite` on a Linux amd64 or arm64 host. The binary includes the S3 storage tools and extracts them on first use. Prepare an S3-compatible bucket and give the Worker access to free Linux NBD devices and permission to mount ext4 filesystems.
+
+- **Docker** requires the daemon to see the mounted directory at the same host path as the Worker. If the Worker runs in a container, bind-mount the host's `/var/lib/onlyboxes/volumes` at the same path in the container with shared mount propagation.
+- **BoxLite** requires KVM on the host. The BoxLite jailer must be able to reach its runtime and home directories. Keep the same Worker ID and `WORKER_BOXLITE_HOME` across Worker restarts to recover sessions.
+
+For Workers managed by systemd, set `KillMode=process` in the service's `[Service]` section so volume supervisors survive Worker restarts. Before stopping the container that runs a Worker or shutting down its host, end the sessions using volumes and wait for the Worker to sync and release them.
+
+Set `WORKER_PERSISTENT_VOLUME_ENABLED=true` on each Worker that should handle volumes. It defaults to `false`. An enabled Worker must run as root with effective `CAP_SYS_ADMIN`. It exits with an error if the startup checks fail or if it cannot receive and install the storage configuration from Console.
+
+Set the storage configuration on Console. Console sends it to Workers that have enabled volume support during registration after verifying their credentials. Use a TLS-protected gRPC connection across untrusted networks.
+
+| Console environment variable | Value |
+| --- | --- |
+| `CONSOLE_VOLUME_ENDPOINT` | S3 base URL reachable from the Worker |
+| `CONSOLE_VOLUME_BUCKET_NAME` | Existing bucket |
+| `CONSOLE_VOLUME_AK`, `CONSOLE_VOLUME_SK` | S3 access key ID and secret |
+| `CONSOLE_VOLUME_SIZE` | Fixed logical capacity per volume, for example `1G` |
+| `CONSOLE_VOLUME_PREFIX` | Optional object key prefix within the bucket. Defaults to `onlyboxes`. |
+| `CONSOLE_VOLUME_REGION` | Optional signing region. Workers use virtual-host addressing when set and path-style addressing when omitted. |
+
+Choose the capacity and prefix before creating volumes. A nested prefix such as `sandbox/prod` stores volume objects under `sandbox/prod/<volume hash>/`. See [Console configuration](/en/docs/console-config) for the capacity format and how changes affect existing volumes.
+
+The credentials need permission to list the bucket and read, write, and delete objects under volume prefixes. For Alibaba Cloud OSS, use the internal endpoint in the same region as the Workers. Restart Console to apply configuration changes. Workers pick up the settings when they reconnect.
+
+## 2. Create a volume through the Console API
+
+Set `CONSOLE_URL` to the Console base URL and `ACCESS_TOKEN` to the execution token for the account that will use the volume. Submit the volume name `project`. Console schedules a Worker with persistent storage configured to initialize the volume.
+
+```bash
+curl -sS "$CONSOLE_URL/api/v1/volumes" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"volume_id":"project"}'
+```
+
+The initial request returns `202`. Poll `GET /api/v1/volumes/project` and wait until `status` is `ready` before mounting. Repeating the same request for the account returns the existing volume. Docker and BoxLite sessions can take turns using it.
+
+Each new volume is formatted as ext4 with the capacity set by `CONSOLE_VOLUME_SIZE`. The volume details report the logical capacity as `size_bytes` once ready. Run `df -h /workspace` inside the sandbox to see available filesystem space. When a new volume is ready, S3 holds the nonzero blocks written during ext4 initialization. Storage usage then changes as nonzero blocks are written.
+
+## 3. Read a file from a new session
+
+Omit `session_id` on the first request to create a session with `project` mounted.
+
+```bash
+curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"volume_id":"project","command":"printf ready > /workspace/state.txt"}'
+```
+
+To keep working in the current sandbox, pass the returned `session_id` on subsequent requests. To verify persistence across sessions, let the lease expire and wait for the Worker to finish syncing and releasing the volume. The following request creates a new session and returns `ready` in `stdout`.
+
+```bash
+curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"volume_id":"project","command":"cat /workspace/state.txt"}'
+```
+
+With the task API, set `capability` to `terminalExec` and pass the volume name in `input.volume_id`. See the [Console API reference](/en/docs/console-api) for both REST endpoints.
+
+Each volume serves one sandbox at a time. A new session can mount the volume once it is ready and idle. If synchronization fails, the Worker retains the volume and retries cleanup. Running processes and files under `/tmp` belong to the original sandbox.
+
+## Handoff between Docker and BoxLite
+
+Once the original Worker has synced and released the volume, create a new session under the same account with the same `volume_id`. Omit the old `session_id`. When both Workers use the same storage configuration, the files appear in `/workspace` whether Console schedules the new session on Docker or BoxLite.
+
+During a temporary disconnection, Console waits for the original Worker to reconnect and confirm release. After that Worker is removed from Console, another Worker on the same storage backend can use S3 to confirm release if all earlier mount attempts have reported a result. If a mount attempt remains unresolved or the S3 mount marker persists, new mounts and deletion stay blocked until an administrator resolves the issue manually.
+
+## List and delete volumes
+
+Use the same execution token with `GET /api/v1/volumes` to list the account's volumes. Use `DELETE /api/v1/volumes/project` to delete the volume. A volume still in use returns `409 volume_in_use`. Once Console accepts deletion, it returns `202` and stops new mounts. After the Worker removes the S3 objects under the volume prefix, the volume details endpoint returns `404`. If bucket versioning is enabled, historical object versions remain subject to the bucket's lifecycle rules.
+
+## Manually recover a blocked volume
+
+If the original Worker is temporarily offline, reconnect it with its original Worker ID and runtime directory. If a session is using the volume, end the session or wait for its lease to expire so the Worker can finish syncing and release the volume.
+
+If the original Worker has retired, follow the steps below to identify the volume and confirm that writes have stopped. If volume details show `volume_manual_recovery_required` while the volume is `creating` or `deleting`, Console has paused background retries.
+
+1. **Identify the volume and the original Worker.** Call `GET /api/v1/volumes/{volume_id}` with an execution token from the affected account. In the Console SQLite database, look up `persistent_volumes` by `owner_id` and `volume_id`. Check `status`, `mount_node`, and `mount_session`. Check `persistent_volume_mount_attempts` for unresolved mounts and their `expires_at_unix_ms` values for the same volume. `CONSOLE_DB_PATH` identifies the database. For a volume in `creating` or `deleting`, check `operation_node` and `operation_until_unix_ms` on the volume record and wait until the operation deadline has passed.
+2. **Confirm the original Worker has stopped writing.** On the original host and in the Worker's mount namespace, verify that the sandbox, volume supervisor, and NBD storage process have stopped and that `/var/lib/onlyboxes/volumes/active/<volume-hash>/data` is unmounted. If the host is unreachable, use the infrastructure controls to confirm that it has been shut down and will stay off, or that it has been destroyed. Keep the volume blocked until you can rule out further writes. Preserve local state for recovery if the original host contains unsynced data. A shutdown rules out further writes, but unsynced data can still be lost. If the Worker is still registered in Console, remove it after confirming it has retired.
+3. **Back up the volume and clear the stale marker.** Stop Console and back up its SQLite database and the volume's objects on the original S3 backend. The volume hash is the hexadecimal SHA-256 digest of the UTF-8 string `obx:<account_id>:<volume_id>`. Use the original bucket and prefix to locate `<prefix>/<volume-hash>/s3backer-mounted`. Once you have confirmed that no writer owns the marker, delete only that object and keep the other objects under the volume prefix.
+
+### Recover a `ready` volume
+
+If unresolved mount attempts remain, wait until their deadlines have all passed, then run the SQL below against the database while Console remains stopped. Replace `acc_example` and `project` with the affected account ID and volume name. The SQL clears only expired attempts for that volume and leaves its record and last mount location available for the next Worker to check S3.
+
+```sql
+BEGIN IMMEDIATE;
+DELETE FROM persistent_volume_mount_attempts
+WHERE owner_id = 'acc_example' AND volume_id = 'project'
+  AND expires_at_unix_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000
+  AND EXISTS (
+    SELECT 1 FROM persistent_volumes AS v
+    WHERE v.owner_id = 'acc_example' AND v.volume_id = 'project'
+      AND v.status = 'ready' AND v.mount_node <> ''
+      AND NOT EXISTS (
+        SELECT 1 FROM worker_nodes AS w WHERE w.node_id = v.mount_node
+      )
+  );
+SELECT changes();
+COMMIT;
+```
+
+Restart Console and connect a Worker that uses the original S3 backend. Use the affected account and the same `volume_id` to start a new session, omit the old `session_id`, and read a known file from `/workspace`. If the goal is to delete the volume, call the delete API and verify that the details endpoint eventually returns `404`.
+
+### Recover a `creating` or `deleting` volume
+
+After confirming that writes have stopped and backing up the volume, verify that Console is using the S3 backend where the operation started. Confirm the bucket and object prefix, then proceed according to the volume status.
+
+- **`deleting`**. Leave the remaining volume objects under the prefix so the Worker can finish deleting them.
+- **`creating`**. If the prefix has no volume data, the Worker can initialize the volume. If data exists, confirm that the ext4 filesystem was fully initialized before letting the Worker resume. If initialization was incomplete, keep the backup and clear the volume prefix only after confirming that you can discard the volume data.
+
+Keep Console stopped. Replace the account ID, volume name, and original Worker node ID in the SQL below. Confirm that it returns `1`, then restart Console. The background task will select a Worker for the volume. Successful creation changes the status to `ready`, and successful deletion makes the details endpoint return `404`.
+
+```sql
+BEGIN IMMEDIATE;
+UPDATE persistent_volumes
+SET operation_node = '', operation_until_unix_ms = 0, last_error = ''
+WHERE owner_id = 'acc_example' AND volume_id = 'project'
+  AND status IN ('creating', 'deleting')
+  AND operation_node = 'old-worker-id'
+  AND last_error = 'volume_manual_recovery_required'
+  AND operation_until_unix_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000
+  AND NOT EXISTS (
+    SELECT 1 FROM worker_nodes WHERE node_id = 'old-worker-id'
+  );
+SELECT changes();
+COMMIT;
+```

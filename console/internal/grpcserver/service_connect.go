@@ -63,7 +63,7 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 	if err != nil {
 		return err
 	}
-	hello = resolvedHello
+	hello, volumeConfig := s.configureWorkerVolumes(resolvedHello)
 
 	now := s.nowFn()
 	sessionID, err := s.newSessionIDFn()
@@ -104,7 +104,7 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 		writerErrCh <- writerLoop(stream, session)
 	}()
 
-	if err := session.enqueueControl(stream.Context(), newConnectAck(sessionID, s.heartbeatIntervalSec, recoveryCandidates...)); err != nil {
+	if err := session.enqueueControl(stream.Context(), newConnectAck(sessionID, s.heartbeatIntervalSec, volumeConfig, recoveryCandidates...)); err != nil {
 		return status.Error(codes.Internal, "failed to send connect ack")
 	}
 
@@ -487,13 +487,14 @@ func writerLoop(stream grpc.BidiStreamingServer[registryv1.ConnectRequest, regis
 	}
 }
 
-func newConnectAck(sessionID string, heartbeatIntervalSec int32, recoveryCandidates ...*registryv1.TerminalSessionRecoveryCandidate) *registryv1.ConnectResponse {
+func newConnectAck(sessionID string, heartbeatIntervalSec int32, volumeConfig *registryv1.PersistentVolumeConfig, recoveryCandidates ...*registryv1.TerminalSessionRecoveryCandidate) *registryv1.ConnectResponse {
 	return &registryv1.ConnectResponse{
 		Payload: &registryv1.ConnectResponse_ConnectAck{
 			ConnectAck: &registryv1.ConnectAck{
 				SessionId:                         sessionID,
 				HeartbeatIntervalSec:              heartbeatIntervalSec,
 				TerminalSessionRecoveryCandidates: recoveryCandidates,
+				PersistentVolumeConfig:            volumeConfig,
 			},
 		},
 	}

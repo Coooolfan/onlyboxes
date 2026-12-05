@@ -87,6 +87,9 @@ type RegistryService struct {
 	proxyRouteSessionRevoker     ProxyRouteSessionRevoker
 	lastTerminalRoutePruneUnixMs atomic.Int64
 
+	volumeLocks  [64]sync.Mutex
+	volumeConfig *registryv1.PersistentVolumeConfig
+
 	tasksMu sync.RWMutex
 	// Active task runtime index:
 	// - tasks stores in-flight task runtime records by task_id.

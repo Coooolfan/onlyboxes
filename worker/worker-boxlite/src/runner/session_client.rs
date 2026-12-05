@@ -36,6 +36,8 @@ async fn run_session_with_builder(
     cfg: &Config,
     command_result_builder: Arc<dyn CommandResultBuilder>,
 ) -> Result<(), RunnerError> {
+    let shutdown = shutdown.child_token();
+    let _session_shutdown = shutdown.clone().drop_guard();
     let (outbound_tx, outbound_rx) = mpsc::channel(64);
     let hello = build_hello(cfg, shared_active_session_count().await)?;
     outbound_tx
@@ -67,6 +69,20 @@ async fn run_session_with_builder(
         return Err(RunnerError::Message(
             "connect_ack.session_id is required".to_owned(),
         ));
+    }
+
+    if cfg.persistent_volume_enabled {
+        let settings = ack.persistent_volume_config.ok_or_else(|| {
+            RunnerError::VolumeConfiguration(
+                "Console did not supply storage settings; configure CONSOLE_VOLUME_*".to_owned(),
+            )
+        })?;
+        tokio::time::timeout(cfg.call_timeout, crate::volume::configure(settings))
+            .await
+            .map_err(|_| RunnerError::VolumeConfiguration("install settings timed out".to_owned()))?
+            .map_err(|err| RunnerError::VolumeConfiguration(format!("install settings: {err}")))?;
+    } else {
+        crate::volume::clear_config();
     }
 
     let recovery_results = tokio::select! {
@@ -506,6 +522,7 @@ mod tests {
                         session_id: TEST_SESSION_ID.to_owned(),
                         heartbeat_interval_sec: shared.heartbeat_interval_sec,
                         terminal_session_recovery_candidates: Vec::new(),
+                        persistent_volume_config: None,
                     })),
                 }))
                 .await
@@ -646,6 +663,7 @@ mod tests {
             node_name: "worker-boxlite-test".to_owned(),
             executor_kind: "boxlite".to_owned(),
             labels: BTreeMap::new(),
+            persistent_volume_enabled: false,
             boxlite_home: std::env::temp_dir()
                 .join(format!(
                     "onlyboxes-worker-boxlite-session-client-tests-{}",
@@ -689,6 +707,21 @@ mod tests {
             Err(RunnerError::Message(message)) if message == "heartbeat ack channel closed" => {}
             other => panic!("unexpected session result: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn run_session_rejects_missing_storage_config_when_enabled() {
+        let server = spawn_fake_registry(Vec::new(), true, 1).await;
+        let mut cfg = test_config(&server.target);
+        cfg.persistent_volume_enabled = true;
+        let result = run_session(CancellationToken::new(), &cfg).await;
+        server.shutdown.cancel();
+        server.server_task.await.unwrap().unwrap();
+        assert!(matches!(
+            result,
+            Err(RunnerError::VolumeConfiguration(message))
+                if message.contains("Console did not supply storage settings")
+        ));
     }
 
     #[tokio::test]

@@ -9,6 +9,9 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
+	"github.com/onlyboxes/onlyboxes/pkg/volume"
+	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
 )
 
 func buildCommandResult(dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
@@ -47,25 +50,55 @@ func buildCommandResultWithContext(baseCtx context.Context, dispatch *registryv1
 		return buildTerminalLeaseRenewCommandResult(baseCtx, commandID, dispatch)
 	case terminalResourceCapabilityName:
 		return buildTerminalResourceCommandResult(baseCtx, commandID, dispatch)
+	case volumeproto.CapabilityNormalized:
+		return buildVolumeLifecycleCommandResult(baseCtx, commandID, dispatch)
 	default:
 		return commandErrorResult(commandID, "unsupported_capability", fmt.Sprintf("capability %q is not supported", dispatch.GetCapability()))
 	}
 }
 
+func withDispatchDeadline(baseCtx context.Context, dispatch *registryv1.CommandDispatch) (context.Context, context.CancelFunc) {
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if deadlineUnixMS := dispatch.GetDeadlineUnixMs(); deadlineUnixMS > 0 {
+		return context.WithDeadline(baseCtx, time.UnixMilli(deadlineUnixMS))
+	}
+	return baseCtx, func() {}
+}
+
+func buildVolumeLifecycleCommandResult(baseCtx context.Context, commandID string, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
+	var req volumeproto.LifecycleRequest
+	if json.Unmarshal(dispatch.GetPayloadJson(), &req) != nil || dispatch.GetDeadlineUnixMs() <= 0 {
+		return commandErrorResult(commandID, "invalid_payload", "invalid volume operation")
+	}
+	commandCtx, cancel := withDispatchDeadline(baseCtx, dispatch)
+	defer cancel()
+	result, err := volume.Manage(commandCtx, getVolumeConfig().Dir, req)
+	if errors.Is(err, volume.ErrInUse) {
+		return commandErrorResult(commandID, volumeproto.CodeInUse, "volume is in use")
+	}
+	if errors.Is(err, volume.ErrNoNBDDevice) {
+		return commandErrorResult(commandID, volumeproto.CodeNoNBDDevice, err.Error())
+	}
+	if err != nil {
+		logging.Warnf("volume operation %s failed: %v", req.Operation, err)
+		return commandErrorResult(commandID, volumeproto.CodeOperationFailed, "storage operation could not be completed")
+	}
+	payload, err := json.Marshal(result)
+	if err != nil {
+		return commandErrorResult(commandID, "encode_failed", "failed to encode volume operation result")
+	}
+	return commandSuccessResult(commandID, payload)
+}
+
 func buildTerminalLeaseRenewCommandResult(baseCtx context.Context, commandID string, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
-	payload := append([]byte(nil), dispatch.GetPayloadJson()...)
+	payload := dispatch.GetPayloadJson()
 	decoded := terminalLeaseRenewPayload{}
 	if len(payload) == 0 || json.Unmarshal(payload, &decoded) != nil || strings.TrimSpace(decoded.SessionID) == "" || decoded.LeaseTTLSec <= 0 {
 		return commandErrorResult(commandID, terminalExecCodeInvalidPayload, "payload_json is not valid terminalLeaseRenew payload")
 	}
-	commandCtx := baseCtx
-	if commandCtx == nil {
-		commandCtx = context.Background()
-	}
-	cancel := func() {}
-	if deadlineUnixMS := dispatch.GetDeadlineUnixMs(); deadlineUnixMS > 0 {
-		commandCtx, cancel = context.WithDeadline(commandCtx, time.UnixMilli(deadlineUnixMS))
-	}
+	commandCtx, cancel := withDispatchDeadline(baseCtx, dispatch)
 	defer cancel()
 	result, err := runTerminalLeaseRenew(commandCtx, decoded)
 	if err != nil {
@@ -82,9 +115,7 @@ func buildTerminalLeaseRenewCommandResult(baseCtx context.Context, commandID str
 	if err != nil {
 		return commandErrorResult(commandID, "encode_failed", "failed to encode terminalLeaseRenew payload")
 	}
-	return &registryv1.ConnectRequest{Payload: &registryv1.ConnectRequest_CommandResult{CommandResult: &registryv1.CommandResult{
-		CommandId: commandID, PayloadJson: encoded, CompletedUnixMs: time.Now().UnixMilli(),
-	}}}
+	return commandSuccessResult(commandID, encoded)
 }
 
 func buildEchoCommandResult(commandID string, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
@@ -113,16 +144,7 @@ func buildEchoCommandResult(commandID string, dispatch *registryv1.CommandDispat
 		}
 		resultPayload = encoded
 	}
-
-	return &registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_CommandResult{
-			CommandResult: &registryv1.CommandResult{
-				CommandId:       commandID,
-				PayloadJson:     resultPayload,
-				CompletedUnixMs: time.Now().UnixMilli(),
-			},
-		},
-	}
+	return commandSuccessResult(commandID, resultPayload)
 }
 
 type pythonExecPayload struct {
@@ -142,7 +164,7 @@ type pythonExecRunResult struct {
 }
 
 func buildPythonExecCommandResult(baseCtx context.Context, commandID string, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
-	payload := append([]byte(nil), dispatch.GetPayloadJson()...)
+	payload := dispatch.GetPayloadJson()
 	if len(payload) == 0 {
 		return commandErrorResult(commandID, "invalid_payload", "pythonExec payload is required")
 	}
@@ -155,14 +177,7 @@ func buildPythonExecCommandResult(baseCtx context.Context, commandID string, dis
 		return commandErrorResult(commandID, "invalid_payload", "pythonExec code is required")
 	}
 
-	commandCtx := baseCtx
-	if commandCtx == nil {
-		commandCtx = context.Background()
-	}
-	cancel := func() {}
-	if deadlineUnixMS := dispatch.GetDeadlineUnixMs(); deadlineUnixMS > 0 {
-		commandCtx, cancel = context.WithDeadline(commandCtx, time.UnixMilli(deadlineUnixMS))
-	}
+	commandCtx, cancel := withDispatchDeadline(baseCtx, dispatch)
 	defer cancel()
 
 	execResult, err := runPythonExec(commandCtx, decoded.Code)
@@ -181,25 +196,16 @@ func buildPythonExecCommandResult(baseCtx context.Context, commandID string, dis
 	if err != nil {
 		return commandErrorResult(commandID, "encode_failed", "failed to encode pythonExec payload")
 	}
-
-	return &registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_CommandResult{
-			CommandResult: &registryv1.CommandResult{
-				CommandId:       commandID,
-				PayloadJson:     resultPayload,
-				CompletedUnixMs: time.Now().UnixMilli(),
-			},
-		},
-	}
+	return commandSuccessResult(commandID, resultPayload)
 }
 
 func buildTerminalExecCommandResult(baseCtx context.Context, commandID string, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
-	payload := append([]byte(nil), dispatch.GetPayloadJson()...)
+	payload := dispatch.GetPayloadJson()
 	if len(payload) == 0 {
 		return commandErrorResult(commandID, terminalExecCodeInvalidPayload, "terminalExec payload is required")
 	}
 
-	decoded := terminalExecPayload{}
+	decoded := terminalExecRequest{}
 	if err := json.Unmarshal(payload, &decoded); err != nil {
 		return commandErrorResult(commandID, terminalExecCodeInvalidPayload, "payload_json is not valid terminalExec payload")
 	}
@@ -207,22 +213,10 @@ func buildTerminalExecCommandResult(baseCtx context.Context, commandID string, d
 		return commandErrorResult(commandID, terminalExecCodeInvalidPayload, "terminalExec command is required")
 	}
 
-	commandCtx := baseCtx
-	if commandCtx == nil {
-		commandCtx = context.Background()
-	}
-	cancel := func() {}
-	if deadlineUnixMS := dispatch.GetDeadlineUnixMs(); deadlineUnixMS > 0 {
-		commandCtx, cancel = context.WithDeadline(commandCtx, time.UnixMilli(deadlineUnixMS))
-	}
+	commandCtx, cancel := withDispatchDeadline(baseCtx, dispatch)
 	defer cancel()
 
-	execResult, err := runTerminalExec(commandCtx, terminalExecRequest{
-		Command:         decoded.Command,
-		SessionID:       decoded.SessionID,
-		CreateIfMissing: decoded.CreateIfMissing,
-		LeaseTTLSec:     decoded.LeaseTTLSec,
-	})
+	execResult, err := runTerminalExec(commandCtx, decoded)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return commandErrorResult(commandID, "deadline_exceeded", "command deadline exceeded")
@@ -238,20 +232,11 @@ func buildTerminalExecCommandResult(baseCtx context.Context, commandID string, d
 	if err != nil {
 		return commandErrorResult(commandID, "encode_failed", "failed to encode terminalExec payload")
 	}
-
-	return &registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_CommandResult{
-			CommandResult: &registryv1.CommandResult{
-				CommandId:       commandID,
-				PayloadJson:     resultPayload,
-				CompletedUnixMs: time.Now().UnixMilli(),
-			},
-		},
-	}
+	return commandSuccessResult(commandID, resultPayload)
 }
 
 func buildTerminalResourceCommandResult(baseCtx context.Context, commandID string, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
-	payload := append([]byte(nil), dispatch.GetPayloadJson()...)
+	payload := dispatch.GetPayloadJson()
 	if len(payload) == 0 {
 		return commandErrorResult(commandID, terminalExecCodeInvalidPayload, "terminalResource payload is required")
 	}
@@ -267,14 +252,7 @@ func buildTerminalResourceCommandResult(baseCtx context.Context, commandID strin
 		return commandErrorResult(commandID, terminalExecCodeInvalidPayload, "terminalResource signed_url is required for export")
 	}
 
-	commandCtx := baseCtx
-	if commandCtx == nil {
-		commandCtx = context.Background()
-	}
-	cancel := func() {}
-	if deadlineUnixMS := dispatch.GetDeadlineUnixMs(); deadlineUnixMS > 0 {
-		commandCtx, cancel = context.WithDeadline(commandCtx, time.UnixMilli(deadlineUnixMS))
-	}
+	commandCtx, cancel := withDispatchDeadline(baseCtx, dispatch)
 	defer cancel()
 
 	resourceResult, err := runTerminalResource(commandCtx, terminalResourceRequest{
@@ -299,16 +277,7 @@ func buildTerminalResourceCommandResult(baseCtx context.Context, commandID strin
 	if err != nil {
 		return commandErrorResult(commandID, "encode_failed", "failed to encode terminalResource payload")
 	}
-
-	return &registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_CommandResult{
-			CommandResult: &registryv1.CommandResult{
-				CommandId:       commandID,
-				PayloadJson:     resultPayload,
-				CompletedUnixMs: time.Now().UnixMilli(),
-			},
-		},
-	}
+	return commandSuccessResult(commandID, resultPayload)
 }
 
 func cloneStringMap(values map[string]string) map[string]string {
@@ -320,6 +289,18 @@ func cloneStringMap(values map[string]string) map[string]string {
 		cloned[key] = value
 	}
 	return cloned
+}
+
+func commandSuccessResult(commandID string, payload []byte) *registryv1.ConnectRequest {
+	return &registryv1.ConnectRequest{
+		Payload: &registryv1.ConnectRequest_CommandResult{
+			CommandResult: &registryv1.CommandResult{
+				CommandId:       commandID,
+				PayloadJson:     payload,
+				CompletedUnixMs: time.Now().UnixMilli(),
+			},
+		},
+	}
 }
 
 func commandErrorResult(commandID string, code string, message string) *registryv1.ConnectRequest {

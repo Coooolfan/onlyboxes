@@ -95,93 +95,67 @@ pub(crate) async fn run_python_exec(
 pub(crate) async fn create_terminal_session_box(
     cfg: &Config,
     box_name: &str,
+    lease: Option<&crate::volume::Lease>,
     shutdown: CancellationToken,
     deadline_unix_ms: i64,
-) -> Result<String, BoxliteCommandError> {
-    create_terminal_session_box_once(cfg, box_name, shutdown, deadline_unix_ms).await
-}
-
-async fn create_terminal_session_box_once(
-    cfg: &Config,
-    box_name: &str,
-    shutdown: CancellationToken,
-    deadline_unix_ms: i64,
-) -> Result<String, BoxliteCommandError> {
+) -> Result<String, (BoxliteCommandError, String)> {
     if shutdown.is_cancelled() {
-        return Err(BoxliteCommandError::ExecutionFailed(
-            TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
+        return Err((
+            BoxliteCommandError::ExecutionFailed(
+                TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
+            ),
+            String::new(),
         ));
     }
     if remaining_until_deadline(deadline_unix_ms) == Some(Duration::ZERO) {
-        return Err(BoxliteCommandError::DeadlineExceeded);
+        return Err((BoxliteCommandError::DeadlineExceeded, String::new()));
     }
 
-    let runtime = runtime(cfg)?;
-    let box_options = build_terminal_exec_box_options(cfg);
-    let litebox = {
-        let create = runtime.create(box_options, Some(box_name.trim().to_owned()));
-        tokio::pin!(create);
-
-        match remaining_until_deadline(deadline_unix_ms) {
-            Some(remaining) => tokio::select! {
-                _ = shutdown.cancelled() => Err(BoxliteCommandError::ExecutionFailed(
-                    TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
-                )),
-                _ = tokio::time::sleep(remaining) => Err(BoxliteCommandError::DeadlineExceeded),
-                result = &mut create => result.map_err(|err| {
-                    BoxliteCommandError::ExecutionFailed(format!("terminalExec create failed: {err}"))
-                }),
-            },
-            None => tokio::select! {
-                _ = shutdown.cancelled() => Err(BoxliteCommandError::ExecutionFailed(
-                    TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
-                )),
-                result = &mut create => result.map_err(|err| {
-                    BoxliteCommandError::ExecutionFailed(format!("terminalExec create failed: {err}"))
-                }),
-            },
-        }
-    }?;
+    let runtime = runtime(cfg).map_err(|err| (err, String::new()))?;
+    let mut box_options = build_terminal_exec_box_options(cfg);
+    if let Some(lease) = lease {
+        box_options
+            .volumes
+            .push(boxlite::runtime::options::VolumeSpec::bind_mount(
+                &lease.mount,
+                "/workspace",
+            ));
+        box_options.working_dir = Some("/workspace".into());
+    }
+    let litebox = run_with_shutdown_and_deadline(
+        runtime.create(box_options, Some(box_name.trim().to_owned())),
+        &shutdown,
+        deadline_unix_ms,
+        "terminalExec create failed",
+    )
+    .await
+    .map_err(|err| (err, String::new()))?;
 
     let box_id = litebox.id().as_str().to_owned();
-    let start_result = {
-        let start = litebox.start();
-        tokio::pin!(start);
-
-        match remaining_until_deadline(deadline_unix_ms) {
-            Some(remaining) if remaining.is_zero() => Err(BoxliteCommandError::DeadlineExceeded),
-            Some(remaining) => tokio::select! {
-                _ = shutdown.cancelled() => Err(BoxliteCommandError::ExecutionFailed(
-                    TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
-                )),
-                _ = tokio::time::sleep(remaining) => Err(BoxliteCommandError::DeadlineExceeded),
-                result = &mut start => result.map_err(|err| {
-                    BoxliteCommandError::ExecutionFailed(format!("terminalExec start failed: {err}"))
-                }),
-            },
-            None => tokio::select! {
-                _ = shutdown.cancelled() => Err(BoxliteCommandError::ExecutionFailed(
-                    TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
-                )),
-                result = &mut start => result.map_err(|err| {
-                    BoxliteCommandError::ExecutionFailed(format!("terminalExec start failed: {err}"))
-                }),
-            },
-        }
-    };
-    if let Err(err) = start_result {
-        remove_box(cfg, &box_id).await;
-        return Err(err);
-    }
-    if shutdown.is_cancelled() {
-        remove_box(cfg, &box_id).await;
-        return Err(BoxliteCommandError::ExecutionFailed(
+    let start_result = run_with_shutdown_and_deadline(
+        litebox.start(),
+        &shutdown,
+        deadline_unix_ms,
+        "terminalExec start failed",
+    )
+    .await;
+    let err = if let Err(err) = start_result {
+        Some(err)
+    } else if shutdown.is_cancelled() {
+        Some(BoxliteCommandError::ExecutionFailed(
             TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
-        ));
-    }
-    if remaining_until_deadline(deadline_unix_ms) == Some(Duration::ZERO) {
+        ))
+    } else if remaining_until_deadline(deadline_unix_ms) == Some(Duration::ZERO) {
+        Some(BoxliteCommandError::DeadlineExceeded)
+    } else {
+        None
+    };
+    if let Some(err) = err {
+        if lease.is_some() {
+            return Err((err, box_id));
+        }
         remove_box(cfg, &box_id).await;
-        return Err(BoxliteCommandError::DeadlineExceeded);
+        return Err((err, String::new()));
     }
 
     cache_terminal_session_box(litebox);
@@ -191,14 +165,42 @@ async fn create_terminal_session_box_once(
 pub(crate) async fn recover_terminal_session_box(
     cfg: &Config,
     box_name: &str,
-) -> Result<Option<String>, BoxliteCommandError> {
+) -> Result<Option<(String, String, String)>, BoxliteCommandError> {
     let runtime = runtime(cfg)?;
-    let Some(litebox) = runtime
-        .get(box_name.trim())
+    let lookup = |e| BoxliteCommandError::ExecutionFailed(format!("terminal Box recovery: {e}"));
+    let (litebox, key, lease_id) = if let Some(b) = runtime
+        .get(box_name)
         .await
-        .map_err(|err| BoxliteCommandError::ExecutionFailed(format!("lookup box failed: {err}")))?
-    else {
-        return Ok(None);
+        .map_err(|e| lookup(e.to_string()))?
+    {
+        (b, String::new(), String::new())
+    } else {
+        let mut found = None;
+        for lease in crate::volume::owned(cfg)
+            .await
+            .map_err(|e| lookup(e.to_string()))?
+        {
+            if lease.session != box_name {
+                continue;
+            }
+            if let Some(b) = runtime
+                .get(&lease.box_name())
+                .await
+                .map_err(|e| lookup(e.to_string()))?
+            {
+                crate::volume::verify(&lease)
+                    .await
+                    .map_err(|err| lookup(err.to_string()))?;
+                if found.is_some() {
+                    return Err(lookup("multiple volume boxes for session".into()));
+                }
+                found = Some((b, lease.key, lease.id));
+            }
+        }
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        found
     };
 
     let status = litebox
@@ -225,7 +227,7 @@ pub(crate) async fn recover_terminal_session_box(
 
     let box_id = litebox.id().as_str().to_owned();
     cache_terminal_session_box(litebox);
-    Ok(Some(box_id))
+    Ok(Some((box_id, key, lease_id)))
 }
 
 pub(crate) async fn cleanup_orphan_terminal_session_boxes(
@@ -248,24 +250,62 @@ pub(crate) async fn cleanup_orphan_terminal_session_boxes(
         let Some(name) = info.name.as_deref() else {
             continue;
         };
-        if !is_onlyboxes_terminal_session_box_name(name) || expected_names.contains(name) {
+        let volume = volume_box_name(name);
+        let base = volume.map_or(name, |(base, _)| base);
+        if !is_onlyboxes_terminal_session_box_name(base) || expected_names.contains(base) {
             continue;
         }
-        remove_box(cfg, info.id.as_str()).await;
-        cleaned += 1;
+        if remove_box(cfg, info.id.as_str()).await {
+            if let Some((_, lease_id)) = volume {
+                if let Err(error) = crate::volume::release(lease_id).await {
+                    tracing::warn!(%error, lease = %lease_id, "volume release pending");
+                }
+            }
+            cleaned += 1;
+        }
     }
     cleaned
 }
 
+fn volume_box_name(name: &str) -> Option<(&str, &str)> {
+    let (base, id) = name.rsplit_once("-pv-")?;
+    uuid::Uuid::parse_str(id).ok()?;
+    is_onlyboxes_terminal_session_box_name(base).then_some((base, id))
+}
+
+pub(crate) async fn release_unused_volumes(cfg: &Config, managed_sessions: &HashSet<String>) {
+    if !crate::volume::can_recover() {
+        return;
+    }
+    let _guard = crate::volume::LIFECYCLE.write().await;
+    let Ok(rt) = runtime(cfg) else {
+        return;
+    };
+    let leases = match crate::volume::owned(cfg).await {
+        Ok(leases) => leases,
+        Err(error) => {
+            tracing::warn!(%error, "volume lease discovery failed");
+            return;
+        }
+    };
+    for lease in leases {
+        if !is_onlyboxes_terminal_session_box_name(&lease.session)
+            || managed_sessions.contains(&lease.session)
+        {
+            continue;
+        }
+        if matches!(rt.get(&lease.box_name()).await, Ok(None)) {
+            if let Err(error) = crate::volume::release(&lease.id).await {
+                tracing::warn!(%error, lease = %lease.id, "volume release pending");
+            }
+        }
+    }
+}
+
 fn is_onlyboxes_terminal_session_box_name(name: &str) -> bool {
     const PREFIX: &str = "onlyboxes-terminal-v1-";
-    let Some(hash) = name.strip_prefix(PREFIX) else {
-        return false;
-    };
-    hash.len() == 64
-        && hash
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    name.strip_prefix(PREFIX)
+        .is_some_and(crate::volume::is_valid_key)
 }
 
 pub(crate) async fn exec_terminal_shell(
@@ -360,24 +400,57 @@ pub(crate) async fn copy_out_terminal_file(
     }
 }
 
-pub(crate) async fn remove_box(cfg: &Config, box_id: &str) {
+pub(crate) async fn remove_box(cfg: &Config, box_id: &str) -> bool {
     let box_id = box_id.trim();
     if box_id.is_empty() {
-        return;
+        return true;
     }
 
-    drop_terminal_session_box(box_id);
+    let cached = drop_terminal_session_box(box_id);
     let Ok(runtime) = runtime(cfg) else {
-        return;
+        return false;
     };
 
+    if crate::volume::can_recover() {
+        let found = match cached {
+            Some(b) => Some(b),
+            None => match runtime.get(box_id).await {
+                Ok(Some(b)) => Some(Arc::new(b)),
+                Ok(None) => return true,
+                Err(err) => {
+                    tracing::warn!(%box_id, %err, "lookup volume Box before cleanup failed");
+                    return false;
+                }
+            },
+        };
+        if let Some(b) = found {
+            if let Ok(info) = b.info().await {
+                if info.name.as_deref().and_then(volume_box_name).is_some() {
+                    match tokio::time::timeout(BOX_CLEANUP_TIMEOUT, b.stop()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!(%box_id, %err, "volume Box shutdown failed");
+                        }
+                        Err(_) => {
+                            tracing::warn!(%box_id, "volume Box shutdown timed out");
+                        }
+                    }
+                }
+            }
+        }
+    }
     match tokio::time::timeout(BOX_CLEANUP_TIMEOUT, runtime.remove(box_id, true)).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => true,
         Ok(Err(err)) => {
+            if matches!(runtime.exists(box_id).await, Ok(false)) {
+                return true;
+            }
             tracing::warn!(box_id = %box_id, error = %err, "boxlite box cleanup failed");
+            false
         }
         Err(_) => {
             tracing::warn!(box_id = %box_id, "boxlite box cleanup timed out");
+            false
         }
     }
 }
@@ -513,10 +586,11 @@ fn cached_terminal_session_box(box_id: &str) -> Option<Arc<LiteBox>> {
         .and_then(|boxes| boxes.get(box_id.trim()).cloned())
 }
 
-fn drop_terminal_session_box(box_id: &str) {
-    if let Ok(mut boxes) = terminal_session_boxes().lock() {
-        boxes.remove(box_id.trim());
-    }
+fn drop_terminal_session_box(box_id: &str) -> Option<Arc<LiteBox>> {
+    terminal_session_boxes()
+        .lock()
+        .ok()
+        .and_then(|mut boxes| boxes.remove(box_id.trim()))
 }
 
 fn clear_terminal_session_boxes() {
@@ -665,6 +739,53 @@ fn append_execution_error_message(stderr: &mut String, error_message: Option<&st
     stderr.push_str(message);
 }
 
+pub(crate) async fn await_with_shutdown_and_deadline<T, E, F>(
+    fut: F,
+    shutdown: &CancellationToken,
+    deadline_unix_ms: i64,
+    on_cancel: impl FnOnce() -> E,
+    on_deadline: impl FnOnce() -> E,
+) -> Result<T, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::pin!(fut);
+    let sleep = async {
+        match remaining_until_deadline(deadline_unix_ms) {
+            Some(remaining) => tokio::time::sleep(remaining).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = shutdown.cancelled() => Err(on_cancel()),
+        _ = sleep => Err(on_deadline()),
+        result = &mut fut => result,
+    }
+}
+
+async fn run_with_shutdown_and_deadline<T, E, F>(
+    fut: F,
+    shutdown: &CancellationToken,
+    deadline_unix_ms: i64,
+    context: &str,
+) -> Result<T, BoxliteCommandError>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    await_with_shutdown_and_deadline(
+        async {
+            fut.await
+                .map_err(|err| BoxliteCommandError::ExecutionFailed(format!("{context}: {err}")))
+        },
+        shutdown,
+        deadline_unix_ms,
+        || BoxliteCommandError::ExecutionFailed(TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.into()),
+        || BoxliteCommandError::DeadlineExceeded,
+    )
+    .await
+}
+
 pub(crate) fn remaining_until_deadline(deadline_unix_ms: i64) -> Option<Duration> {
     if deadline_unix_ms <= 0 {
         return None;
@@ -678,7 +799,7 @@ pub(crate) fn remaining_until_deadline(deadline_unix_ms: i64) -> Option<Duration
     Some(Duration::from_millis((deadline_unix_ms - now_ms) as u64))
 }
 
-fn now_unix_ms() -> i64 {
+pub(crate) fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -743,6 +864,7 @@ mod tests {
             node_name: String::new(),
             executor_kind: "boxlite".to_owned(),
             labels: Default::default(),
+            persistent_volume_enabled: false,
             boxlite_home: String::new(),
             python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
             python_exec_memory_mib: 256,
@@ -800,6 +922,7 @@ mod tests {
             node_name: String::new(),
             executor_kind: "boxlite".to_owned(),
             labels: Default::default(),
+            persistent_volume_enabled: false,
             boxlite_home: String::new(),
             python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
             python_exec_memory_mib: 256,

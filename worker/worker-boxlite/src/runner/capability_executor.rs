@@ -38,6 +38,10 @@ struct PythonExecResult {
 
 #[derive(Debug, Deserialize)]
 struct TerminalExecPayload {
+    #[serde(default)]
+    volume_key: String,
+    #[serde(default)]
+    volume_backend: String,
     command: String,
     #[serde(default)]
     session_id: String,
@@ -99,7 +103,8 @@ where
         );
     }
 
-    match dispatch.capability.trim().to_ascii_lowercase().as_str() {
+    let capability = dispatch.capability.trim().to_ascii_lowercase();
+    match capability.as_str() {
         ECHO_CAPABILITY_NAME => build_echo_result(&command_id, &dispatch.payload_json),
         PYTHON_EXEC_CAPABILITY_NAME => {
             build_python_exec_result(
@@ -134,6 +139,34 @@ where
                 runtime,
             )
             .await
+        }
+        "volumelifecycle" => {
+            if dispatch.deadline_unix_ms <= 0
+                || serde_json::from_slice::<serde::de::IgnoredAny>(&dispatch.payload_json).is_err()
+            {
+                return command_error_result(
+                    &command_id,
+                    "invalid_payload",
+                    "invalid volume operation",
+                );
+            }
+            match crate::volume::manage(&dispatch.payload_json, dispatch.deadline_unix_ms).await {
+                Ok(payload_json) => command_raw_json_result(&command_id, payload_json),
+                Err(crate::volume::VolumeError::InUse) => {
+                    command_error_result(&command_id, "volume_in_use", "volume is in use")
+                }
+                Err(err @ crate::volume::VolumeError::NoNbdDevice) => {
+                    command_error_result(&command_id, "volume_no_nbd_device", &err.to_string())
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "volume operation failed");
+                    command_error_result(
+                        &command_id,
+                        "volume_operation_failed",
+                        "storage operation could not be completed",
+                    )
+                }
+            }
         }
         _ => command_error_result(
             &command_id,
@@ -193,19 +226,7 @@ where
             )
         }
     };
-    match serde_json::to_vec(&result) {
-        Ok(encoded) => connect_request_from_result(CommandResult {
-            command_id: command_id.to_owned(),
-            error: None,
-            payload_json: encoded,
-            completed_unix_ms: now_unix_ms(),
-        }),
-        Err(_) => command_error_result(
-            command_id,
-            "encode_failed",
-            "failed to encode terminalLeaseRenew payload",
-        ),
-    }
+    command_json_result(command_id, &result, "terminalLeaseRenew")
 }
 
 async fn build_python_exec_result<R>(
@@ -273,11 +294,21 @@ where
         }
     };
 
+    if let Err(error) = crate::volume::verify_backend(&decoded.volume_backend) {
+        tracing::warn!(%error, "volume backend verification failed");
+        return command_error_result(
+            command_id,
+            "volume_unavailable",
+            "persistent storage is unavailable",
+        );
+    }
+
     let exec_result = match runtime
         .run_terminal_exec(
             cfg,
             TerminalExecRequest {
                 command: decoded.command,
+                volume_key: decoded.volume_key,
                 session_id: decoded.session_id,
                 create_if_missing: decoded.create_if_missing,
                 lease_ttl_sec: decoded.lease_ttl_sec,
@@ -306,23 +337,7 @@ where
         }
     };
 
-    let encoded = match serde_json::to_vec(&exec_result) {
-        Ok(encoded) => encoded,
-        Err(_) => {
-            return command_error_result(
-                command_id,
-                "encode_failed",
-                "failed to encode terminalExec payload",
-            )
-        }
-    };
-
-    connect_request_from_result(CommandResult {
-        command_id: command_id.to_owned(),
-        error: None,
-        payload_json: encoded,
-        completed_unix_ms: now_unix_ms(),
-    })
+    command_json_result(command_id, &exec_result, "terminalExec")
 }
 
 async fn build_terminal_resource_result<R>(
@@ -376,23 +391,7 @@ where
         }
     };
 
-    let encoded = match serde_json::to_vec(&resource_result) {
-        Ok(encoded) => encoded,
-        Err(_) => {
-            return command_error_result(
-                command_id,
-                "encode_failed",
-                "failed to encode terminalResource payload",
-            )
-        }
-    };
-
-    connect_request_from_result(CommandResult {
-        command_id: command_id.to_owned(),
-        error: None,
-        payload_json: encoded,
-        completed_unix_ms: now_unix_ms(),
-    })
+    command_json_result(command_id, &resource_result, "terminalResource")
 }
 
 fn build_echo_result(command_id: &str, payload: &[u8]) -> ConnectRequest {
@@ -410,47 +409,19 @@ fn build_echo_result(command_id: &str, payload: &[u8]) -> ConnectRequest {
         return command_error_result(command_id, "invalid_payload", "echo payload is required");
     }
 
-    let encoded = match serde_json::to_vec(&decoded) {
-        Ok(encoded) => encoded,
-        Err(_) => {
-            return command_error_result(
-                command_id,
-                "encode_failed",
-                "failed to encode echo payload",
-            )
-        }
-    };
-
-    connect_request_from_result(CommandResult {
-        command_id: command_id.to_owned(),
-        error: None,
-        payload_json: encoded,
-        completed_unix_ms: now_unix_ms(),
-    })
+    command_json_result(command_id, &decoded, "echo")
 }
 
 fn encode_python_exec_result(command_id: &str, exec_result: PythonExecRunResult) -> ConnectRequest {
-    let encoded = match serde_json::to_vec(&PythonExecResult {
-        output: exec_result.output,
-        stderr: exec_result.stderr,
-        exit_code: exec_result.exit_code,
-    }) {
-        Ok(encoded) => encoded,
-        Err(_) => {
-            return command_error_result(
-                command_id,
-                "encode_failed",
-                "failed to encode pythonExec payload",
-            )
-        }
-    };
-
-    connect_request_from_result(CommandResult {
-        command_id: command_id.to_owned(),
-        error: None,
-        payload_json: encoded,
-        completed_unix_ms: now_unix_ms(),
-    })
+    command_json_result(
+        command_id,
+        &PythonExecResult {
+            output: exec_result.output,
+            stderr: exec_result.stderr,
+            exit_code: exec_result.exit_code,
+        },
+        "pythonExec",
+    )
 }
 
 fn parse_python_exec_payload(payload: &[u8]) -> Result<PythonExecPayload, &'static str> {
@@ -501,6 +472,26 @@ fn connect_request_from_result(result: CommandResult) -> ConnectRequest {
     }
 }
 
+fn command_raw_json_result(command_id: &str, payload_json: Vec<u8>) -> ConnectRequest {
+    connect_request_from_result(CommandResult {
+        command_id: command_id.to_owned(),
+        error: None,
+        payload_json,
+        completed_unix_ms: boxlite_runtime::now_unix_ms(),
+    })
+}
+
+fn command_json_result<T: Serialize>(command_id: &str, value: &T, label: &str) -> ConnectRequest {
+    match serde_json::to_vec(value) {
+        Ok(encoded) => command_raw_json_result(command_id, encoded),
+        Err(_) => command_error_result(
+            command_id,
+            "encode_failed",
+            &format!("failed to encode {label} payload"),
+        ),
+    }
+}
+
 fn command_error_result(command_id: &str, code: &str, message: &str) -> ConnectRequest {
     connect_request_from_result(CommandResult {
         command_id: command_id.to_owned(),
@@ -509,7 +500,7 @@ fn command_error_result(command_id: &str, code: &str, message: &str) -> ConnectR
             message: message.to_owned(),
         }),
         payload_json: Vec::new(),
-        completed_unix_ms: now_unix_ms(),
+        completed_unix_ms: boxlite_runtime::now_unix_ms(),
     })
 }
 
@@ -586,18 +577,21 @@ pub(crate) fn command_dispatch_summary_for_log(capability: &str, payload: &[u8])
                 decoded.file_path.len()
             )
         }
+        "volumelifecycle" => {
+            #[derive(Deserialize)]
+            struct VolumeOperation {
+                operation: String,
+            }
+            match serde_json::from_slice::<VolumeOperation>(payload) {
+                Ok(req) => format!("operation={:?}", req.operation),
+                Err(_) => format!("payload_len={} summary=parse_failed", payload.len()),
+            }
+        }
         _ => format!(
             "payload_len={} summary=unsupported_capability",
             payload.len()
         ),
     }
-}
-
-fn now_unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or_default()
 }
 
 struct DefaultCapabilityRuntime;
@@ -816,6 +810,7 @@ mod tests {
             node_name: String::new(),
             executor_kind: "boxlite".to_owned(),
             labels: Default::default(),
+            persistent_volume_enabled: false,
             boxlite_home: String::new(),
             python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
             python_exec_memory_mib: 256,
