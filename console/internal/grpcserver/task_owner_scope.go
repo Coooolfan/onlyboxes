@@ -38,8 +38,6 @@ type TerminalExecPayload struct {
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 }
 
-type terminalExecScopedPayload = TerminalExecPayload
-
 type terminalResourceScopedPayload struct {
 	SessionID string            `json:"session_id"`
 	FilePath  string            `json:"file_path"`
@@ -126,7 +124,7 @@ func terminalSessionIntentForTaskInput(capability string, inputJSON []byte) term
 	if normalizeCapability(capability) != taskCapabilityTerminalExec || len(inputJSON) == 0 {
 		return terminalSessionIntentUnknown
 	}
-	payload := terminalExecScopedPayload{}
+	payload := TerminalExecPayload{}
 	if err := json.Unmarshal(inputJSON, &payload); err != nil {
 		return terminalSessionIntentUnknown
 	}
@@ -144,15 +142,12 @@ func (s *RegistryService) scopeTaskInputByOwner(capability string, ownerID strin
 
 	switch capability {
 	case taskCapabilityTerminalExec:
-		payload := terminalExecScopedPayload{}
+		payload := TerminalExecPayload{}
 		if err := json.Unmarshal(inputJSON, &payload); err != nil {
 			return inputJSON, nil
 		}
-		if payload.VolumeID != "" {
-			if !isValidExternalID(payload.VolumeID) {
-				return nil, status.Error(codes.InvalidArgument, "invalid volume_id")
-			}
-			payload.VolumeID = scopeTerminalSessionID(normalizedOwnerID, payload.VolumeID)
+		if payload.VolumeID != "" && !isValidExternalID(payload.VolumeID) {
+			return nil, status.Error(codes.InvalidArgument, "invalid volume_id")
 		}
 		sessionID := strings.TrimSpace(payload.SessionID)
 		if sessionID == "" {

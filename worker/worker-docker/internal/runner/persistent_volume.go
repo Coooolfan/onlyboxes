@@ -3,35 +3,29 @@ package runner
 import (
 	"context"
 	"os"
+	"sync/atomic"
 	"time"
 
-	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"github.com/onlyboxes/onlyboxes/pkg/volume"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
 )
 
-const volumeKeyLabel = "onlyboxes.volume_key"
-const volumeLeaseLabel = "onlyboxes.volume_lease"
+const (
+	volumeKeyLabel   = "onlyboxes.volume_key"
+	volumeLeaseLabel = "onlyboxes.volume_lease"
+)
 
-func (m *terminalSessionManager) setVolumeConfigDir(dir string) {
-	if m == nil {
-		return
-	}
-	m.volumeConfigDir.Store(&dir)
-}
+var activeVolumeConfig atomic.Pointer[volume.Config]
 
-func (m *terminalSessionManager) getVolumeConfigDir() string {
-	if m == nil {
-		return ""
-	}
-	if dir := m.volumeConfigDir.Load(); dir != nil {
-		return *dir
-	}
-	return ""
-}
+func setVolumeConfig(cfg volume.Config) { activeVolumeConfig.Store(&cfg) }
 
-func (m *terminalSessionManager) ManageVolume(ctx context.Context, req volumeproto.LifecycleRequest) (volumeproto.LifecycleResult, error) {
-	return volume.Manage(ctx, m.getVolumeConfigDir(), req)
+func clearVolumeConfig() { activeVolumeConfig.Store(nil) }
+
+func getVolumeConfig() volume.Config {
+	if cfg := activeVolumeConfig.Load(); cfg != nil {
+		return *cfg
+	}
+	return volume.Config{}
 }
 
 var releaseVolume = volume.Release
@@ -50,22 +44,22 @@ func releaseUnusedVolume(id string) bool {
 
 func (m *terminalSessionManager) acquireVolume(ctx context.Context, session *terminalSession) (string, error) {
 	start := time.Now()
-	lease, err := volume.Attach(ctx, session.volumeKey, session.volumeConfigDir, m.workerID, session.containerName)
+	lease, err := volume.Attach(ctx, session.volumeKey, getVolumeConfig().Dir, m.workerID, session.containerName)
 	session.volumeLease = lease.ID
 	if err != nil {
 		return "", err
 	}
 	logging.Infof("persistent volume mounted: key=%s duration=%s", session.volumeKey, time.Since(start))
-	return lease.Mount(), nil
+	return lease.Mount, nil
 }
 
 // Sweep durable leases as well as retirements whose release reply may have been lost.
 func (m *terminalSessionManager) releaseUnusedVolumes() {
 	var leases []volume.Lease
-	if m.workerID != "" && volume.Supported() {
+	if m.workerID != "" {
 		var err error
 		leases, err = volume.Owned(m.workerID)
-		if err != nil && !(os.IsPermission(err) && m.getVolumeConfigDir() == "") {
+		if err != nil && !(os.IsPermission(err) && getVolumeConfig().Dir == "") {
 			logging.Warnf("volume lease discovery failed: %v", err)
 		}
 	}

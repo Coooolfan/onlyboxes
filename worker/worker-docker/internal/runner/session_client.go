@@ -63,18 +63,19 @@ func runSession(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("connect_ack.session_id is required")
 	}
 
-	var volumeDir string
 	if cfg.PersistentVolumeEnabled {
 		settings := ack.GetPersistentVolumeConfig()
 		if settings == nil {
 			return fmt.Errorf("%w: Console did not supply storage settings; configure CONSOLE_VOLUME_*", errPersistentVolumeConfig)
 		}
-		volumeDir, err = volume.InstallConfig(settings)
+		installed, err := volume.InstallConfig(settings)
 		if err != nil {
 			return fmt.Errorf("%w: install settings: %w", errPersistentVolumeConfig, err)
 		}
+		setVolumeConfig(installed)
+	} else {
+		clearVolumeConfig()
 	}
-	setVolumeConfigDirFn(volumeDir)
 
 	heartbeatInterval := durationFromServer(ack.GetHeartbeatIntervalSec(), cfg.HeartbeatInterval)
 	recoveryResults, err := recoverTerminalSessionsWithTimeout(ctx, cfg.CallTimeout, ack.GetTerminalSessionRecoveryCandidates())
@@ -257,7 +258,7 @@ func commandDispatchSummaryForLog(capability string, payload []byte) string {
 		}
 		return fmt.Sprintf("code_len=%d", len(decoded.Code))
 	case terminalExecCapabilityName:
-		decoded := terminalExecPayload{}
+		decoded := terminalExecRequest{}
 		if err := json.Unmarshal(payload, &decoded); err != nil {
 			return parseFailed
 		}
@@ -314,7 +315,7 @@ func commandDispatchSummaryForLog(capability string, payload []byte) string {
 			len(path),
 			signedURLPresent,
 		)
-	case volumeLifecycleCapabilityName:
+	case volumeproto.CapabilityNormalized:
 		var req volumeproto.LifecycleRequest
 		if json.Unmarshal(payload, &req) != nil {
 			return parseFailed

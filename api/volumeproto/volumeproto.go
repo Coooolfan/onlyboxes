@@ -13,7 +13,8 @@ import (
 )
 
 const (
-	Capability = "volumeLifecycle"
+	Capability           = "volumeLifecycle"
+	CapabilityNormalized = "volumelifecycle"
 
 	OpCreate = "create"
 	OpCheck  = "check"
@@ -24,6 +25,11 @@ const (
 	CodeUnavailable     = "volume_unavailable"
 	CodeOperationFailed = "volume_operation_failed"
 )
+
+type Mount struct {
+	VolumeKey     string `json:"volume_key,omitempty"`
+	VolumeBackend string `json:"volume_backend,omitempty"`
+}
 
 type LifecycleRequest struct {
 	Operation       string `json:"operation"`

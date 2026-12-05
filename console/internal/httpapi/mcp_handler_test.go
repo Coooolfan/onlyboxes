@@ -828,7 +828,7 @@ func TestMCPToolCallTerminalExecSuccess(t *testing.T) {
 				t.Fatalf("expected owner_id from token, got %q", req.OwnerID)
 			}
 
-			payload := terminalExecPayload{}
+			payload := grpcserver.TerminalExecPayload{}
 			if err := json.Unmarshal(req.InputJSON, &payload); err != nil {
 				t.Fatalf("expected valid terminalExec input json, got %s", string(req.InputJSON))
 			}

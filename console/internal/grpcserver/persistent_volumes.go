@@ -17,11 +17,10 @@ import (
 )
 
 const (
-	volumeLifecycleCapability = "volumelifecycle"
-	volumeOperationTimeout    = 5 * time.Minute
-	volumeCheckTimeout        = 5 * time.Second
-	volumeRetryInterval       = 5 * time.Second
-	volumeManualRecoveryCode  = "volume_manual_recovery_required"
+	volumeOperationTimeout   = 5 * time.Minute
+	volumeCheckTimeout       = 5 * time.Second
+	volumeRetryInterval      = 5 * time.Second
+	volumeManualRecoveryCode = "volume_manual_recovery_required"
 )
 
 var (
@@ -33,7 +32,7 @@ var (
 )
 
 type volumeMountTarget struct {
-	req   terminalExecScopedPayload
+	req   TerminalExecPayload
 	owner string
 	id    string
 }
@@ -49,7 +48,7 @@ func (s *RegistryService) configureWorkerVolumes(hello *registryv1.ConnectHello)
 	}
 	capabilities := make([]*registryv1.CapabilityDeclaration, 0, len(hello.GetCapabilities())+1)
 	for _, capability := range hello.GetCapabilities() {
-		if normalizeCapability(capability.GetName()) != volumeLifecycleCapability {
+		if normalizeCapability(capability.GetName()) != volumeproto.CapabilityNormalized {
 			capabilities = append(capabilities, capability)
 		}
 	}
@@ -166,10 +165,15 @@ func (s *RegistryService) admitVolumeMount(ctx context.Context, session, node, c
 	req := target.req
 	req.VolumeID = ""
 	payload, err := json.Marshal(struct {
-		terminalExecScopedPayload
-		VolumeKey     string `json:"volume_key"`
-		VolumeBackend string `json:"volume_backend"`
-	}{req, volumeKey(target.owner, target.id), backend})
+		TerminalExecPayload
+		volumeproto.Mount
+	}{
+		TerminalExecPayload: req,
+		Mount: volumeproto.Mount{
+			VolumeKey:     volumeKey(target.owner, target.id),
+			VolumeBackend: backend,
+		},
+	})
 	if err != nil {
 		s.completeVolumeMount(command)
 	}
@@ -212,6 +216,9 @@ func (s *RegistryService) getReadyVolume(ctx context.Context, owner, id string) 
 	record, err := s.GetVolume(ctx, owner, id)
 	if err == nil && record.Status != "ready" {
 		err = ErrVolumeNotReady
+	}
+	if err == nil && record.Backend != "" && (s.volumeConfig == nil || (s.volumeConfig.GetEndpoint() != "" && volumeproto.BackendID(s.volumeConfig) != record.Backend)) {
+		err = ErrVolumeWorkerUnavailable
 	}
 	return record, err
 }
@@ -258,7 +265,7 @@ func (s *RegistryService) checkVolumeIdle(ctx context.Context, record sqlc.Persi
 	if err != nil {
 		return err
 	}
-	outcome, err := s.dispatchCommand(ctx, volumeLifecycleCapability, payload, volumeCheckTimeout, dispatchOptions{
+	outcome, err := s.dispatchCommand(ctx, volumeproto.CapabilityNormalized, payload, volumeCheckTimeout, dispatchOptions{
 		ownerID: record.OwnerID, targetNodeID: targetNode,
 	})
 	if isCommandErrorCode(outcome.err, volumeproto.CodeInUse) {
@@ -359,9 +366,9 @@ func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.Pe
 		if ctx.Err() != nil {
 			return
 		}
-		if err := q.RetryPersistentVolumeOperation(ctx, sqlc.RetryPersistentVolumeOperationParams{
-			OwnerID: record.OwnerID, VolumeID: record.VolumeID, OperationUntilUnixMs: after.UnixMilli(),
-			UpdatedAtUnixMs: s.nowFn().UnixMilli(), LastError: code, OperationNode: operationNode,
+		if err := q.UpdatePersistentVolumeOperation(ctx, sqlc.UpdatePersistentVolumeOperationParams{
+			OwnerID: record.OwnerID, VolumeID: record.VolumeID, OperationNode: operationNode,
+			OperationUntilUnixMs: after.UnixMilli(), UpdatedAtUnixMs: s.nowFn().UnixMilli(), LastError: code,
 		}); err != nil {
 			slog.Warn("failed to reschedule volume operation", "error", err)
 		}
@@ -388,7 +395,7 @@ func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.Pe
 		retry(volumeproto.CodeOperationFailed, s.nowFn().Add(volumeRetryInterval))
 		return
 	}
-	session, _, err := s.pickSessionForDispatch(volumeLifecycleCapability, record.OwnerID, "", sessionPickOptions{
+	session, _, err := s.pickSessionForDispatch(volumeproto.CapabilityNormalized, record.OwnerID, "", sessionPickOptions{
 		targetNodeID: operationNode,
 	})
 	if err != nil {
@@ -400,16 +407,16 @@ func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.Pe
 	deadline, _ := commandCtx.Deadline()
 	// Persist the worker and deadline before sending a mutating command. A
 	// replacement console waits out any dispatch whose outcome was lost.
-	if err := q.BeginPersistentVolumeOperation(ctx, sqlc.BeginPersistentVolumeOperationParams{
+	if err := q.UpdatePersistentVolumeOperation(ctx, sqlc.UpdatePersistentVolumeOperationParams{
 		OwnerID: record.OwnerID, VolumeID: record.VolumeID, OperationNode: session.nodeID,
-		OperationUntilUnixMs: deadline.UnixMilli(), UpdatedAtUnixMs: s.nowFn().UnixMilli(),
+		OperationUntilUnixMs: deadline.UnixMilli(), UpdatedAtUnixMs: s.nowFn().UnixMilli(), LastError: record.LastError,
 	}); err != nil {
-		session.releaseCapability(volumeLifecycleCapability)
+		session.releaseCapability(volumeproto.CapabilityNormalized)
 		retry(volumeproto.CodeOperationFailed, s.nowFn().Add(volumeRetryInterval))
 		return
 	}
 	operationNode = session.nodeID
-	result, err := s.dispatchCommandAttempt(commandCtx, volumeLifecycleCapability, payload, nil, "", session, 0, nil)
+	result, err := s.dispatchCommandAttempt(commandCtx, volumeproto.CapabilityNormalized, payload, nil, "", session, 0, nil)
 	if err != nil || result.outcome.completedAt.IsZero() {
 		retry(volumeproto.CodeUnavailable, deadline.Add(volumeRetryInterval))
 		return

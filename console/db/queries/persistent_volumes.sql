@@ -23,12 +23,9 @@ WHERE status IN ('creating', 'deleting') AND operation_until_unix_ms <= ?
   AND last_error <> 'volume_manual_recovery_required'
 ORDER BY updated_at_unix_ms LIMIT 32;
 
--- name: BeginPersistentVolumeOperation :exec
-UPDATE persistent_volumes SET operation_node = ?, operation_until_unix_ms = ?, updated_at_unix_ms = ?
-WHERE owner_id = ? AND volume_id = ?;
-
--- name: RetryPersistentVolumeOperation :exec
-UPDATE persistent_volumes SET operation_until_unix_ms = ?, updated_at_unix_ms = ?, last_error = ?, operation_node = ?
+-- name: UpdatePersistentVolumeOperation :exec
+UPDATE persistent_volumes
+SET operation_node = ?, operation_until_unix_ms = ?, updated_at_unix_ms = ?, last_error = ?
 WHERE owner_id = ? AND volume_id = ?;
 
 -- name: CompletePersistentVolumeCreation :exec

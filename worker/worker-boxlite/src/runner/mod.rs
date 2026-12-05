@@ -71,7 +71,7 @@ pub async fn run(shutdown: CancellationToken, cfg: Config) -> Result<(), RunnerE
     sandbox_proxy::validate_config(&cfg)?;
     if cfg.persistent_volume_enabled {
         crate::volume::validate_host().map_err(|err| {
-            RunnerError::VolumeConfiguration(format!("WORKER_PERSISTENT_VOLUME_ENABLED: {err:#}"))
+            RunnerError::VolumeConfiguration(format!("WORKER_PERSISTENT_VOLUME_ENABLED: {err}"))
         })?;
     }
     let terminal_manager = terminal_session_manager::shared_terminal_session_manager(&cfg);

@@ -14,6 +14,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 )
 
 func TestVolumeStoreUsesConfiguredObjectPrefix(t *testing.T) {
@@ -53,7 +56,10 @@ func TestVolumeStoreUsesConfiguredObjectPrefix(t *testing.T) {
 	defer server.Close()
 
 	dir := t.TempDir()
-	cfg := settingsFile{Endpoint: server.URL + "/", Bucket: "volumes", AccessKeyID: "test-id", SecretAccessKey: "test-secret", Size: "64M", Prefix: "onlyboxes"}
+	cfg := &registryv1.PersistentVolumeConfig{
+		Endpoint: server.URL + "/", Bucket: "volumes", AccessKeyId: "test-id",
+		SecretAccessKey: "test-secret", Size: "64M", Prefix: "onlyboxes",
+	}
 	writeConfig := func() {
 		t.Helper()
 		data, err := json.Marshal(cfg)
@@ -71,7 +77,9 @@ func TestVolumeStoreUsesConfiguredObjectPrefix(t *testing.T) {
 	}
 	cfg.Prefix = "sandbox/prod"
 	writeConfig()
-	if err := VerifyBackend(dir, original.id); err == nil {
+	if _, err := Manage(context.Background(), dir, volumeproto.LifecycleRequest{
+		Operation: volumeproto.OpCheck, Key: key, Backend: original.id,
+	}); err == nil {
 		t.Fatal("custom prefix was accepted as the original backend")
 	}
 	store, err := openVolumeStore(dir)

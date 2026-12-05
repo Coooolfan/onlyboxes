@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 )
 
@@ -44,7 +45,7 @@ const (
 )
 
 type Config struct {
-	volume                     volumeConfig
+	volume                     *registryv1.PersistentVolumeConfig
 	ConfigFile                 string
 	HTTPAddr                   string
 	GRPCAddr                   string

@@ -114,7 +114,7 @@ pub(crate) async fn create_terminal_session_box(
         box_options
             .volumes
             .push(boxlite::runtime::options::VolumeSpec::bind_mount(
-                lease.mount(),
+                &lease.mount,
                 "/workspace",
             ));
         box_options.working_dir = Some("/workspace".into());
@@ -389,14 +389,18 @@ pub(crate) async fn remove_box(cfg: &Config, box_id: &str) {
         return;
     }
 
-    drop_terminal_session_box(box_id);
+    let cached = drop_terminal_session_box(box_id);
     let Ok(runtime) = runtime(cfg) else {
         return;
     };
 
     let mut volume_lease = None;
     if crate::volume::can_recover() {
-        if let Ok(Some(b)) = runtime.get(box_id).await {
+        let found = match cached {
+            Some(b) => Some(b),
+            None => runtime.get(box_id).await.ok().flatten().map(Arc::new),
+        };
+        if let Some(b) = found {
             if let Ok(info) = b.info().await {
                 if let Some((_, id)) = info.name.as_deref().and_then(volume_box_name) {
                     volume_lease = Some(id.to_owned());
@@ -555,10 +559,11 @@ fn cached_terminal_session_box(box_id: &str) -> Option<Arc<LiteBox>> {
         .and_then(|boxes| boxes.get(box_id.trim()).cloned())
 }
 
-fn drop_terminal_session_box(box_id: &str) {
-    if let Ok(mut boxes) = terminal_session_boxes().lock() {
-        boxes.remove(box_id.trim());
-    }
+fn drop_terminal_session_box(box_id: &str) -> Option<Arc<LiteBox>> {
+    terminal_session_boxes()
+        .lock()
+        .ok()
+        .and_then(|mut boxes| boxes.remove(box_id.trim()))
 }
 
 fn clear_terminal_session_boxes() {
@@ -707,6 +712,30 @@ fn append_execution_error_message(stderr: &mut String, error_message: Option<&st
     stderr.push_str(message);
 }
 
+pub(crate) async fn await_with_shutdown_and_deadline<T, E, F>(
+    fut: F,
+    shutdown: &CancellationToken,
+    deadline_unix_ms: i64,
+    on_cancel: impl FnOnce() -> E,
+    on_deadline: impl FnOnce() -> E,
+) -> Result<T, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::pin!(fut);
+    let sleep = async {
+        match remaining_until_deadline(deadline_unix_ms) {
+            Some(remaining) => tokio::time::sleep(remaining).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = shutdown.cancelled() => Err(on_cancel()),
+        _ = sleep => Err(on_deadline()),
+        result = &mut fut => result,
+    }
+}
+
 async fn run_with_shutdown_and_deadline<T, E, F>(
     fut: F,
     shutdown: &CancellationToken,
@@ -717,22 +746,17 @@ where
     F: std::future::Future<Output = Result<T, E>>,
     E: std::fmt::Display,
 {
-    tokio::pin!(fut);
-    let sleep = async {
-        match remaining_until_deadline(deadline_unix_ms) {
-            Some(remaining) => tokio::time::sleep(remaining).await,
-            None => std::future::pending().await,
-        }
-    };
-    tokio::select! {
-        _ = shutdown.cancelled() => Err(BoxliteCommandError::ExecutionFailed(
-            TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
-        )),
-        _ = sleep => Err(BoxliteCommandError::DeadlineExceeded),
-        result = &mut fut => result.map_err(|err| {
-            BoxliteCommandError::ExecutionFailed(format!("{context}: {err}"))
-        }),
-    }
+    await_with_shutdown_and_deadline(
+        async {
+            fut.await
+                .map_err(|err| BoxliteCommandError::ExecutionFailed(format!("{context}: {err}")))
+        },
+        shutdown,
+        deadline_unix_ms,
+        || BoxliteCommandError::ExecutionFailed(TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.into()),
+        || BoxliteCommandError::DeadlineExceeded,
+    )
+    .await
 }
 
 pub(crate) fn remaining_until_deadline(deadline_unix_ms: i64) -> Option<Duration> {

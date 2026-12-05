@@ -24,7 +24,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       console: ${{ steps.filter.outputs.console }}
-      pkg-volume: ${{ steps.filter.outputs.pkg-volume }}
       worker-docker: ${{ steps.filter.outputs.worker-docker }}
       worker-sys: ${{ steps.filter.outputs.worker-sys }}
       worker-boxlite: ${{ steps.filter.outputs.worker-boxlite }}
@@ -49,9 +48,6 @@ jobs:
             console:
               - *shared
               - 'console/**'
-            pkg-volume:
-              - *shared
-              - 'pkg/volume/**'
             worker-docker:
               - *shared
               - 'pkg/volume/**'
@@ -89,31 +85,15 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: console/go.mod
-          cache-dependency-path: console/go.sum
+          cache-dependency-path: |
+            api/go.sum
+            console/go.sum
 
-      - name: Vet
-        run: go vet ./...
-
-      - name: Unit tests
-        run: go test ./...
-
-  pkg-volume:
-    name: Check pkg/volume
-    needs: changes
-    if: needs.changes.outputs.pkg-volume == 'true'
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: ./pkg/volume
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Setup Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: pkg/volume/go.mod
-          cache-dependency-path: pkg/volume/go.sum
+      - name: Check api
+        working-directory: ./api
+        run: |
+          go vet ./...
+          go test ./...
 
       - name: Vet
         run: go vet ./...
@@ -137,7 +117,15 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: worker/worker-docker/go.mod
-          cache-dependency-path: worker/worker-docker/go.sum
+          cache-dependency-path: |
+            pkg/volume/go.sum
+            worker/worker-docker/go.sum
+
+      - name: Check pkg/volume
+        working-directory: ./pkg/volume
+        run: |
+          go vet ./...
+          go test ./...
 
       - name: Vet
         run: go vet ./...

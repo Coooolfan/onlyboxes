@@ -12,15 +12,11 @@ import (
 
 var errUnsupportedPlatform = errors.New("persistent volumes require a Linux amd64 or arm64 Worker")
 
-func Supported() bool { return false }
-
 func ValidateHost() error { return errUnsupportedPlatform }
 
-func InstallConfig(*registryv1.PersistentVolumeConfig) (string, error) {
-	return "", errUnsupportedPlatform
+func InstallConfig(*registryv1.PersistentVolumeConfig) (Config, error) {
+	return Config{}, errUnsupportedPlatform
 }
-
-func VerifyBackend(string, string) error { return errUnsupportedPlatform }
 
 func Manage(context.Context, string, volumeproto.LifecycleRequest) (volumeproto.LifecycleResult, error) {
 	return volumeproto.LifecycleResult{}, errUnsupportedPlatform
@@ -36,4 +32,4 @@ func Verify(context.Context, string) error { return errUnsupportedPlatform }
 
 func Release(context.Context, string) error { return errUnsupportedPlatform }
 
-func Serve(string, string) error { return errUnsupportedPlatform }
+func serve(string, string) error { return errUnsupportedPlatform }

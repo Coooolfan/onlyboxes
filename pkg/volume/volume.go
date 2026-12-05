@@ -9,11 +9,8 @@ import (
 )
 
 const (
-	Root           = "/var/lib/onlyboxes/volumes"
-	SupervisorMode = "--internal-volume-supervisor"
-
-	ExitCodeInUse       = 10
-	ExitCodeNoNBDDevice = 11
+	root           = "/var/lib/onlyboxes/volumes"
+	supervisorMode = "--internal-volume-supervisor"
 )
 
 var (
@@ -21,25 +18,31 @@ var (
 	ErrNoNBDDevice = errors.New("no free Linux NBD device")
 )
 
+type Config struct {
+	Dir     string `json:"dir"`
+	Backend string `json:"backend"`
+}
+
 type Lease struct {
 	Key     string `json:"Key"`
 	ID      string `json:"ID"`
 	Worker  string `json:"Worker"`
 	Session string `json:"Session"`
 	Config  string `json:"Config"`
+	Mount   string `json:"Mount,omitempty"`
 }
 
-func (l Lease) dir() string { return filepath.Join(Root, "active", l.Key) }
+func (l Lease) dir() string { return filepath.Join(root, "active", l.Key) }
 
-func (l Lease) Mount() string { return filepath.Join(l.dir(), "data") }
+func (l Lease) mountPath() string { return filepath.Join(l.dir(), "data") }
 
 // MaybeRunSupervisor handles the detached storage supervisor entrypoint when
-// the current process was spawned with SupervisorMode.
+// the current process was spawned with supervisorMode.
 func MaybeRunSupervisor() bool {
-	if len(os.Args) != 4 || os.Args[1] != SupervisorMode {
+	if len(os.Args) != 4 || os.Args[1] != supervisorMode {
 		return false
 	}
-	if err := Serve(os.Args[2], os.Args[3]); err != nil {
+	if err := serve(os.Args[2], os.Args[3]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

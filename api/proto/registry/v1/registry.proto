@@ -73,7 +73,7 @@ message PersistentVolumeConfig {
   string secret_access_key = 4;
   string size = 5;
   string region = 6;
-  string prefix = 8;
+  string prefix = 7;
 }
 
 message ConnectAck {

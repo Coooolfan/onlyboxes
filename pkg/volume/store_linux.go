@@ -55,20 +55,6 @@ func openVolumeStore(configDir string) (volumeStore, error) {
 	}, nil
 }
 
-func VerifyBackend(configDir, want string) error {
-	if want == "" {
-		return nil
-	}
-	cfg, err := readConfig(configDir)
-	if err != nil {
-		return err
-	}
-	if volumeproto.BackendID(cfg) != want {
-		return errors.New("volume storage configuration differs from the registered backend")
-	}
-	return nil
-}
-
 func Manage(ctx context.Context, configDir string, req volumeproto.LifecycleRequest) (volumeproto.LifecycleResult, error) {
 	var result volumeproto.LifecycleResult
 	if !filepath.IsAbs(configDir) || !volumeproto.IsValidKey(req.Key) {
@@ -93,10 +79,10 @@ func Manage(ctx context.Context, configDir string, req volumeproto.LifecycleRequ
 
 	// A previous invocation can still be finishing on this host after a lost
 	// connection. Hold the local lock through synchronization or object cleanup.
-	if err := os.MkdirAll(filepath.Join(Root, "operations"), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "operations"), 0700); err != nil {
 		return result, err
 	}
-	lock, err := os.OpenFile(filepath.Join(Root, "operations", req.Key[:2]), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(filepath.Join(root, "operations", req.Key[:2]), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return result, err
 	}
@@ -143,16 +129,14 @@ func Manage(ctx context.Context, configDir string, req volumeproto.LifecycleRequ
 	}
 }
 
-func provision(ctx context.Context, key, configDir, mode string) (size int64, err error) {
+func provision(ctx context.Context, key, configDir, mode string) (int64, error) {
 	l, reply, err := start(ctx, key, configDir, "", "", mode)
-	if l.ID != "" {
-		defer func() {
-			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			defer cancel()
-			err = errors.Join(err, Release(cleanup, l.ID))
-		}()
-	}
 	if err != nil {
+		return 0, err
+	}
+	cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if err := Release(cleanup, l.ID); err != nil {
 		return 0, err
 	}
 	if reply.SizeBytes <= 0 {

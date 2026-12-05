@@ -20,21 +20,12 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/google/uuid"
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 )
-
-type settingsFile struct {
-	Endpoint        string `json:"endpoint"`
-	Bucket          string `json:"bucket"`
-	AccessKeyID     string `json:"access_key_id"`
-	SecretAccessKey string `json:"secret_access_key"`
-	Size            string `json:"size"`
-	Region          string `json:"region"`
-	Prefix          string `json:"prefix"`
-}
 
 type controlReply struct {
 	Error       string `json:"error,omitempty"`
@@ -42,13 +33,11 @@ type controlReply struct {
 	NoNBDDevice bool   `json:"no_nbd_device,omitempty"`
 }
 
-func Supported() bool { return len(archive) > 0 }
-
 var runtimeDir = sync.OnceValues(unpack)
 
 func unpack() (string, error) {
 	sum := sha256.Sum256(archive)
-	parent := filepath.Join(Root, "runtime")
+	parent := filepath.Join(root, "runtime")
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return "", err
 	}
@@ -120,59 +109,52 @@ func run(ctx context.Context, dir, name string, args ...string) (string, error) 
 }
 
 // InstallConfig writes an immutable snapshot shared by host storage supervisors.
-func InstallConfig(raw *registryv1.PersistentVolumeConfig) (string, error) {
+func InstallConfig(raw *registryv1.PersistentVolumeConfig) (Config, error) {
 	cfg, err := volumeproto.NormalizeConfig(raw)
 	if err != nil {
-		return "", err
+		return Config{}, err
 	}
-	data, err := json.Marshal(settingsFile{
-		Endpoint:        cfg.GetEndpoint(),
-		Bucket:          cfg.GetBucket(),
-		AccessKeyID:     cfg.GetAccessKeyId(),
-		SecretAccessKey: cfg.GetSecretAccessKey(),
-		Size:            cfg.GetSize(),
-		Region:          cfg.GetRegion(),
-		Prefix:          cfg.GetPrefix(),
-	})
+	data, err := json.Marshal(cfg)
 	if err != nil {
-		return "", err
+		return Config{}, err
 	}
 	parent := "/run/onlyboxes/volume-config"
 	if err := os.MkdirAll(parent, 0700); err != nil {
-		return "", err
+		return Config{}, err
 	}
 	info, err := os.Lstat(parent)
 	if err != nil {
-		return "", err
+		return Config{}, err
 	}
 	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
-		return "", errors.New("volume configuration directory must be private")
+		return Config{}, errors.New("volume configuration directory must be private")
 	}
 	sum := sha256.Sum256(data)
 	dest := filepath.Join(parent, hex.EncodeToString(sum[:]))
+	backend := volumeproto.BackendID(cfg)
 	if _, err := os.Stat(dest); err == nil {
-		return dest, nil
+		return Config{Dir: dest, Backend: backend}, nil
 	} else if !os.IsNotExist(err) {
-		return "", err
+		return Config{}, err
 	}
 
 	tmp, err := os.MkdirTemp(parent, ".config-")
 	if err != nil {
-		return "", err
+		return Config{}, err
 	}
 	defer os.RemoveAll(tmp)
 	if err := os.WriteFile(filepath.Join(tmp, "settings.json"), data, 0600); err != nil {
-		return "", err
+		return Config{}, err
 	}
 	if err := os.WriteFile(filepath.Join(tmp, "access"), []byte(cfg.GetAccessKeyId()+":"+cfg.GetSecretAccessKey()+"\n"), 0600); err != nil {
-		return "", err
+		return Config{}, err
 	}
 	if err := os.Rename(tmp, dest); err != nil {
 		if _, statErr := os.Stat(dest); statErr != nil {
-			return "", err
+			return Config{}, err
 		}
 	}
-	return dest, nil
+	return Config{Dir: dest, Backend: backend}, nil
 }
 
 func readConfig(dir string) (*registryv1.PersistentVolumeConfig, error) {
@@ -183,29 +165,21 @@ func readConfig(dir string) (*registryv1.PersistentVolumeConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	var s settingsFile
-	if err := json.Unmarshal(data, &s); err != nil {
+	var raw registryv1.PersistentVolumeConfig
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
 	}
-	return volumeproto.NormalizeConfig(&registryv1.PersistentVolumeConfig{
-		Endpoint:        s.Endpoint,
-		Bucket:          s.Bucket,
-		AccessKeyId:     s.AccessKeyID,
-		SecretAccessKey: s.SecretAccessKey,
-		Size:            s.Size,
-		Region:          s.Region,
-		Prefix:          s.Prefix,
-	})
+	return volumeproto.NormalizeConfig(&raw)
 }
 
-func controlSocket(id string) string { return filepath.Join(Root, "control", id+".sock") }
+func controlSocket(id string) string { return filepath.Join(root, "control", id+".sock") }
 
 func readLease(key string) (Lease, error) {
 	var l Lease
 	if !volumeproto.IsValidKey(key) {
 		return l, errors.New("invalid volume key")
 	}
-	b, err := os.ReadFile(filepath.Join(Root, "active", key, "lease.json"))
+	b, err := os.ReadFile(filepath.Join(root, "active", key, "lease.json"))
 	if err != nil {
 		return l, err
 	}
@@ -213,11 +187,14 @@ func readLease(key string) (Lease, error) {
 	if err == nil && l.Key != key {
 		err = errors.New("volume key mismatch")
 	}
+	if err == nil {
+		l.Mount = l.mountPath()
+	}
 	return l, err
 }
 
 func Owned(worker string) ([]Lease, error) {
-	entries, err := os.ReadDir(filepath.Join(Root, "active"))
+	entries, err := os.ReadDir(filepath.Join(root, "active"))
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -252,11 +229,12 @@ func start(ctx context.Context, key, configDir, worker, session, operation strin
 		return empty, reply, err
 	}
 	for _, d := range []string{"active", "control"} {
-		if err := os.MkdirAll(filepath.Join(Root, d), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Join(root, d), 0700); err != nil {
 			return empty, reply, err
 		}
 	}
 	l := Lease{Key: key, ID: uuid.NewString(), Worker: worker, Session: session, Config: configDir}
+	l.Mount = l.mountPath()
 	if err := os.Mkdir(l.dir(), 0700); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return empty, reply, ErrInUse
@@ -295,7 +273,7 @@ func start(ctx context.Context, key, configDir, worker, session, operation strin
 		return empty, reply, err
 	}
 	defer logFile.Close()
-	cmd := exec.Command(exe, SupervisorMode, key, l.ID)
+	cmd := exec.Command(exe, supervisorMode, key, l.ID)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.ExtraFiles = []*os.File{fd}
 	cmd.Stdout = logFile
@@ -310,7 +288,16 @@ func start(ctx context.Context, key, configDir, worker, session, operation strin
 	listener.SetUnlinkOnClose(false)
 	go cmd.Wait()
 	reply, err = request(ctx, l.ID, operation)
-	return l, reply, err
+	if err != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if releaseErr := Release(cleanupCtx, l.ID); releaseErr == nil {
+			return empty, reply, err
+		} else {
+			return l, reply, errors.Join(err, releaseErr)
+		}
+	}
+	return l, reply, nil
 }
 
 func request(ctx context.Context, id, op string) (controlReply, error) {
@@ -355,7 +342,7 @@ func Release(ctx context.Context, id string) error {
 	}
 	// The response may have been lost after a successful release. A missing
 	// socket is conclusive only when the matching durable lease is gone too.
-	entries, listErr := os.ReadDir(filepath.Join(Root, "active"))
+	entries, listErr := os.ReadDir(filepath.Join(root, "active"))
 	if listErr != nil {
 		return err
 	}

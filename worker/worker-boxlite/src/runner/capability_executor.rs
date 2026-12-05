@@ -152,11 +152,11 @@ where
             }
             match crate::volume::manage(&dispatch.payload_json, dispatch.deadline_unix_ms).await {
                 Ok(payload_json) => command_raw_json_result(&command_id, payload_json),
-                Err(error) if error.is::<crate::volume::InUse>() => {
+                Err(crate::volume::VolumeError::InUse) => {
                     command_error_result(&command_id, "volume_in_use", "volume is in use")
                 }
-                Err(error) if error.is::<crate::volume::NoNbdDevice>() => {
-                    command_error_result(&command_id, "volume_no_nbd_device", &error.to_string())
+                Err(err @ crate::volume::VolumeError::NoNbdDevice) => {
+                    command_error_result(&command_id, "volume_no_nbd_device", &err.to_string())
                 }
                 Err(error) => {
                     tracing::warn!(%error, "volume operation failed");
@@ -294,7 +294,7 @@ where
         }
     };
 
-    if let Err(error) = crate::volume::verify_backend(&decoded.volume_backend).await {
+    if let Err(error) = crate::volume::verify_backend(&decoded.volume_backend) {
         tracing::warn!(%error, "volume backend verification failed");
         return command_error_result(
             command_id,

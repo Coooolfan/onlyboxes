@@ -59,10 +59,8 @@ type echoCommandResponse struct {
 	Message string `json:"message"`
 }
 
-type terminalExecPayload = grpcserver.TerminalExecPayload
-
 type terminalCommandRequest struct {
-	terminalExecPayload
+	grpcserver.TerminalExecPayload
 	TimeoutMS *int   `json:"timeout_ms,omitempty"`
 	RequestID string `json:"request_id,omitempty"`
 }
@@ -201,7 +199,7 @@ func (h *WorkerHandler) TerminalCommand(c *gin.Context) {
 	}
 
 	req.SessionID = strings.TrimSpace(req.SessionID)
-	payloadJSON, err := json.Marshal(req.terminalExecPayload)
+	payloadJSON, err := json.Marshal(req.TerminalExecPayload)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode terminal payload"})
 		return

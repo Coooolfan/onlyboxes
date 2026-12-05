@@ -134,20 +134,20 @@ func (s *RegistryService) dispatchCommand(
 	var mount *volumeMountTarget
 	var terminalSessionID string
 	if capability == taskCapabilityTerminalExec {
-		var terminal terminalExecScopedPayload
+		var terminal TerminalExecPayload
 		if err := json.Unmarshal(payloadJSON, &terminal); err != nil {
 			return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid terminalExec payload")
 		}
 		terminalSessionID = strings.TrimSpace(terminal.SessionID)
 		if terminal.VolumeID != "" {
-			owner, id, ok := parseScopedTerminalSessionID(terminal.VolumeID)
-			if !ok || owner != options.ownerID {
+			owner := normalizeTaskOwnerID(options.ownerID)
+			if owner == "" || !isValidExternalID(terminal.VolumeID) {
 				return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid volume scope")
 			}
-			if _, err := s.getReadyVolume(commandCtx, owner, id); err != nil {
+			if _, err := s.getReadyVolume(commandCtx, owner, terminal.VolumeID); err != nil {
 				return commandOutcome{err: volumeMountError(err)}, nil
 			}
-			mount = &volumeMountTarget{req: terminal, owner: owner, id: id}
+			mount = &volumeMountTarget{req: terminal, owner: owner, id: terminal.VolumeID}
 		}
 	} else {
 		terminalSessionID = terminalSessionIDFromPayload(capability, payloadJSON)
@@ -543,7 +543,7 @@ func (s *RegistryService) pickSessionForNodeAndCapabilityWithOptions(nodeID stri
 	}
 
 	session := s.getSession(normalizedNodeID)
-	if session == nil || !session.isReady() || !session.hasCapability(capability) || (options.requiresVolume && !session.hasCapability(volumeLifecycleCapability)) {
+	if session == nil || !session.isReady() || !session.hasCapability(capability) || (options.requiresVolume && !session.hasCapability(volumeproto.CapabilityNormalized)) {
 		return nil, ErrNoCapabilityWorker
 	}
 
@@ -588,7 +588,7 @@ func (s *RegistryService) pickSessionForCapability(
 			continue
 		}
 		session := s.getSession(nodeID)
-		if session == nil || !session.isReady() || !session.hasCapability(capability) || (options.requiresVolume && !session.hasCapability(volumeLifecycleCapability)) {
+		if session == nil || !session.isReady() || !session.hasCapability(capability) || (options.requiresVolume && !session.hasCapability(volumeproto.CapabilityNormalized)) {
 			continue
 		}
 		hasSession = true

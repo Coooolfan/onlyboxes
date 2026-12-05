@@ -22,35 +22,7 @@ type BeginPersistentVolumeDeletionParams struct {
 }
 
 func (q *Queries) BeginPersistentVolumeDeletion(ctx context.Context, arg BeginPersistentVolumeDeletionParams) error {
-	_, err := q.db.ExecContext(ctx, beginPersistentVolumeDeletion,
-		arg.UpdatedAtUnixMs,
-		arg.OwnerID,
-		arg.VolumeID,
-	)
-	return err
-}
-
-const beginPersistentVolumeOperation = `-- name: BeginPersistentVolumeOperation :exec
-UPDATE persistent_volumes SET operation_node = ?, operation_until_unix_ms = ?, updated_at_unix_ms = ?
-WHERE owner_id = ? AND volume_id = ?
-`
-
-type BeginPersistentVolumeOperationParams struct {
-	OperationNode        string `json:"operation_node"`
-	OperationUntilUnixMs int64  `json:"operation_until_unix_ms"`
-	UpdatedAtUnixMs      int64  `json:"updated_at_unix_ms"`
-	OwnerID              string `json:"owner_id"`
-	VolumeID             string `json:"volume_id"`
-}
-
-func (q *Queries) BeginPersistentVolumeOperation(ctx context.Context, arg BeginPersistentVolumeOperationParams) error {
-	_, err := q.db.ExecContext(ctx, beginPersistentVolumeOperation,
-		arg.OperationNode,
-		arg.OperationUntilUnixMs,
-		arg.UpdatedAtUnixMs,
-		arg.OwnerID,
-		arg.VolumeID,
-	)
+	_, err := q.db.ExecContext(ctx, beginPersistentVolumeDeletion, arg.UpdatedAtUnixMs, arg.OwnerID, arg.VolumeID)
 	return err
 }
 
@@ -308,32 +280,6 @@ func (q *Queries) ListPersistentVolumes(ctx context.Context, arg ListPersistentV
 	return items, nil
 }
 
-const retryPersistentVolumeOperation = `-- name: RetryPersistentVolumeOperation :exec
-UPDATE persistent_volumes SET operation_until_unix_ms = ?, updated_at_unix_ms = ?, last_error = ?, operation_node = ?
-WHERE owner_id = ? AND volume_id = ?
-`
-
-type RetryPersistentVolumeOperationParams struct {
-	OperationUntilUnixMs int64  `json:"operation_until_unix_ms"`
-	UpdatedAtUnixMs      int64  `json:"updated_at_unix_ms"`
-	LastError            string `json:"last_error"`
-	OperationNode        string `json:"operation_node"`
-	OwnerID              string `json:"owner_id"`
-	VolumeID             string `json:"volume_id"`
-}
-
-func (q *Queries) RetryPersistentVolumeOperation(ctx context.Context, arg RetryPersistentVolumeOperationParams) error {
-	_, err := q.db.ExecContext(ctx, retryPersistentVolumeOperation,
-		arg.OperationUntilUnixMs,
-		arg.UpdatedAtUnixMs,
-		arg.LastError,
-		arg.OperationNode,
-		arg.OwnerID,
-		arg.VolumeID,
-	)
-	return err
-}
-
 const setPersistentVolumeMount = `-- name: SetPersistentVolumeMount :exec
 UPDATE persistent_volumes SET mount_node = ?, mount_session = ?
 WHERE owner_id = ? AND volume_id = ?
@@ -350,6 +296,33 @@ func (q *Queries) SetPersistentVolumeMount(ctx context.Context, arg SetPersisten
 	_, err := q.db.ExecContext(ctx, setPersistentVolumeMount,
 		arg.MountNode,
 		arg.MountSession,
+		arg.OwnerID,
+		arg.VolumeID,
+	)
+	return err
+}
+
+const updatePersistentVolumeOperation = `-- name: UpdatePersistentVolumeOperation :exec
+UPDATE persistent_volumes
+SET operation_node = ?, operation_until_unix_ms = ?, updated_at_unix_ms = ?, last_error = ?
+WHERE owner_id = ? AND volume_id = ?
+`
+
+type UpdatePersistentVolumeOperationParams struct {
+	OperationNode        string `json:"operation_node"`
+	OperationUntilUnixMs int64  `json:"operation_until_unix_ms"`
+	UpdatedAtUnixMs      int64  `json:"updated_at_unix_ms"`
+	LastError            string `json:"last_error"`
+	OwnerID              string `json:"owner_id"`
+	VolumeID             string `json:"volume_id"`
+}
+
+func (q *Queries) UpdatePersistentVolumeOperation(ctx context.Context, arg UpdatePersistentVolumeOperationParams) error {
+	_, err := q.db.ExecContext(ctx, updatePersistentVolumeOperation,
+		arg.OperationNode,
+		arg.OperationUntilUnixMs,
+		arg.UpdatedAtUnixMs,
+		arg.LastError,
 		arg.OwnerID,
 		arg.VolumeID,
 	)

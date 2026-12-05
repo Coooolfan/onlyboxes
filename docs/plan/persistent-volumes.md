@@ -8,11 +8,11 @@
 
 ## 决策
 
-### 首版由 Worker 管理本机挂载
+### 由 Worker 管理本机挂载
 
-首版以 `worker-docker` 和 S3 兼容后端为目标，优先验证阿里云 OSS。部署方提供对象存储和访问凭据，Onlyboxes 根据带账号作用域的卷 ID 完成派发和本机挂载。卷置备与删除使用独立流程。已格式化的卷在之后的挂载中复用同一个文件系统。
+部署方在 Console 配置 S3 兼容对象存储与访问凭据，Onlyboxes 根据带账号作用域的卷 ID 完成派发和本机挂载，同时支持 Linux 上的 `worker-docker` 与 `worker-boxlite`。卷置备与删除使用独立生命周期指令，已格式化的卷在后续会话挂载中直接复用同一个 `ext4` 文件系统。
 
-Worker 负责获取卷、同步和释放。获取成功后才能创建使用该卷的沙盒，释放完成后才能确认交接。外置组件如果承担这些操作，也需要提供可确认、可重试的同步结果。首版把存储实现封装在 Worker 内部，等出现独立运维或接入其他后端的需求时，再评估外置接口或 webhook。异步通知可以用于观察生命周期事件。
+Worker 负责获取卷、同步和释放：获取成功后才能创建使用该卷的沙盒，释放完成后才能确认交接。存储引擎统一收口于 `pkg/volume`（`worker-docker` 直接链接，`worker-boxlite` 在 Linux 构建时内嵌 `onlyboxes-volume` 辅助程序）。
 
 ### 存储链路
 
@@ -21,13 +21,13 @@ S3 兼容桶中的卷前缀
   ↔ nbdkit + s3backer
   ↔ 本机 Unix socket + Linux NBD 设备
   ↔ ext4 宿主机目录
-  ↔ Docker bind mount
+  ↔ 容器 bind mount / BoxLite VirtioFS
   ↔ 沙盒 /workspace
 ```
 
-Worker 以独立进程运行 nbdkit 和 s3backer，通过本机 Unix socket 把块设备接入 Linux 内核，Go 或 Rust 代码负责进程和挂载生命周期。卷漂移时，新节点重建自己的设备和挂载点。文件系统语义由 ext4 提供。NBD 模式直接提供块设备，s3backer 的 FUSE 模式则提供一个需要再挂载的磁盘映像文件。上游将 NBD 模式标为实验特性，首版用固定版本做集成验证。 [s3backer NBD 文档](https://github.com/archiecobbs/s3backer/blob/master/README_nbd.md) · [Fly.io 的 Sprites Block Device](https://fly.io/blog/sprites-block-device/)
+`pkg/volume` 以独立宿主守护进程运行 `nbdkit` 和 `s3backer`，通过本机 Unix socket 把块设备接入 Linux 内核并管理挂载生命周期。卷漂移时，新节点重建自己的设备和挂载点。文件系统语义由 `ext4` 提供。NBD 模式直接提供块设备，s3backer 的 FUSE 模式则提供一个需要再挂载的磁盘映像文件；实现固定使用上游 s3backer 提交做集成验证。 [s3backer NBD 文档](https://github.com/archiecobbs/s3backer/blob/master/README_nbd.md) · [Fly.io 的 Sprites Block Device](https://fly.io/blog/sprites-block-device/)
 
-以 **64 KiB 块、64 MiB 块缓存**作为首版验证基线，保留 ext4 日志。生产部署要求 Worker 与 OSS 同地域并使用 S3 兼容内网端点。S3 凭据由宿主机侧管理，传给沙盒的是卷目录。 [OSS 的 S3 兼容端点](https://www.alibabacloud.com/help/en/oss/developer-reference/use-aws-sdks-to-access-oss)
+以 **64 KiB 块、64 MiB 块缓存**作为配置，保留 ext4 日志。生产部署要求 Worker 与 OSS 同地域并使用 S3 兼容内网端点。S3 凭据由宿主机侧管理，传给沙盒的是已挂载的卷目录。 [OSS 的 S3 兼容端点](https://www.alibabacloud.com/help/en/oss/developer-reference/use-aws-sdks-to-access-oss)
 
 ### 挂载、同步与交接
 

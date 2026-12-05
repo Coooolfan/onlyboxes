@@ -1546,26 +1546,24 @@ impl TerminalBackend for BoxliteTerminalBackend {
             code: "volume_unavailable".into(),
             message: "persistent volume could not be acquired".into(),
         };
-        let attach = async {
-            let guard = crate::volume::LIFECYCLE.read().await;
-            let lease = crate::volume::attach(&self.cfg, &name, volume_key, deadline_unix_ms)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, "persistent volume attach failed");
-                    unavailable()
-                })?;
-            Ok::<_, TerminalOperationError>((guard, lease))
-        };
-        let (_guard, lease) = tokio::select! {
-            _ = shutdown.cancelled() => return Err(TerminalOperationError::ExecutionFailed(TERMINAL_MANAGER_CLOSED_MESSAGE.into())),
-            result = async {
-                match boxlite_runtime::remaining_until_deadline(deadline_unix_ms) {
-                    Some(remaining) => tokio::time::timeout(remaining, attach).await.map_err(|_| TerminalOperationError::DeadlineExceeded)?,
-                    None => attach.await,
-                }
-            } => result?,
-        };
-        boxlite_runtime::create_terminal_session_box(
+        let (_guard, lease) = boxlite_runtime::await_with_shutdown_and_deadline(
+            async {
+                let guard = crate::volume::LIFECYCLE.read().await;
+                let lease = crate::volume::attach(&self.cfg, &name, volume_key, deadline_unix_ms)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, "persistent volume attach failed");
+                        TerminalOperationError::from(unavailable())
+                    })?;
+                Ok((guard, lease))
+            },
+            &shutdown,
+            deadline_unix_ms,
+            || TerminalOperationError::ExecutionFailed(TERMINAL_MANAGER_CLOSED_MESSAGE.into()),
+            || TerminalOperationError::DeadlineExceeded,
+        )
+        .await?;
+        let created = boxlite_runtime::create_terminal_session_box(
             &self.cfg,
             &lease.box_name(),
             Some(&lease),
@@ -1573,7 +1571,13 @@ impl TerminalBackend for BoxliteTerminalBackend {
             deadline_unix_ms,
         )
         .await
-        .map_err(map_boxlite_terminal_error)
+        .map_err(map_boxlite_terminal_error);
+        if created.is_err() {
+            if let Err(error) = crate::volume::release(&lease.id).await {
+                tracing::warn!(%error, lease = %lease.id, "volume release pending");
+            }
+        }
+        created
     }
 
     async fn recover_session_box(
@@ -2674,21 +2678,22 @@ mod tests {
         crate::volume::manage(&operation, boxlite_runtime::now_unix_ms() + 300_000)
             .await
             .unwrap();
-        let state = tempfile::NamedTempFile::new().unwrap();
+        let state = build_export_temp_path();
+        let _state_guard = TempPathGuard::new(state.clone());
         let status = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "persistent_volume_survives_box_replacement",
                 "--ignored",
                 "--nocapture",
             ])
-            .env("BOXLITE_VOLUME_TEST_STATE", state.path())
+            .env("BOXLITE_VOLUME_TEST_STATE", &state)
             .env("BOXLITE_VOLUME_TEST_SCOPED_ID", &scoped)
             .status()
             .await
             .unwrap();
         assert!(status.success());
         let first: TerminalExecRunResult =
-            serde_json::from_slice(&std::fs::read(state.path()).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
         let manager = shared_terminal_session_manager(&cfg);
         let contender = manager
             .execute(request("", "true", &scoped))

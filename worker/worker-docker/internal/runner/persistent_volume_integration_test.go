@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"github.com/onlyboxes/onlyboxes/pkg/volume"
 )
 
@@ -22,16 +23,16 @@ func TestPersistentVolumeHandoff(t *testing.T) {
 	sum := sha256.Sum256([]byte(id))
 	key := hex.EncodeToString(sum[:])
 
+	setVolumeConfig(volume.Config{Dir: os.Getenv("ONLYBOXES_TEST_VOLUME_CONFIG_DIR")})
+	defer clearVolumeConfig()
 	cfg := terminalSessionManagerConfig{LeaseMinSec: 1, LeaseDefaultSec: 15, LeaseMaxSec: 120, DockerImage: defaultTerminalExecDockerImage}
 	first := newTerminalSessionManager(cfg)
-	first.setVolumeConfigDir(os.Getenv("ONLYBOXES_TEST_VOLUME_CONFIG_DIR"))
 	defer first.Close()
 	second := newTerminalSessionManager(cfg)
-	second.setVolumeConfigDir(os.Getenv("ONLYBOXES_TEST_VOLUME_CONFIG_DIR"))
 	defer second.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	req := terminalExecRequest{SessionID: "handoff-first-" + id, VolumeKey: key, CreateIfMissing: true, Command: "printf persisted > .handoff && chmod 640 .handoff && ln -sf .handoff .handoff-link"}
+	req := terminalExecRequest{SessionID: "handoff-first-" + id, Mount: volumeproto.Mount{VolumeKey: key}, CreateIfMissing: true, Command: "printf persisted > .handoff && chmod 640 .handoff && ln -sf .handoff .handoff-link"}
 	result, err := first.Execute(ctx, req)
 	if err != nil || !result.Created || result.ExitCode != 0 {
 		t.Fatalf("create: %+v %v", result, err)

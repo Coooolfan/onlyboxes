@@ -80,11 +80,9 @@ async fn run_session_with_builder(
         tokio::time::timeout(cfg.call_timeout, crate::volume::configure(settings))
             .await
             .map_err(|_| RunnerError::VolumeConfiguration("install settings timed out".to_owned()))?
-            .map_err(|err| {
-                RunnerError::VolumeConfiguration(format!("install settings: {err:#}"))
-            })?;
+            .map_err(|err| RunnerError::VolumeConfiguration(format!("install settings: {err}")))?;
     } else {
-        crate::volume::set_config_dir("");
+        crate::volume::clear_config();
     }
 
     let recovery_results = tokio::select! {

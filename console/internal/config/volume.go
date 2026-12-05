@@ -5,33 +5,30 @@ import (
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/api/volumeproto"
+	"google.golang.org/protobuf/proto"
 )
 
-type volumeConfig struct {
-	endpoint, bucket, ak, sk, size, region, prefix string
-}
-
-func loadVolumeConfig(src source) volumeConfig {
+func loadVolumeConfig(src source) *registryv1.PersistentVolumeConfig {
 	get := func(name string) string { return strings.TrimSpace(src.get("CONSOLE_VOLUME_" + name)) }
-	return volumeConfig{
-		endpoint: get("ENDPOINT"), bucket: get("BUCKET_NAME"), ak: get("AK"),
-		sk: get("SK"), size: get("SIZE"), region: get("REGION"), prefix: get("PREFIX"),
+	cfg := &registryv1.PersistentVolumeConfig{
+		Endpoint:        get("ENDPOINT"),
+		Bucket:          get("BUCKET_NAME"),
+		AccessKeyId:     get("AK"),
+		SecretAccessKey: get("SK"),
+		Size:            get("SIZE"),
+		Region:          get("REGION"),
+		Prefix:          get("PREFIX"),
 	}
+	if proto.Equal(cfg, &registryv1.PersistentVolumeConfig{}) {
+		return nil
+	}
+	return cfg
 }
 
 // PersistentVolumeConfig returns nil when deployment-level volume storage is disabled.
 func (c Config) PersistentVolumeConfig() (*registryv1.PersistentVolumeConfig, error) {
-	v := c.volume
-	if v == (volumeConfig{}) {
+	if c.volume == nil {
 		return nil, nil
 	}
-	return volumeproto.NormalizeConfig(&registryv1.PersistentVolumeConfig{
-		Endpoint:        v.endpoint,
-		Bucket:          v.bucket,
-		AccessKeyId:     v.ak,
-		SecretAccessKey: v.sk,
-		Size:            v.size,
-		Region:          v.region,
-		Prefix:          v.prefix,
-	})
+	return volumeproto.NormalizeConfig(c.volume)
 }

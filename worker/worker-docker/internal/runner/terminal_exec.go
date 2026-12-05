@@ -10,12 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/onlyboxes/onlyboxes/api/volumeproto"
-	"github.com/onlyboxes/onlyboxes/pkg/volume"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
 )
 
@@ -50,16 +48,13 @@ const (
 	terminalExecCodeInvalidPayload          = "invalid_payload"
 )
 
-type terminalExecPayload struct {
+type terminalExecRequest struct {
+	volumeproto.Mount
 	Command         string `json:"command"`
 	SessionID       string `json:"session_id,omitempty"`
-	VolumeKey       string `json:"volume_key,omitempty"`
-	VolumeBackend   string `json:"volume_backend,omitempty"`
 	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 }
-
-type terminalExecRequest = terminalExecPayload
 
 type terminalExecRunResult struct {
 	SessionID          string `json:"session_id"`
@@ -110,7 +105,6 @@ func newTerminalExecError(code string, message string) *terminalExecError {
 
 type terminalSession struct {
 	volumeKey, volumeLease string
-	volumeConfigDir        string
 	cleanupMu              sync.Mutex
 	sessionID              string
 	containerName          string
@@ -159,7 +153,6 @@ type terminalSessionManagerConfig struct {
 
 type terminalSessionManager struct {
 	workerID        string
-	volumeConfigDir atomic.Pointer[string]
 	mu              sync.Mutex
 	sessions        map[string]*terminalSession
 	retiringVolumes map[string]*terminalSession
@@ -330,10 +323,9 @@ func (m *terminalSessionManager) Execute(ctx context.Context, req terminalExecRe
 		return terminalExecRunResult{}, err
 	}
 
-	volumeDir := m.getVolumeConfigDir()
 	if req.VolumeBackend != "" {
-		if err := volume.VerifyBackend(volumeDir, req.VolumeBackend); err != nil {
-			logging.Warnf("volume backend verification failed: %v", err)
+		if cfg := getVolumeConfig(); cfg.Dir == "" || cfg.Backend != req.VolumeBackend {
+			logging.Warnf("volume backend verification failed: configured=%q requested=%q", cfg.Backend, req.VolumeBackend)
 			return terminalExecRunResult{}, newTerminalExecError(volumeproto.CodeUnavailable, "persistent storage is unavailable")
 		}
 	}
@@ -344,9 +336,6 @@ func (m *terminalSessionManager) Execute(ctx context.Context, req terminalExecRe
 		return terminalExecRunResult{}, err
 	}
 
-	if created {
-		session.volumeConfigDir = volumeDir
-	}
 	if err := m.awaitSessionReady(ctx, session, created); err != nil {
 		return terminalExecRunResult{}, err
 	}
@@ -436,6 +425,20 @@ func (m *terminalSessionManager) resolveLeaseDuration(leaseTTLSec *int) (time.Du
 
 func (m *terminalSessionManager) createAndStartContainer(ctx context.Context, session *terminalSession) (string, error) {
 	containerName := session.containerName
+	var volumeArgs []string
+	if session.volumeKey != "" {
+		path, err := m.acquireVolume(ctx, session)
+		if err != nil {
+			logging.Warnf("volume acquisition failed: key=%s err=%v", session.volumeKey, err)
+			return "", newTerminalExecError(volumeproto.CodeUnavailable, "persistent volume could not be acquired")
+		}
+		volumeArgs = []string{
+			"--label", volumeKeyLabel + "=" + session.volumeKey,
+			"--label", volumeLeaseLabel + "=" + session.volumeLease,
+			"--mount", "type=bind,source=" + path + ",target=/workspace",
+			"--workdir", "/workspace",
+		}
+	}
 	args := terminalExecDockerCreateArgsWithNetwork(
 		containerName,
 		m.dockerImage,
@@ -443,21 +446,8 @@ func (m *terminalSessionManager) createAndStartContainer(ctx context.Context, se
 		m.cpuLimit,
 		m.pidsLimit,
 		m.dockerNetwork,
+		volumeArgs...,
 	)
-	if session.volumeKey != "" {
-		path, err := m.acquireVolume(ctx, session)
-		if err != nil {
-			logging.Warnf("volume acquisition failed: key=%s err=%v", session.volumeKey, err)
-			return "", newTerminalExecError(volumeproto.CodeUnavailable, "persistent volume could not be acquired")
-		}
-		args = append([]string{
-			"create",
-			"--label", volumeKeyLabel + "=" + session.volumeKey,
-			"--label", volumeLeaseLabel + "=" + session.volumeLease,
-			"--mount", "type=bind,source=" + path + ",target=/workspace",
-			"--workdir", "/workspace",
-		}, args[1:]...)
-	}
 	createResult := runDockerCommand(ctx, args...)
 	if createResult.Err != nil {
 		return "", fmt.Errorf("docker create failed: %w", createResult.Err)
@@ -996,7 +986,7 @@ func terminalExecDockerCreateArgs(containerName string, dockerImage string, memo
 	return terminalExecDockerCreateArgsWithNetwork(containerName, dockerImage, memoryLimit, cpuLimit, pidsLimit, "")
 }
 
-func terminalExecDockerCreateArgsWithNetwork(containerName string, dockerImage string, memoryLimit string, cpuLimit string, pidsLimit int, dockerNetwork string) []string {
+func terminalExecDockerCreateArgsWithNetwork(containerName string, dockerImage string, memoryLimit string, cpuLimit string, pidsLimit int, dockerNetwork string, extraFlags ...string) []string {
 	sessionHash := strings.TrimPrefix(strings.TrimSpace(containerName), terminalExecContainerPrefix)
 	args := []string{
 		"create",
@@ -1013,6 +1003,7 @@ func terminalExecDockerCreateArgsWithNetwork(containerName string, dockerImage s
 	if network := strings.TrimSpace(dockerNetwork); network != "" {
 		args = append(args, "--network", network)
 	}
+	args = append(args, extraFlags...)
 	return append(args,
 		dockerImage,
 		"sh",

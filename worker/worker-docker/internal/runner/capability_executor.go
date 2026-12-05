@@ -14,8 +14,6 @@ import (
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
 )
 
-const volumeLifecycleCapabilityName = "volumelifecycle"
-
 func buildCommandResult(dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
 	return buildCommandResultWithContext(context.Background(), dispatch)
 }
@@ -52,7 +50,7 @@ func buildCommandResultWithContext(baseCtx context.Context, dispatch *registryv1
 		return buildTerminalLeaseRenewCommandResult(baseCtx, commandID, dispatch)
 	case terminalResourceCapabilityName:
 		return buildTerminalResourceCommandResult(baseCtx, commandID, dispatch)
-	case volumeLifecycleCapabilityName:
+	case volumeproto.CapabilityNormalized:
 		return buildVolumeLifecycleCommandResult(baseCtx, commandID, dispatch)
 	default:
 		return commandErrorResult(commandID, "unsupported_capability", fmt.Sprintf("capability %q is not supported", dispatch.GetCapability()))
@@ -76,7 +74,7 @@ func buildVolumeLifecycleCommandResult(baseCtx context.Context, commandID string
 	}
 	commandCtx, cancel := withDispatchDeadline(baseCtx, dispatch)
 	defer cancel()
-	result, err := runVolumeLifecycle(commandCtx, req)
+	result, err := volume.Manage(commandCtx, getVolumeConfig().Dir, req)
 	if errors.Is(err, volume.ErrInUse) {
 		return commandErrorResult(commandID, volumeproto.CodeInUse, "volume is in use")
 	}
@@ -207,7 +205,7 @@ func buildTerminalExecCommandResult(baseCtx context.Context, commandID string, d
 		return commandErrorResult(commandID, terminalExecCodeInvalidPayload, "terminalExec payload is required")
 	}
 
-	decoded := terminalExecPayload{}
+	decoded := terminalExecRequest{}
 	if err := json.Unmarshal(payload, &decoded); err != nil {
 		return commandErrorResult(commandID, terminalExecCodeInvalidPayload, "payload_json is not valid terminalExec payload")
 	}
@@ -330,8 +328,4 @@ func runTerminalLeaseRenewUnavailable(context.Context, terminalLeaseRenewPayload
 
 func runTerminalResourceUnavailable(context.Context, terminalResourceRequest) (terminalResourceRunResult, error) {
 	return terminalResourceRunResult{}, newTerminalExecError("execution_failed", terminalExecNotReadyMessage)
-}
-
-func runVolumeLifecycleUnavailable(context.Context, volumeproto.LifecycleRequest) (volumeproto.LifecycleResult, error) {
-	return volumeproto.LifecycleResult{}, errors.New("volume executor is unavailable")
 }

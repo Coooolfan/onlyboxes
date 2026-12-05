@@ -48,7 +48,7 @@ func ValidateHost() error {
 	return nil
 }
 
-func Serve(key, id string) error {
+func serve(key, id string) error {
 	l, err := readLease(key)
 	if err != nil {
 		return err
@@ -103,7 +103,7 @@ func Serve(key, id string) error {
 	}
 }
 
-func (s *storage) nbdSocket() string { return filepath.Join(Root, "control", s.ID+".nbd") }
+func (s *storage) nbdSocket() string { return filepath.Join(root, "control", s.ID+".nbd") }
 
 func (s *storage) startServer(mode string) error {
 	cfg, err := readConfig(s.Config)
@@ -154,7 +154,7 @@ func (s *storage) startServer(mode string) error {
 var deviceName = regexp.MustCompile(`^nbd[0-9]+$`)
 
 func (s *storage) reserveDevice() error {
-	if err := os.MkdirAll(filepath.Join(Root, "devices"), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "devices"), 0700); err != nil {
 		return err
 	}
 	names, err := filepath.Glob("/dev/nbd*")
@@ -166,7 +166,7 @@ func (s *storage) reserveDevice() error {
 		if !deviceName.MatchString(name) {
 			continue
 		}
-		lock, err := os.OpenFile(filepath.Join(Root, "devices", name), os.O_CREATE|os.O_RDWR, 0600)
+		lock, err := os.OpenFile(filepath.Join(root, "devices", name), os.O_CREATE|os.O_RDWR, 0600)
 		if err != nil {
 			return err
 		}
@@ -230,15 +230,15 @@ func (s *storage) attach(mode string) (int64, error) {
 			newFilesystem = true
 		}
 	}
-	if err := os.Mkdir(s.Mount(), 0700); err != nil {
+	if err := os.Mkdir(s.Mount, 0700); err != nil {
 		return 0, err
 	}
-	if err := unix.Mount(s.device, s.Mount(), "ext4", unix.MS_NODEV|unix.MS_NOSUID, ""); err != nil {
+	if err := unix.Mount(s.device, s.Mount, "ext4", unix.MS_NODEV|unix.MS_NOSUID, ""); err != nil {
 		return 0, err
 	}
 	s.mounted = true
 	if newFilesystem {
-		if err := os.Chmod(s.Mount(), os.ModeSticky|0777); err != nil {
+		if err := os.Chmod(s.Mount, os.ModeSticky|0777); err != nil {
 			return 0, err
 		}
 	}
@@ -264,7 +264,7 @@ func (s *storage) verify() error {
 	if err := unix.Stat(s.device, &source); err != nil {
 		return err
 	}
-	if err := unix.Stat(s.Mount(), &target); err != nil {
+	if err := unix.Stat(s.Mount, &target); err != nil {
 		return err
 	}
 	if source.Rdev != target.Dev {
@@ -283,7 +283,7 @@ func (s *storage) release() error {
 		if err := s.verify(); err != nil {
 			return err
 		}
-		f, err := os.Open(s.Mount())
+		f, err := os.Open(s.Mount)
 		if err != nil {
 			return err
 		}
@@ -292,7 +292,7 @@ func (s *storage) release() error {
 		if err != nil {
 			return err
 		}
-		if err = unix.Unmount(s.Mount(), 0); err != nil {
+		if err = unix.Unmount(s.Mount, 0); err != nil {
 			return err
 		}
 		s.mounted = false
@@ -324,7 +324,7 @@ func (s *storage) release() error {
 		s.lock.Close()
 		s.lock = nil
 	}
-	if err := os.Remove(s.Mount()); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(s.Mount); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	if err := os.Remove(s.nbdSocket()); err != nil && !os.IsNotExist(err) {

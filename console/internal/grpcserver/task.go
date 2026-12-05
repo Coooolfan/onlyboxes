@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -113,7 +114,7 @@ func (s *RegistryService) SubmitTask(ctx context.Context, req SubmitTaskRequest)
 	if capability == "" {
 		return SubmitTaskResult{}, status.Error(codes.InvalidArgument, "capability is required")
 	}
-	if capability == taskCapabilityTerminalProxy || capability == taskCapabilityTerminalLeaseRenew || capability == volumeLifecycleCapability {
+	if capability == taskCapabilityTerminalProxy || capability == taskCapabilityTerminalLeaseRenew || capability == volumeproto.CapabilityNormalized {
 		return SubmitTaskResult{}, status.Error(codes.PermissionDenied, "capability is internal")
 	}
 	ownerID := normalizeTaskOwnerID(req.OwnerID)

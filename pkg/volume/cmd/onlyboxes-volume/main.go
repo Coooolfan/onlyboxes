@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"time"
@@ -15,6 +16,12 @@ import (
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"github.com/onlyboxes/onlyboxes/pkg/volume"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	exitCodeInUse       = 10
+	exitCodeNoNBDDevice = 11
 )
 
 func contextWithDeadlineMS(raw string) (context.Context, context.CancelFunc, error) {
@@ -36,35 +43,19 @@ func run(args []string) error {
 		return volume.ValidateHost()
 
 	case len(args) == 1 && args[0] == "install-config":
-		var payload struct {
-			Endpoint        string `json:"endpoint"`
-			Bucket          string `json:"bucket"`
-			AccessKeyID     string `json:"access_key_id"`
-			SecretAccessKey string `json:"secret_access_key"`
-			Size            string `json:"size"`
-			Region          string `json:"region"`
-			Prefix          string `json:"prefix"`
-		}
-		if err := json.NewDecoder(os.Stdin).Decode(&payload); err != nil {
-			return err
-		}
-		dir, err := volume.InstallConfig(&registryv1.PersistentVolumeConfig{
-			Endpoint:        payload.Endpoint,
-			Bucket:          payload.Bucket,
-			AccessKeyId:     payload.AccessKeyID,
-			SecretAccessKey: payload.SecretAccessKey,
-			Size:            payload.Size,
-			Region:          payload.Region,
-			Prefix:          payload.Prefix,
-		})
+		raw, err := io.ReadAll(os.Stdin)
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprint(os.Stdout, dir)
-		return err
-
-	case len(args) == 3 && args[0] == "verify-backend":
-		return volume.VerifyBackend(args[1], args[2])
+		var cfg registryv1.PersistentVolumeConfig
+		if err := proto.Unmarshal(raw, &cfg); err != nil {
+			return err
+		}
+		installed, err := volume.InstallConfig(&cfg)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(installed)
 
 	case len(args) == 3 && args[0] == "manage":
 		ctx, cancel, err := contextWithDeadlineMS(args[2])
@@ -90,11 +81,6 @@ func run(args []string) error {
 		defer cancel()
 		lease, err := volume.Attach(ctx, args[1], args[2], args[3], args[4])
 		if err != nil {
-			if lease.ID != "" {
-				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Minute)
-				defer cleanupCancel()
-				err = errors.Join(err, volume.Release(cleanupCtx, lease.ID))
-			}
 			return err
 		}
 		return json.NewEncoder(os.Stdout).Encode(lease)
@@ -138,9 +124,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		switch {
 		case errors.Is(err, volume.ErrInUse):
-			os.Exit(volume.ExitCodeInUse)
+			os.Exit(exitCodeInUse)
 		case errors.Is(err, volume.ErrNoNBDDevice):
-			os.Exit(volume.ExitCodeNoNBDDevice)
+			os.Exit(exitCodeNoNBDDevice)
 		default:
 			os.Exit(1)
 		}

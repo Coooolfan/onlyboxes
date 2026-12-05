@@ -184,13 +184,16 @@ func TestVolumeIdentityIsScopedIndependentlyOfSession(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var payload terminalExecScopedPayload
+		var payload TerminalExecPayload
 		if err := json.Unmarshal(input, &payload); err != nil {
 			t.Fatal(err)
 		}
-		if payload.VolumeID != "obx:"+owner+":v" || payload.SessionID != "obx:"+owner+":s" {
+		if payload.VolumeID != "v" || payload.SessionID != "obx:"+owner+":s" {
 			t.Fatalf("incorrect identity: %+v", payload)
 		}
+	}
+	if volumeKey("alice", "v") == volumeKey("bob", "v") {
+		t.Fatal("volume key did not isolate owners")
 	}
 	if _, err := svc.scopeTaskInputByOwner(taskCapabilityTerminalExec, "alice", []byte(`{"session_id":"s","volume_id":"../v"}`)); err == nil {
 		t.Fatal("invalid volume accepted")
