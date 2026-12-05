@@ -79,6 +79,13 @@ pub(crate) fn clear_config() {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_test_config_dir(dir: impl Into<String>) {
+    if let Ok(mut guard) = CONFIG.write() {
+        guard.dir = dir.into();
+    }
+}
+
 fn installed_config() -> InstalledConfig {
     CONFIG.read().map(|guard| guard.clone()).unwrap_or_default()
 }

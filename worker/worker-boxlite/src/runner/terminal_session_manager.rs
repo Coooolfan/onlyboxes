@@ -2966,7 +2966,9 @@ mod tests {
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .try_init();
         let cfg = Config::load();
-        crate::volume::set_config_dir(std::env::var("ONLYBOXES_TEST_VOLUME_CONFIG_DIR").unwrap());
+        crate::volume::set_test_config_dir(
+            std::env::var("ONLYBOXES_TEST_VOLUME_CONFIG_DIR").unwrap(),
+        );
         let request = |session: &str, command: &str, scoped: &str| {
             let mut req = exec_req(session, command, true);
             if !scoped.is_empty() {
