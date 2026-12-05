@@ -1,17 +1,16 @@
+//go:build linux && (amd64 || arm64)
+
 package volume
 
 import (
 	"context"
 	"crypto/md5"
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"golang.org/x/sys/unix"
 )
 
@@ -31,57 +31,53 @@ type volumeStore struct {
 	client *s3.Client
 }
 
-func openVolumeStore(config string) (volumeStore, error) {
-	cfg, err := readConfig(config)
+func openVolumeStore(configDir string) (volumeStore, error) {
+	cfg, err := readConfig(configDir)
 	if err != nil {
 		return volumeStore{}, err
 	}
-	u, err := url.Parse(cfg.Endpoint)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" || !strings.HasSuffix(cfg.Endpoint, "/") {
-		return volumeStore{}, errors.New("invalid volume endpoint")
-	}
-	if cfg.Bucket == "" || strings.ContainsAny(cfg.Bucket, "/\\") {
-		return volumeStore{}, errors.New("invalid volume bucket")
-	}
-	virtualHost := cfg.Region != ""
-	region := cfg.Region
+	virtualHost := cfg.GetRegion() != ""
+	region := cfg.GetRegion()
 	if region == "" {
 		region = "us-east-1"
 	}
-	backend := strings.Join([]string{cfg.Endpoint, cfg.Bucket, strconv.FormatBool(virtualHost), cfg.Prefix}, "\x00")
-	id := fmt.Sprintf("%x", sha256.Sum256([]byte(backend)))
 	client := s3.New(s3.Options{
 		Region:       region,
-		BaseEndpoint: aws.String(cfg.Endpoint),
-		Credentials:  credentials.NewStaticCredentialsProvider(cfg.AccessKeyID, cfg.SecretAccessKey, ""),
+		BaseEndpoint: aws.String(cfg.GetEndpoint()),
+		Credentials:  credentials.NewStaticCredentialsProvider(cfg.GetAccessKeyId(), cfg.GetSecretAccessKey(), ""),
 		UsePathStyle: !virtualHost,
 	})
-	return volumeStore{id: id, bucket: cfg.Bucket, prefix: cfg.Prefix, client: client}, nil
+	return volumeStore{
+		id:     volumeproto.BackendID(cfg),
+		bucket: cfg.GetBucket(),
+		prefix: cfg.GetPrefix(),
+		client: client,
+	}, nil
 }
 
-func VerifyBackend(config, want string) error {
+func VerifyBackend(configDir, want string) error {
 	if want == "" {
 		return nil
 	}
-	store, err := openVolumeStore(config)
+	cfg, err := readConfig(configDir)
 	if err != nil {
 		return err
 	}
-	if store.id != want {
+	if volumeproto.BackendID(cfg) != want {
 		return errors.New("volume storage configuration differs from the registered backend")
 	}
 	return nil
 }
 
-func Manage(ctx context.Context, config string, req LifecycleRequest) (LifecycleResult, error) {
-	var result LifecycleResult
-	if !Supported() || !filepath.IsAbs(config) || !keyPattern.MatchString(req.Key) {
+func Manage(ctx context.Context, configDir string, req volumeproto.LifecycleRequest) (volumeproto.LifecycleResult, error) {
+	var result volumeproto.LifecycleResult
+	if !filepath.IsAbs(configDir) || !volumeproto.IsValidKey(req.Key) {
 		return result, errors.New("invalid volume configuration or key")
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	store, err := openVolumeStore(config)
+	store, err := openVolumeStore(configDir)
 	if err != nil {
 		return result, err
 	}
@@ -91,16 +87,16 @@ func Manage(ctx context.Context, config string, req LifecycleRequest) (Lifecycle
 	if req.NotBeforeUnixMS > time.Now().UnixMilli() {
 		return result, ErrInUse
 	}
-	if req.Operation == "check" {
+	if req.Operation == volumeproto.OpCheck {
 		return result, store.checkIdle(ctx, req.Key)
 	}
 
 	// A previous invocation can still be finishing on this host after a lost
 	// connection. Hold the local lock through synchronization or object cleanup.
-	if err := os.MkdirAll(filepath.Join(root, "operations"), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Join(Root, "operations"), 0700); err != nil {
 		return result, err
 	}
-	lock, err := os.OpenFile(filepath.Join(root, "operations", req.Key[:2]), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := os.OpenFile(filepath.Join(Root, "operations", req.Key[:2]), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return result, err
 	}
@@ -115,7 +111,7 @@ func Manage(ctx context.Context, config string, req LifecycleRequest) (Lifecycle
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if req.Operation == "create" {
+	if req.Operation == volumeproto.OpCreate {
 		l, err := readLease(req.Key)
 		if err == nil && l.Worker == "" && l.Session == "" {
 			if err := Release(ctx, l.ID); err != nil {
@@ -127,9 +123,9 @@ func Manage(ctx context.Context, config string, req LifecycleRequest) (Lifecycle
 		return result, err
 	}
 	switch req.Operation {
-	case "create":
+	case volumeproto.OpCreate:
 		page, err := store.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket: aws.String(store.bucket), Prefix: aws.String(volumeObjectPrefix(store.prefix, req.Key)), MaxKeys: aws.Int32(1),
+			Bucket: aws.String(store.bucket), Prefix: aws.String(volumeproto.ObjectPrefix(store.prefix, req.Key)), MaxKeys: aws.Int32(1),
 		})
 		if err != nil {
 			return result, err
@@ -138,17 +134,17 @@ func Manage(ctx context.Context, config string, req LifecycleRequest) (Lifecycle
 		if len(page.Contents) > 0 {
 			mode = "adopt"
 		}
-		size, err := provision(ctx, req.Key, config, mode)
-		return LifecycleResult{SizeBytes: size, Backend: store.id}, err
-	case "delete":
+		size, err := provision(ctx, req.Key, configDir, mode)
+		return volumeproto.LifecycleResult{SizeBytes: size, Backend: store.id}, err
+	case volumeproto.OpDelete:
 		return result, store.delete(ctx, req.Key)
 	default:
 		return result, errors.New("invalid volume operation")
 	}
 }
 
-func provision(ctx context.Context, key, config, mode string) (size int64, err error) {
-	l, err := start(ctx, key, config, "", "", mode)
+func provision(ctx context.Context, key, configDir, mode string) (size int64, err error) {
+	l, reply, err := start(ctx, key, configDir, "", "", mode)
 	if l.ID != "" {
 		defer func() {
 			cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -159,11 +155,10 @@ func provision(ctx context.Context, key, config, mode string) (size int64, err e
 	if err != nil {
 		return 0, err
 	}
-	b, err := os.ReadFile(filepath.Join(l.dir(), "size"))
-	if err != nil {
-		return 0, err
+	if reply.SizeBytes <= 0 {
+		return 0, errors.New("missing provisioned volume size")
 	}
-	return strconv.ParseInt(string(b), 10, 64)
+	return reply.SizeBytes, nil
 }
 
 func (s volumeStore) checkIdle(ctx context.Context, key string) error {
@@ -174,7 +169,7 @@ func (s volumeStore) checkIdle(ctx context.Context, key string) error {
 	case !os.IsNotExist(err):
 		return err
 	}
-	token := volumeObjectPrefix(s.prefix, key) + "s3backer-mounted"
+	token := volumeproto.ObjectPrefix(s.prefix, key) + "s3backer-mounted"
 	page, err := s.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 		Bucket: aws.String(s.bucket), Prefix: aws.String(token), MaxKeys: aws.Int32(1),
 	})
@@ -190,7 +185,7 @@ func (s volumeStore) checkIdle(ctx context.Context, key string) error {
 }
 
 func (s volumeStore) delete(ctx context.Context, key string) error {
-	prefix := volumeObjectPrefix(s.prefix, key)
+	prefix := volumeproto.ObjectPrefix(s.prefix, key)
 	// Re-list the first page after each batch. Some providers tie continuation
 	// tokens to the objects being removed.
 	for {

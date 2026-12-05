@@ -14,7 +14,7 @@ SELECT count(*) FROM persistent_volumes WHERE owner_id = ?;
 
 -- name: BeginPersistentVolumeDeletion :exec
 UPDATE persistent_volumes
-SET status = 'deleting', operation_node = ?, updated_at_unix_ms = ?
+SET status = 'deleting', operation_node = '', updated_at_unix_ms = ?
 WHERE owner_id = ? AND volume_id = ?;
 
 -- name: ListPendingVolumeOperations :many

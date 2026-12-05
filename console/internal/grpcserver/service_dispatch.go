@@ -12,6 +12,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -130,7 +131,7 @@ func (s *RegistryService) dispatchCommand(
 	}
 	defer cancel()
 
-	var mount *terminalExecScopedPayload
+	var mount *volumeMountTarget
 	var terminalSessionID string
 	if capability == taskCapabilityTerminalExec {
 		var terminal terminalExecScopedPayload
@@ -139,7 +140,14 @@ func (s *RegistryService) dispatchCommand(
 		}
 		terminalSessionID = strings.TrimSpace(terminal.SessionID)
 		if terminal.VolumeID != "" {
-			mount = &terminal
+			owner, id, ok := parseScopedTerminalSessionID(terminal.VolumeID)
+			if !ok || owner != options.ownerID {
+				return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid volume scope")
+			}
+			if _, err := s.getReadyVolume(commandCtx, owner, id); err != nil {
+				return commandOutcome{err: volumeMountError(err)}, nil
+			}
+			mount = &volumeMountTarget{req: terminal, owner: owner, id: id}
 		}
 	} else {
 		terminalSessionID = terminalSessionIDFromPayload(capability, payloadJSON)
@@ -154,20 +162,11 @@ func (s *RegistryService) dispatchCommand(
 
 	attemptedNodeIDs := make(map[string]struct{}, maxAttempts)
 	pickOptions := sessionPickOptions{
+		requiresVolume:        mount != nil,
 		terminalSessionIntent: options.terminalSessionIntent,
 		excludedNodeIDs:       attemptedNodeIDs,
 		taskID:                options.taskID,
 		targetNodeID:          options.targetNodeID,
-	}
-	if mount != nil {
-		pickOptions.requiresVolume = true
-		owner, id, ok := parseScopedTerminalSessionID(mount.VolumeID)
-		if !ok || owner != options.ownerID {
-			return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid volume scope")
-		}
-		if _, err := s.getReadyVolume(commandCtx, owner, id); err != nil {
-			return commandOutcome{err: volumeMountError(err)}, nil
-		}
 	}
 	var lastCapacityOutcome *commandOutcome
 
@@ -249,7 +248,7 @@ func (s *RegistryService) dispatchCommandAttempt(
 	commandCtx context.Context,
 	capability string,
 	payloadJSON []byte,
-	mount *terminalExecScopedPayload,
+	mount *volumeMountTarget,
 	terminalSessionID string,
 	session *activeSession,
 	terminalRouteReservationID uint64,
@@ -388,7 +387,7 @@ func (s *RegistryService) dispatchCommandAttempt(
 		// attachment may also still be unwinding on the worker.
 		mountSettled = !outcome.completedAt.IsZero() && (outcome.err == nil ||
 			isSessionCapacityCommandError(outcome.err) || isSessionNotFoundCommandError(outcome.err) ||
-			isCommandErrorCode(outcome.err, "volume_unavailable") || isCommandErrorCode(outcome.err, "invalid_payload"))
+			isCommandErrorCode(outcome.err, volumeproto.CodeUnavailable) || isCommandErrorCode(outcome.err, "invalid_payload"))
 		if outcome.err == nil && terminalSessionID != "" {
 			if capability == taskCapabilityTerminalExec || capability == taskCapabilityTerminalLeaseRenew {
 				if err := commitTerminalRoute(outcome.payloadJSON); err != nil {
@@ -410,7 +409,7 @@ func (s *RegistryService) dispatchCommandAttempt(
 			} else if err := s.clearTerminalSessionRoute(terminalSessionID, session.nodeID); err != nil {
 				return dispatchAttemptResult{}, status.Errorf(codes.Internal, "delete terminal session route: %v", err)
 			}
-		case isCommandErrorCode(outcome.err, "volume_unavailable") && terminalRouteReservationID != 0:
+		case isCommandErrorCode(outcome.err, volumeproto.CodeUnavailable) && terminalRouteReservationID != 0:
 			rollbackTerminalRouteReservation()
 		case isSessionCapacityCommandError(outcome.err):
 			releaseResult := rollbackTerminalRouteReservation()

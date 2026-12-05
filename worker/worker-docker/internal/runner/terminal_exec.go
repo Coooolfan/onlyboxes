@@ -14,8 +14,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
+	"github.com/onlyboxes/onlyboxes/pkg/volume"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
-	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/volume"
 )
 
 const (
@@ -52,7 +53,7 @@ const (
 type terminalExecPayload struct {
 	Command         string `json:"command"`
 	SessionID       string `json:"session_id,omitempty"`
-	VolumeID        string `json:"volume_id,omitempty"`
+	VolumeKey       string `json:"volume_key,omitempty"`
 	VolumeBackend   string `json:"volume_backend,omitempty"`
 	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
@@ -333,12 +334,12 @@ func (m *terminalSessionManager) Execute(ctx context.Context, req terminalExecRe
 	if req.VolumeBackend != "" {
 		if err := volume.VerifyBackend(volumeDir, req.VolumeBackend); err != nil {
 			logging.Warnf("volume backend verification failed: %v", err)
-			return terminalExecRunResult{}, newTerminalExecError("volume_unavailable", "persistent storage is unavailable")
+			return terminalExecRunResult{}, newTerminalExecError(volumeproto.CodeUnavailable, "persistent storage is unavailable")
 		}
 	}
 	leaseTarget := time.Now().Add(leaseDuration)
 
-	session, created, err := m.claimSession(strings.TrimSpace(req.SessionID), leaseTarget, req.CreateIfMissing, req.VolumeID)
+	session, created, err := m.claimSession(strings.TrimSpace(req.SessionID), leaseTarget, req.CreateIfMissing, req.VolumeKey)
 	if err != nil {
 		return terminalExecRunResult{}, err
 	}
@@ -447,7 +448,7 @@ func (m *terminalSessionManager) createAndStartContainer(ctx context.Context, se
 		path, err := m.acquireVolume(ctx, session)
 		if err != nil {
 			logging.Warnf("volume acquisition failed: key=%s err=%v", session.volumeKey, err)
-			return "", newTerminalExecError("volume_unavailable", "persistent volume could not be acquired")
+			return "", newTerminalExecError(volumeproto.CodeUnavailable, "persistent volume could not be acquired")
 		}
 		args = append([]string{
 			"create",
@@ -687,7 +688,8 @@ func terminalExecDockerInspectIPArgs(containerName string, dockerNetwork string)
 func (m *terminalSessionManager) claimSession(
 	sessionID string,
 	leaseTarget time.Time,
-	createIfMissing bool, volumeID string,
+	createIfMissing bool,
+	volumeKey string,
 ) (*terminalSession, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -696,9 +698,8 @@ func (m *terminalSessionManager) claimSession(
 		return nil, false, newTerminalExecError("execution_failed", terminalExecNotReadyMessage)
 	}
 
-	key := ""
-	if volumeID != "" {
-		key = terminalSessionIDHash(volumeID)
+	if volumeKey != "" && !volumeproto.IsValidKey(volumeKey) {
+		return nil, false, newTerminalExecError(terminalExecCodeInvalidPayload, "invalid volume_key")
 	}
 	if sessionID == "" {
 		sessionID = uuid.NewString()
@@ -710,7 +711,7 @@ func (m *terminalSessionManager) claimSession(
 	}
 	existing, ok := m.sessions[sessionID]
 	if ok && existing != nil && !existing.destroying {
-		if key != "" && existing.volumeKey != key {
+		if volumeKey != "" && existing.volumeKey != volumeKey {
 			return nil, false, newTerminalExecError(terminalExecCodeInvalidPayload, "session volume mismatch")
 		}
 		if existing.inflight >= m.sessionMaxInflight {
@@ -732,7 +733,7 @@ func (m *terminalSessionManager) claimSession(
 
 	session, err := m.newSessionLocked(sessionID, leaseTarget)
 	if session != nil {
-		session.volumeKey = key
+		session.volumeKey = volumeKey
 	}
 	return session, true, err
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"github.com/onlyboxes/onlyboxes/console/internal/grpcserver"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 )
@@ -131,13 +132,13 @@ func volumeErrorStatus(code string) int {
 	switch code {
 	case "volume_not_found":
 		return http.StatusNotFound
-	case "volume_in_use", "volume_not_ready":
+	case volumeproto.CodeInUse, "volume_not_ready":
 		return http.StatusConflict
 	case "invalid_volume_id":
 		return http.StatusBadRequest
-	case "volume_unavailable":
+	case volumeproto.CodeUnavailable:
 		return http.StatusServiceUnavailable
-	case "volume_operation_failed":
+	case volumeproto.CodeOperationFailed:
 		return http.StatusInternalServerError
 	default:
 		return 0
@@ -146,7 +147,7 @@ func volumeErrorStatus(code string) int {
 
 func writeVolumeError(c *gin.Context, err error) {
 	code := grpcserver.VolumeErrorCode(err)
-	if code == "volume_operation_failed" {
+	if code == volumeproto.CodeOperationFailed {
 		slog.Error("volume API operation failed", "error", err)
 		err = errors.New("volume operation failed")
 	}

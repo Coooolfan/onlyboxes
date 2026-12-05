@@ -11,12 +11,11 @@ import (
 
 const beginPersistentVolumeDeletion = `-- name: BeginPersistentVolumeDeletion :exec
 UPDATE persistent_volumes
-SET status = 'deleting', operation_node = ?, updated_at_unix_ms = ?
+SET status = 'deleting', operation_node = '', updated_at_unix_ms = ?
 WHERE owner_id = ? AND volume_id = ?
 `
 
 type BeginPersistentVolumeDeletionParams struct {
-	OperationNode   string `json:"operation_node"`
 	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
 	OwnerID         string `json:"owner_id"`
 	VolumeID        string `json:"volume_id"`
@@ -24,7 +23,6 @@ type BeginPersistentVolumeDeletionParams struct {
 
 func (q *Queries) BeginPersistentVolumeDeletion(ctx context.Context, arg BeginPersistentVolumeDeletionParams) error {
 	_, err := q.db.ExecContext(ctx, beginPersistentVolumeDeletion,
-		arg.OperationNode,
 		arg.UpdatedAtUnixMs,
 		arg.OwnerID,
 		arg.VolumeID,

@@ -7,8 +7,8 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/pkg/volume"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
-	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/volume"
 )
 
 const (
@@ -169,7 +169,7 @@ func (m *terminalSessionManager) recoverOneAttempt(
 		if helper == "" {
 			return registryv1.TerminalSessionRecoveryResult_INVALID, false
 		}
-		if err := volume.Request(ctx, helper, "verify"); err != nil {
+		if err := volume.Verify(ctx, helper); err != nil {
 			return registryv1.TerminalSessionRecoveryResult_INVALID, true
 		}
 	}

@@ -30,13 +30,15 @@ const (
 	terminalSessionIntentKnownNew
 )
 
-type terminalExecScopedPayload struct {
+type TerminalExecPayload struct {
 	Command         string `json:"command"`
 	SessionID       string `json:"session_id,omitempty"`
 	VolumeID        string `json:"volume_id,omitempty"`
 	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 }
+
+type terminalExecScopedPayload = TerminalExecPayload
 
 type terminalResourceScopedPayload struct {
 	SessionID string            `json:"session_id"`
@@ -72,8 +74,12 @@ func scopeTerminalSessionID(ownerID string, externalSessionID string) string {
 	}, taskOwnerScopeSeparator)
 }
 
+func isValidExternalID(id string) bool {
+	return externalTerminalSessionIDPattern.MatchString(id)
+}
+
 func validateExternalTerminalSessionID(sessionID string) error {
-	if !externalTerminalSessionIDPattern.MatchString(sessionID) {
+	if !isValidExternalID(sessionID) {
 		return status.Error(codes.InvalidArgument, "session_id must contain only letters, numbers, '.', '_', ':', or '-'")
 	}
 	return nil
@@ -143,7 +149,7 @@ func (s *RegistryService) scopeTaskInputByOwner(capability string, ownerID strin
 			return inputJSON, nil
 		}
 		if payload.VolumeID != "" {
-			if !externalTerminalSessionIDPattern.MatchString(payload.VolumeID) {
+			if !isValidExternalID(payload.VolumeID) {
 				return nil, status.Error(codes.InvalidArgument, "invalid volume_id")
 			}
 			payload.VolumeID = scopeTerminalSessionID(normalizedOwnerID, payload.VolumeID)

@@ -163,7 +163,7 @@ func TestRunSessionRejectsMissingPersistentVolumeConfigWhenEnabled(t *testing.T)
 	cfg.PersistentVolumeEnabled = true
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := runSession(ctx, cfg, nil); !errors.Is(err, errPersistentVolumeConfig) {
+	if err := runSession(ctx, cfg); !errors.Is(err, errPersistentVolumeConfig) {
 		t.Fatalf("expected fatal persistent volume configuration error, got %v", err)
 	}
 }
@@ -305,7 +305,7 @@ func TestRunSessionReceivesFailedPreconditionFromServer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	err = runSession(ctx, cfg, nil)
+	err = runSession(ctx, cfg)
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("expected FailedPrecondition, got %v", err)
 	}
@@ -938,7 +938,7 @@ func TestRunSessionRespondsToEchoCommandDispatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	err = runSession(ctx, cfg, nil)
+	err = runSession(ctx, cfg)
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("expected FailedPrecondition, got %v", err)
 	}
@@ -988,7 +988,7 @@ func TestRunSessionRespondsToPythonExecCommandDispatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	err = runSession(ctx, cfg, nil)
+	err = runSession(ctx, cfg)
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("expected FailedPrecondition, got %v", err)
 	}

@@ -5,22 +5,33 @@ import (
 	"os"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
+	"github.com/onlyboxes/onlyboxes/pkg/volume"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
-	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/volume"
 )
 
 const volumeKeyLabel = "onlyboxes.volume_key"
 const volumeLeaseLabel = "onlyboxes.volume_lease"
 
 func (m *terminalSessionManager) setVolumeConfigDir(dir string) {
+	if m == nil {
+		return
+	}
 	m.volumeConfigDir.Store(&dir)
 }
 
 func (m *terminalSessionManager) getVolumeConfigDir() string {
+	if m == nil {
+		return ""
+	}
 	if dir := m.volumeConfigDir.Load(); dir != nil {
 		return *dir
 	}
 	return ""
+}
+
+func (m *terminalSessionManager) ManageVolume(ctx context.Context, req volumeproto.LifecycleRequest) (volumeproto.LifecycleResult, error) {
+	return volume.Manage(ctx, m.getVolumeConfigDir(), req)
 }
 
 var releaseVolume = volume.Release

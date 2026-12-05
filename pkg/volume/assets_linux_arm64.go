@@ -1,3 +1,5 @@
+//go:build linux && arm64
+
 package volume
 
 import _ "embed"

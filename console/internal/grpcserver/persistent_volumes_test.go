@@ -9,6 +9,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 	"google.golang.org/grpc/codes"
@@ -41,11 +42,11 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 
 	checkOperation := func(dispatch *registryv1.CommandDispatch, op, backend string) {
 		t.Helper()
-		var payload volumeLifecycleRequest
+		var payload volumeproto.LifecycleRequest
 		if err := json.Unmarshal(dispatch.GetPayloadJson(), &payload); err != nil {
 			t.Fatal(err)
 		}
-		want := volumeLifecycleRequest{Operation: op, Key: volumeKey("alice", "project"), Backend: backend}
+		want := volumeproto.LifecycleRequest{Operation: op, Key: volumeKey("alice", "project"), Backend: backend}
 		if dispatch.GetCapability() != volumeLifecycleCapability || payload != want {
 			t.Fatalf("operation got %s %#v, want %#v", dispatch.GetCapability(), payload, want)
 		}
@@ -90,7 +91,7 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	}()
 	dispatch = receiveCommandDispatch(t, worker)
 	var payload map[string]any
-	if err := json.Unmarshal(dispatch.GetPayloadJson(), &payload); err != nil || payload["volume_backend"] != "test-backend" {
+	if err := json.Unmarshal(dispatch.GetPayloadJson(), &payload); err != nil || payload["volume_backend"] != "test-backend" || payload["volume_key"] != volumeKey("alice", "project") || payload["volume_id"] != nil {
 		t.Fatalf("terminal payload = %s, %v", dispatch.GetPayloadJson(), err)
 	}
 	if err := svc.DeleteVolume(ctx, "alice", "project"); !errors.Is(err, ErrVolumeInUse) {
@@ -232,7 +233,7 @@ func TestVolumeCheckAfterWorkerRetirement(t *testing.T) {
 	for _, reply := range []*registryv1.CommandError{{Code: "volume_in_use"}, nil} {
 		go func() { deleteDone <- svc.DeleteVolume(ctx, "alice", "project") }()
 		dispatch := receiveCommandDispatch(t, worker)
-		var request volumeLifecycleRequest
+		var request volumeproto.LifecycleRequest
 		if json.Unmarshal(dispatch.GetPayloadJson(), &request) != nil || request.Backend != "test-backend" ||
 			request.Operation != "check" || dispatch.GetCapability() != volumeLifecycleCapability {
 			t.Fatalf("unexpected replacement Worker check: %v", dispatch)
@@ -472,7 +473,7 @@ func TestVolumeMountChecksPreviousWriter(t *testing.T) {
 					done <- errors.Join(err, outcome.err)
 				}()
 				probe := receiveCommandDispatch(t, previous)
-				var req volumeLifecycleRequest
+				var req volumeproto.LifecycleRequest
 				if probe.GetCapability() != volumeLifecycleCapability || json.Unmarshal(probe.GetPayloadJson(), &req) != nil || req.Operation != "check" || req.Key != volumeKey("alice", "project") {
 					t.Fatalf("unexpected probe %v", probe)
 				}

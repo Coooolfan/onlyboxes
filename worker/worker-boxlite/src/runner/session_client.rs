@@ -71,7 +71,7 @@ async fn run_session_with_builder(
         ));
     }
 
-    let volume_config_dir = if cfg.persistent_volume_enabled {
+    if cfg.persistent_volume_enabled {
         let settings = ack.persistent_volume_config.ok_or_else(|| {
             RunnerError::VolumeConfiguration(
                 "Console did not supply storage settings; configure CONSOLE_VOLUME_*".to_owned(),
@@ -80,10 +80,12 @@ async fn run_session_with_builder(
         tokio::time::timeout(cfg.call_timeout, crate::volume::configure(settings))
             .await
             .map_err(|_| RunnerError::VolumeConfiguration("install settings timed out".to_owned()))?
-            .map_err(|err| RunnerError::VolumeConfiguration(format!("install settings: {err:#}")))?
+            .map_err(|err| {
+                RunnerError::VolumeConfiguration(format!("install settings: {err:#}"))
+            })?;
     } else {
-        String::new()
-    };
+        crate::volume::set_config_dir("");
+    }
 
     let recovery_results = tokio::select! {
         _ = shutdown.cancelled() => return Err(RunnerError::Message("worker shutdown during terminal session recovery".to_owned())),
@@ -160,10 +162,7 @@ async fn run_session_with_builder(
         outbound_tx.clone(),
         heartbeat_ack_tx,
         session_err_tx,
-        Config {
-            volume_config_dir,
-            ..cfg.clone()
-        },
+        cfg.clone(),
         command_result_builder,
     ));
 
@@ -667,7 +666,6 @@ mod tests {
             executor_kind: "boxlite".to_owned(),
             labels: BTreeMap::new(),
             persistent_volume_enabled: false,
-            volume_config_dir: String::new(),
             boxlite_home: std::env::temp_dir()
                 .join(format!(
                     "onlyboxes-worker-boxlite-session-client-tests-{}",

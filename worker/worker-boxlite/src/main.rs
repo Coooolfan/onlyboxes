@@ -10,14 +10,6 @@ mod volume;
 use tokio_util::sync::CancellationToken;
 
 fn main() {
-    #[cfg(target_os = "linux")]
-    if let Some(result) = volume::run_supervisor_command() {
-        if let Err(err) = result {
-            eprintln!("{err:#}");
-            std::process::exit(1);
-        }
-        return;
-    }
     if std::env::args_os().len() != 1 {
         eprintln!("worker-boxlite does not accept arguments");
         std::process::exit(2);

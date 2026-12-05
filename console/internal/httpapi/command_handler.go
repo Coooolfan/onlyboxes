@@ -59,22 +59,12 @@ type echoCommandResponse struct {
 	Message string `json:"message"`
 }
 
-type terminalCommandRequest struct {
-	Command         string `json:"command"`
-	SessionID       string `json:"session_id,omitempty"`
-	VolumeID        string `json:"volume_id,omitempty"`
-	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
-	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
-	TimeoutMS       *int   `json:"timeout_ms,omitempty"`
-	RequestID       string `json:"request_id,omitempty"`
-}
+type terminalExecPayload = grpcserver.TerminalExecPayload
 
-type terminalExecPayload struct {
-	Command         string `json:"command"`
-	SessionID       string `json:"session_id,omitempty"`
-	VolumeID        string `json:"volume_id,omitempty"`
-	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
-	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
+type terminalCommandRequest struct {
+	terminalExecPayload
+	TimeoutMS *int   `json:"timeout_ms,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
 }
 
 type computerUseCommandRequest struct {
@@ -210,13 +200,8 @@ func (h *WorkerHandler) TerminalCommand(c *gin.Context) {
 		return
 	}
 
-	payloadJSON, err := json.Marshal(terminalExecPayload{
-		Command:         req.Command,
-		SessionID:       strings.TrimSpace(req.SessionID),
-		VolumeID:        req.VolumeID,
-		CreateIfMissing: req.CreateIfMissing,
-		LeaseTTLSec:     req.LeaseTTLSec,
-	})
+	req.SessionID = strings.TrimSpace(req.SessionID)
+	payloadJSON, err := json.Marshal(req.terminalExecPayload)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode terminal payload"})
 		return

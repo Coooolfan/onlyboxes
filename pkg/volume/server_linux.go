@@ -1,3 +1,5 @@
+//go:build linux && (amd64 || arm64)
+
 package volume
 
 import (
@@ -5,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -14,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"golang.org/x/sys/unix"
 )
 
@@ -30,9 +34,6 @@ type storage struct {
 }
 
 func ValidateHost() error {
-	if !Supported() {
-		return errors.New("persistent volumes require a Linux amd64 or arm64 Worker")
-	}
 	if os.Geteuid() != 0 {
 		return errors.New("persistent volumes require running the Worker as root")
 	}
@@ -74,11 +75,12 @@ func Serve(key, id string) error {
 		}
 		c.SetReadDeadline(time.Now().Add(10 * time.Second))
 		var op string
+		var sizeBytes int64
 		err = json.NewDecoder(c).Decode(&op)
 		if err == nil {
 			switch op {
 			case "provision", "adopt", "attach":
-				err = s.attach(op)
+				sizeBytes, err = s.attach(op)
 			case "verify":
 				err = s.verify()
 			case "release":
@@ -87,12 +89,13 @@ func Serve(key, id string) error {
 				err = errors.New("unknown volume operation")
 			}
 		}
-		msg := ""
+		reply := controlReply{SizeBytes: sizeBytes}
 		if err != nil {
-			msg = err.Error()
-			fmt.Fprintln(os.Stderr, msg)
+			reply.Error = err.Error()
+			reply.NoNBDDevice = errors.Is(err, ErrNoNBDDevice)
+			fmt.Fprintln(os.Stderr, reply.Error)
 		}
-		json.NewEncoder(c).Encode(msg)
+		json.NewEncoder(c).Encode(reply)
 		c.Close()
 		if op == "release" && err == nil {
 			return nil
@@ -100,20 +103,28 @@ func Serve(key, id string) error {
 	}
 }
 
-func (s *storage) nbdSocket() string { return filepath.Join(root, "control", s.ID+".nbd") }
+func (s *storage) nbdSocket() string { return filepath.Join(Root, "control", s.ID+".nbd") }
 
 func (s *storage) startServer(mode string) error {
 	cfg, err := readConfig(s.Config)
 	if err != nil {
 		return err
 	}
-	args := []string{"-f", "-U", s.nbdSocket(), filepath.Join(s.tools, "lib", "plugin.so"), "blockSize=64K", "blockCacheSize=1024", "listBlocks=true", "accessFile=" + filepath.Join(s.Config, "access"), "statsFileMirror=" + filepath.Join(s.dir(), "stats"), "statsFileMirrorInterval=1000"}
-	args = append(args, "bucket="+cfg.Bucket+"/"+strings.TrimSuffix(volumeObjectPrefix(cfg.Prefix, s.Key), "/"), "baseURL="+cfg.Endpoint)
-	if mode == "provision" {
-		args = append(args, "size="+cfg.Size)
+	args := []string{
+		"-f", "-U", s.nbdSocket(),
+		filepath.Join(s.tools, "lib", "plugin.so"),
+		"blockSize=64K", "blockCacheSize=1024", "listBlocks=true",
+		"accessFile=" + filepath.Join(s.Config, "access"),
+		"statsFileMirror=" + filepath.Join(s.dir(), "stats"),
+		"statsFileMirrorInterval=1000",
+		"bucket=" + cfg.GetBucket() + "/" + strings.TrimSuffix(volumeproto.ObjectPrefix(cfg.GetPrefix(), s.Key), "/"),
+		"baseURL=" + cfg.GetEndpoint(),
 	}
-	if cfg.Region != "" {
-		args = append(args, "region="+cfg.Region)
+	if mode == "provision" {
+		args = append(args, "size="+cfg.GetSize())
+	}
+	if cfg.GetRegion() != "" {
+		args = append(args, "region="+cfg.GetRegion())
 	}
 	cmd := tool(context.Background(), s.tools, "nbdkit", args...)
 	cmd.Stdout = os.Stdout
@@ -143,7 +154,7 @@ func (s *storage) startServer(mode string) error {
 var deviceName = regexp.MustCompile(`^nbd[0-9]+$`)
 
 func (s *storage) reserveDevice() error {
-	if err := os.MkdirAll(filepath.Join(root, "devices"), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Join(Root, "devices"), 0700); err != nil {
 		return err
 	}
 	names, err := filepath.Glob("/dev/nbd*")
@@ -155,7 +166,7 @@ func (s *storage) reserveDevice() error {
 		if !deviceName.MatchString(name) {
 			continue
 		}
-		lock, err := os.OpenFile(filepath.Join(root, "devices", name), os.O_CREATE|os.O_RDWR, 0600)
+		lock, err := os.OpenFile(filepath.Join(Root, "devices", name), os.O_CREATE|os.O_RDWR, 0600)
 		if err != nil {
 			return err
 		}
@@ -174,66 +185,75 @@ func (s *storage) reserveDevice() error {
 	return ErrNoNBDDevice
 }
 
-func (s *storage) attach(mode string) error {
+func detectDeviceFilesystem(device string) (string, error) {
+	f, err := os.Open(device)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	header := make([]byte, 4096)
+	if _, err := io.ReadFull(f, header); err != nil {
+		return "", err
+	}
+	return inspectFilesystemHeader(header)
+}
+
+func (s *storage) attach(mode string) (int64, error) {
 	if s.server != nil {
-		return errors.New("volume already started")
+		return 0, errors.New("volume already started")
 	}
 	if err := s.reserveDevice(); err != nil {
-		return err
+		return 0, err
 	}
 	if err := s.startServer(mode); err != nil {
-		return err
+		return 0, err
 	}
 	ctx := context.Background()
 	if _, err := run(ctx, s.tools, "nbd-client", "-unix", s.nbdSocket(), s.device); err != nil {
-		return err
+		return 0, err
 	}
 	s.connected = true
 	s.used = true
 	newFilesystem := false
 	if mode != "attach" {
-		sig, err := run(ctx, s.tools, "wipefs", "--noheadings", "--output", "TYPE", s.device)
+		sig, err := detectDeviceFilesystem(s.device)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		switch sig {
-		case "":
+		if sig == "" {
 			if mode != "provision" {
-				return errors.New("existing volume has no ext4 filesystem")
+				return 0, errors.New("existing volume has no ext4 filesystem")
 			}
 			if _, err = run(ctx, s.tools, "mke2fs", "-t", "ext4", "-q", "-E", "nodiscard,lazy_itable_init=0,lazy_journal_init=0", s.device); err != nil {
-				return err
+				return 0, err
 			}
-		case "ext4":
-		default:
-			return errors.New("volume has an unexpected filesystem")
+			newFilesystem = true
 		}
-		newFilesystem = sig == ""
 	}
 	if err := os.Mkdir(s.Mount(), 0700); err != nil {
-		return err
+		return 0, err
 	}
 	if err := unix.Mount(s.device, s.Mount(), "ext4", unix.MS_NODEV|unix.MS_NOSUID, ""); err != nil {
-		return err
+		return 0, err
 	}
 	s.mounted = true
 	if newFilesystem {
 		if err := os.Chmod(s.Mount(), os.ModeSticky|0777); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if mode == "attach" {
-		return nil
+		return 0, nil
 	}
 	sectors, err := os.ReadFile(filepath.Join("/sys/class/block", filepath.Base(s.device), "size"))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	count, err := strconv.ParseInt(strings.TrimSpace(string(sectors)), 10, 64)
 	if err != nil || count <= 0 || count > (1<<63-1)/512 {
-		return errors.New("invalid volume device size")
+		return 0, errors.New("invalid volume device size")
 	}
-	return os.WriteFile(filepath.Join(s.dir(), "size"), []byte(strconv.FormatInt(count*512, 10)), 0600)
+	return count * 512, nil
 }
 
 func (s *storage) verify() error {
@@ -304,10 +324,17 @@ func (s *storage) release() error {
 		s.lock.Close()
 		s.lock = nil
 	}
-	for _, file := range []string{s.Mount(), s.nbdSocket(), filepath.Join(s.dir(), "stats"), filepath.Join(s.dir(), "size"), filepath.Join(s.dir(), "storage.log"), filepath.Join(s.dir(), "lease.json"), s.dir(), socket(s.ID)} {
-		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
-			return err
-		}
+	if err := os.Remove(s.Mount()); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(s.nbdSocket()); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.RemoveAll(s.dir()); err != nil {
+		return err
+	}
+	if err := os.Remove(controlSocket(s.ID)); err != nil && !os.IsNotExist(err) {
+		return err
 	}
 	return nil
 }

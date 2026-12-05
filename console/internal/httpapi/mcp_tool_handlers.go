@@ -116,7 +116,7 @@ func handleMCPTerminalExecTool(ctx context.Context, dispatcher CommandDispatcher
 		return nil, mcpTerminalExecToolOutput{}, errors.New("request owner is required")
 	}
 
-	payloadJSON, err := json.Marshal(terminalExecPayload{
+	payloadJSON, err := json.Marshal(grpcserver.TerminalExecPayload{
 		Command:         input.Command,
 		SessionID:       strings.TrimSpace(input.SessionID),
 		CreateIfMissing: input.CreateIfMissing,

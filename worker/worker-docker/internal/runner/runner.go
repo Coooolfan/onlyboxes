@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/pkg/volume"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
-	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/volume"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -46,9 +46,11 @@ var runPythonExec = newPythonExecRunner("", "", "", 0, "").Execute
 var runTerminalExec = runTerminalExecUnavailable
 var runTerminalLeaseRenew = runTerminalLeaseRenewUnavailable
 var runTerminalResource = runTerminalResourceUnavailable
+var runVolumeLifecycle = runVolumeLifecycleUnavailable
 var runDockerCommand = runDockerCommandCLI
 var pythonExecContainerNameFn = newPythonExecContainerName
 var activeSessionCountFn = func() int32 { return 0 }
+var setVolumeConfigDirFn = func(string) {}
 
 func Run(ctx context.Context, cfg config.Config) error {
 	if strings.TrimSpace(cfg.WorkerID) == "" {
@@ -106,8 +108,12 @@ func Run(ctx context.Context, cfg config.Config) error {
 	runTerminalLeaseRenew = terminalManager.RenewLease
 	originalRunTerminalResource := runTerminalResource
 	runTerminalResource = terminalManager.ResolveResource
+	originalRunVolumeLifecycle := runVolumeLifecycle
+	runVolumeLifecycle = terminalManager.ManageVolume
 	originalActiveSessionCountFn := activeSessionCountFn
 	activeSessionCountFn = terminalManager.ActiveSessionCount
+	originalSetVolumeConfigDirFn := setVolumeConfigDirFn
+	setVolumeConfigDirFn = terminalManager.setVolumeConfigDir
 	originalRecoverTerminalSessionsFn := recoverTerminalSessionsFn
 	recoverTerminalSessionsFn = terminalManager.Recover
 	defer func() {
@@ -115,7 +121,9 @@ func Run(ctx context.Context, cfg config.Config) error {
 		runTerminalExec = originalRunTerminalExec
 		runTerminalLeaseRenew = originalRunTerminalLeaseRenew
 		runTerminalResource = originalRunTerminalResource
+		runVolumeLifecycle = originalRunVolumeLifecycle
 		activeSessionCountFn = originalActiveSessionCountFn
+		setVolumeConfigDirFn = originalSetVolumeConfigDirFn
 		recoverTerminalSessionsFn = originalRecoverTerminalSessionsFn
 		terminalManager.Close()
 	}()
@@ -186,7 +194,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 			return err
 		}
 
-		err := runSession(runCtx, cfg, terminalManager)
+		err := runSession(runCtx, cfg)
 		if err == nil {
 			return nil
 		}

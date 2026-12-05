@@ -273,7 +273,7 @@ build_worker_linux() {
     esac
     if [ ! -x "$WORKER_BINARY" ]; then
         rebuild=1
-    elif find "$ROOT_DIR/worker/worker-docker" "$ROOT_DIR/api" -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name '*.tar.gz' \) -newer "$WORKER_BINARY" -print -quit | grep -q .; then
+    elif find "$ROOT_DIR/worker/worker-docker" "$ROOT_DIR/pkg/volume" "$ROOT_DIR/api" -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name '*.tar.gz' \) -newer "$WORKER_BINARY" -print -quit | grep -q .; then
         rebuild=1
     fi
     if [ "$rebuild" -eq 1 ]; then

@@ -99,7 +99,6 @@ mod tests {
             executor_kind: "boxlite".to_owned(),
             labels: Default::default(),
             persistent_volume_enabled: false,
-            volume_config_dir: String::new(),
             boxlite_home: String::new(),
             python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
             python_exec_memory_mib: 256,

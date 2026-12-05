@@ -8,18 +8,14 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/onlyboxes/onlyboxes/pkg/volume"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/runner"
-	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/volume"
 )
 
 func main() {
-	if len(os.Args) == 4 && os.Args[1] == volume.SupervisorMode {
-		if err := volume.Serve(os.Args[2], os.Args[3]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
+	if volume.MaybeRunSupervisor() {
 		return
 	}
 	if len(os.Args) != 1 {

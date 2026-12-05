@@ -2,12 +2,15 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/volume"
+	"github.com/onlyboxes/onlyboxes/pkg/volume"
 )
 
 // Run against an exclusively allocated, already provisioned test volume.
@@ -16,6 +19,9 @@ func TestPersistentVolumeHandoff(t *testing.T) {
 	if id == "" {
 		t.Skip("set ONLYBOXES_TEST_SCOPED_VOLUME to a disposable provisioned volume")
 	}
+	sum := sha256.Sum256([]byte(id))
+	key := hex.EncodeToString(sum[:])
+
 	cfg := terminalSessionManagerConfig{LeaseMinSec: 1, LeaseDefaultSec: 15, LeaseMaxSec: 120, DockerImage: defaultTerminalExecDockerImage}
 	first := newTerminalSessionManager(cfg)
 	first.setVolumeConfigDir(os.Getenv("ONLYBOXES_TEST_VOLUME_CONFIG_DIR"))
@@ -25,7 +31,7 @@ func TestPersistentVolumeHandoff(t *testing.T) {
 	defer second.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	req := terminalExecRequest{SessionID: "handoff-first-" + id, VolumeID: id, CreateIfMissing: true, Command: "printf persisted > .handoff && chmod 640 .handoff && ln -sf .handoff .handoff-link"}
+	req := terminalExecRequest{SessionID: "handoff-first-" + id, VolumeKey: key, CreateIfMissing: true, Command: "printf persisted > .handoff && chmod 640 .handoff && ln -sf .handoff .handoff-link"}
 	result, err := first.Execute(ctx, req)
 	if err != nil || !result.Created || result.ExitCode != 0 {
 		t.Fatalf("create: %+v %v", result, err)
@@ -59,10 +65,11 @@ func TestVolumeCleanupRetriesAfterSyncFailure(t *testing.T) {
 	original := runDockerCommand
 	defer func() { runDockerCommand = original }()
 
+	key := strings.Repeat("a", 64)
 	ready := make(chan struct{})
 	close(ready)
 	session := &terminalSession{
-		sessionID: "writer", containerName: "sandbox", volumeKey: "volume", volumeLease: "helper",
+		sessionID: "writer", containerName: "sandbox", volumeKey: key, volumeLease: "helper",
 		ready: ready, capacityReserved: true,
 	}
 	manager.mu.Lock()
@@ -86,8 +93,9 @@ func TestVolumeCleanupRetriesAfterSyncFailure(t *testing.T) {
 	if stopped || manager.ActiveSessionCount() != 1 {
 		t.Fatal("failed sync released the helper or its capacity reservation")
 	}
-	if _, _, err := manager.claimSession("writer", time.Now().Add(time.Minute), true, "volume"); err == nil {
-		t.Fatal("session ID was reused during volume cleanup")
+	var termErr *terminalExecError
+	if _, _, err := manager.claimSession("writer", time.Now().Add(time.Minute), true, key); !errors.As(err, &termErr) || termErr.Code() != terminalExecCodeSessionBusy {
+		t.Fatalf("session ID reuse error = %v, want %s", err, terminalExecCodeSessionBusy)
 	}
 	failSync = false
 	manager.releaseUnusedVolumes()
@@ -97,10 +105,7 @@ func TestVolumeCleanupRetriesAfterSyncFailure(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
-	if len(os.Args) == 4 && os.Args[1] == volume.SupervisorMode {
-		if err := volume.Serve(os.Args[2], os.Args[3]); err != nil {
-			os.Exit(1)
-		}
+	if volume.MaybeRunSupervisor() {
 		return
 	}
 	os.Exit(m.Run())

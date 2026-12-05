@@ -96,7 +96,7 @@ Worker 以独立进程运行 nbdkit 和 s3backer，通过本机 Unix socket 把�
 | 另一台 Worker 获取并挂载该卷 | 0.308 s |
 | 重挂后首次 npm run build | 9.887 s |
 
-重挂到首次构建结束期间，s3backer 记录了 1,647 次 GET 和 9 次 PUT，平均耗时分别为 10 ms 和 28 ms。以上 Worker 编排数据来自本机 Silo。前文的 OSS 内网数据来自存储链路实验。异常接管、卷级快照、NFS 和 BoxLite 的 OSS 链路仍属独立验证范围。 [部署与卷置备](../../worker/worker-docker/docs/persistent-volumes.md)
+重挂到首次构建结束期间，s3backer 记录了 1,647 次 GET 和 9 次 PUT，平均耗时分别为 10 ms 和 28 ms。以上 Worker 编排数据来自本机 Silo。前文的 OSS 内网数据来自存储链路实验。异常接管、卷级快照、NFS 和 BoxLite 的 OSS 链路仍属独立验证范围。 [部署与卷置备](../persistent-volumes.md)
 
 ## Docker 与 BoxLite 的卷交接验收
 

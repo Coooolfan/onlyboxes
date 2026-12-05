@@ -1,3 +1,5 @@
+//go:build linux && (amd64 || arm64)
+
 package volume
 
 import (
@@ -51,7 +53,7 @@ func TestVolumeStoreUsesConfiguredObjectPrefix(t *testing.T) {
 	defer server.Close()
 
 	dir := t.TempDir()
-	cfg := Config{Endpoint: server.URL + "/", Bucket: "volumes", AccessKeyID: "test-id", SecretAccessKey: "test-secret", Size: "64M", Prefix: "onlyboxes"}
+	cfg := settingsFile{Endpoint: server.URL + "/", Bucket: "volumes", AccessKeyID: "test-id", SecretAccessKey: "test-secret", Size: "64M", Prefix: "onlyboxes"}
 	writeConfig := func() {
 		t.Helper()
 		data, err := json.Marshal(cfg)

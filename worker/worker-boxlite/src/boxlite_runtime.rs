@@ -119,57 +119,22 @@ pub(crate) async fn create_terminal_session_box(
             ));
         box_options.working_dir = Some("/workspace".into());
     }
-    let litebox = {
-        let create = runtime.create(box_options, Some(box_name.trim().to_owned()));
-        tokio::pin!(create);
-
-        match remaining_until_deadline(deadline_unix_ms) {
-            Some(remaining) => tokio::select! {
-                _ = shutdown.cancelled() => Err(BoxliteCommandError::ExecutionFailed(
-                    TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
-                )),
-                _ = tokio::time::sleep(remaining) => Err(BoxliteCommandError::DeadlineExceeded),
-                result = &mut create => result.map_err(|err| {
-                    BoxliteCommandError::ExecutionFailed(format!("terminalExec create failed: {err}"))
-                }),
-            },
-            None => tokio::select! {
-                _ = shutdown.cancelled() => Err(BoxliteCommandError::ExecutionFailed(
-                    TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
-                )),
-                result = &mut create => result.map_err(|err| {
-                    BoxliteCommandError::ExecutionFailed(format!("terminalExec create failed: {err}"))
-                }),
-            },
-        }
-    }?;
+    let litebox = run_with_shutdown_and_deadline(
+        runtime.create(box_options, Some(box_name.trim().to_owned())),
+        &shutdown,
+        deadline_unix_ms,
+        "terminalExec create failed",
+    )
+    .await?;
 
     let box_id = litebox.id().as_str().to_owned();
-    let start_result = {
-        let start = litebox.start();
-        tokio::pin!(start);
-
-        match remaining_until_deadline(deadline_unix_ms) {
-            Some(remaining) if remaining.is_zero() => Err(BoxliteCommandError::DeadlineExceeded),
-            Some(remaining) => tokio::select! {
-                _ = shutdown.cancelled() => Err(BoxliteCommandError::ExecutionFailed(
-                    TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
-                )),
-                _ = tokio::time::sleep(remaining) => Err(BoxliteCommandError::DeadlineExceeded),
-                result = &mut start => result.map_err(|err| {
-                    BoxliteCommandError::ExecutionFailed(format!("terminalExec start failed: {err}"))
-                }),
-            },
-            None => tokio::select! {
-                _ = shutdown.cancelled() => Err(BoxliteCommandError::ExecutionFailed(
-                    TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
-                )),
-                result = &mut start => result.map_err(|err| {
-                    BoxliteCommandError::ExecutionFailed(format!("terminalExec start failed: {err}"))
-                }),
-            },
-        }
-    };
+    let start_result = run_with_shutdown_and_deadline(
+        litebox.start(),
+        &shutdown,
+        deadline_unix_ms,
+        "terminalExec start failed",
+    )
+    .await;
     if let Err(err) = start_result {
         remove_box(cfg, &box_id).await;
         return Err(err);
@@ -203,7 +168,10 @@ pub(crate) async fn recover_terminal_session_box(
         (b, String::new())
     } else {
         let mut found = None;
-        for lease in crate::volume::owned(cfg).await.map_err(lookup)? {
+        for lease in crate::volume::owned(cfg)
+            .await
+            .map_err(|e| lookup(e.to_string()))?
+        {
             if lease.session != box_name {
                 continue;
             }
@@ -319,13 +287,8 @@ pub(crate) async fn release_unused_volumes(cfg: &Config) {
 
 fn is_onlyboxes_terminal_session_box_name(name: &str) -> bool {
     const PREFIX: &str = "onlyboxes-terminal-v1-";
-    let Some(hash) = name.strip_prefix(PREFIX) else {
-        return false;
-    };
-    hash.len() == 64
-        && hash
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    name.strip_prefix(PREFIX)
+        .is_some_and(crate::volume::is_valid_key)
 }
 
 pub(crate) async fn exec_terminal_shell(
@@ -744,6 +707,34 @@ fn append_execution_error_message(stderr: &mut String, error_message: Option<&st
     stderr.push_str(message);
 }
 
+async fn run_with_shutdown_and_deadline<T, E, F>(
+    fut: F,
+    shutdown: &CancellationToken,
+    deadline_unix_ms: i64,
+    context: &str,
+) -> Result<T, BoxliteCommandError>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    tokio::pin!(fut);
+    let sleep = async {
+        match remaining_until_deadline(deadline_unix_ms) {
+            Some(remaining) => tokio::time::sleep(remaining).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        _ = shutdown.cancelled() => Err(BoxliteCommandError::ExecutionFailed(
+            TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
+        )),
+        _ = sleep => Err(BoxliteCommandError::DeadlineExceeded),
+        result = &mut fut => result.map_err(|err| {
+            BoxliteCommandError::ExecutionFailed(format!("{context}: {err}"))
+        }),
+    }
+}
+
 pub(crate) fn remaining_until_deadline(deadline_unix_ms: i64) -> Option<Duration> {
     if deadline_unix_ms <= 0 {
         return None;
@@ -757,7 +748,7 @@ pub(crate) fn remaining_until_deadline(deadline_unix_ms: i64) -> Option<Duration
     Some(Duration::from_millis((deadline_unix_ms - now_ms) as u64))
 }
 
-fn now_unix_ms() -> i64 {
+pub(crate) fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -823,7 +814,6 @@ mod tests {
             executor_kind: "boxlite".to_owned(),
             labels: Default::default(),
             persistent_volume_enabled: false,
-            volume_config_dir: String::new(),
             boxlite_home: String::new(),
             python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
             python_exec_memory_mib: 256,
@@ -882,7 +872,6 @@ mod tests {
             executor_kind: "boxlite".to_owned(),
             labels: Default::default(),
             persistent_volume_enabled: false,
-            volume_config_dir: String::new(),
             boxlite_home: String::new(),
             python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
             python_exec_memory_mib: 256,
