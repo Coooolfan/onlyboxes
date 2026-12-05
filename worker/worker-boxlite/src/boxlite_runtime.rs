@@ -98,17 +98,20 @@ pub(crate) async fn create_terminal_session_box(
     lease: Option<&crate::volume::Lease>,
     shutdown: CancellationToken,
     deadline_unix_ms: i64,
-) -> Result<String, BoxliteCommandError> {
+) -> Result<String, (BoxliteCommandError, String)> {
     if shutdown.is_cancelled() {
-        return Err(BoxliteCommandError::ExecutionFailed(
-            TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
+        return Err((
+            BoxliteCommandError::ExecutionFailed(
+                TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
+            ),
+            String::new(),
         ));
     }
     if remaining_until_deadline(deadline_unix_ms) == Some(Duration::ZERO) {
-        return Err(BoxliteCommandError::DeadlineExceeded);
+        return Err((BoxliteCommandError::DeadlineExceeded, String::new()));
     }
 
-    let runtime = runtime(cfg)?;
+    let runtime = runtime(cfg).map_err(|err| (err, String::new()))?;
     let mut box_options = build_terminal_exec_box_options(cfg);
     if let Some(lease) = lease {
         box_options
@@ -125,7 +128,8 @@ pub(crate) async fn create_terminal_session_box(
         deadline_unix_ms,
         "terminalExec create failed",
     )
-    .await?;
+    .await
+    .map_err(|err| (err, String::new()))?;
 
     let box_id = litebox.id().as_str().to_owned();
     let start_result = run_with_shutdown_and_deadline(
@@ -135,19 +139,23 @@ pub(crate) async fn create_terminal_session_box(
         "terminalExec start failed",
     )
     .await;
-    if let Err(err) = start_result {
-        remove_box(cfg, &box_id).await;
-        return Err(err);
-    }
-    if shutdown.is_cancelled() {
-        remove_box(cfg, &box_id).await;
-        return Err(BoxliteCommandError::ExecutionFailed(
+    let err = if let Err(err) = start_result {
+        Some(err)
+    } else if shutdown.is_cancelled() {
+        Some(BoxliteCommandError::ExecutionFailed(
             TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE.to_owned(),
-        ));
-    }
-    if remaining_until_deadline(deadline_unix_ms) == Some(Duration::ZERO) {
+        ))
+    } else if remaining_until_deadline(deadline_unix_ms) == Some(Duration::ZERO) {
+        Some(BoxliteCommandError::DeadlineExceeded)
+    } else {
+        None
+    };
+    if let Some(err) = err {
+        if lease.is_some() {
+            return Err((err, box_id));
+        }
         remove_box(cfg, &box_id).await;
-        return Err(BoxliteCommandError::DeadlineExceeded);
+        return Err((err, String::new()));
     }
 
     cache_terminal_session_box(litebox);
@@ -157,15 +165,15 @@ pub(crate) async fn create_terminal_session_box(
 pub(crate) async fn recover_terminal_session_box(
     cfg: &Config,
     box_name: &str,
-) -> Result<Option<(String, String)>, BoxliteCommandError> {
+) -> Result<Option<(String, String, String)>, BoxliteCommandError> {
     let runtime = runtime(cfg)?;
     let lookup = |e| BoxliteCommandError::ExecutionFailed(format!("terminal Box recovery: {e}"));
-    let (litebox, key) = if let Some(b) = runtime
+    let (litebox, key, lease_id) = if let Some(b) = runtime
         .get(box_name)
         .await
         .map_err(|e| lookup(e.to_string()))?
     {
-        (b, String::new())
+        (b, String::new(), String::new())
     } else {
         let mut found = None;
         for lease in crate::volume::owned(cfg)
@@ -186,7 +194,7 @@ pub(crate) async fn recover_terminal_session_box(
                 if found.is_some() {
                     return Err(lookup("multiple volume boxes for session".into()));
                 }
-                found = Some((b, lease.key));
+                found = Some((b, lease.key, lease.id));
             }
         }
         let Some(found) = found else {
@@ -219,7 +227,7 @@ pub(crate) async fn recover_terminal_session_box(
 
     let box_id = litebox.id().as_str().to_owned();
     cache_terminal_session_box(litebox);
-    Ok(Some((box_id, key)))
+    Ok(Some((box_id, key, lease_id)))
 }
 
 pub(crate) async fn cleanup_orphan_terminal_session_boxes(
@@ -242,12 +250,19 @@ pub(crate) async fn cleanup_orphan_terminal_session_boxes(
         let Some(name) = info.name.as_deref() else {
             continue;
         };
-        let base = volume_box_name(name).map_or(name, |(base, _)| base);
+        let volume = volume_box_name(name);
+        let base = volume.map_or(name, |(base, _)| base);
         if !is_onlyboxes_terminal_session_box_name(base) || expected_names.contains(base) {
             continue;
         }
-        remove_box(cfg, info.id.as_str()).await;
-        cleaned += 1;
+        if remove_box(cfg, info.id.as_str()).await {
+            if let Some((_, lease_id)) = volume {
+                if let Err(error) = crate::volume::release(lease_id).await {
+                    tracing::warn!(%error, lease = %lease_id, "volume release pending");
+                }
+            }
+            cleaned += 1;
+        }
     }
     cleaned
 }
@@ -258,7 +273,7 @@ fn volume_box_name(name: &str) -> Option<(&str, &str)> {
     is_onlyboxes_terminal_session_box_name(base).then_some((base, id))
 }
 
-pub(crate) async fn release_unused_volumes(cfg: &Config) {
+pub(crate) async fn release_unused_volumes(cfg: &Config, managed_sessions: &HashSet<String>) {
     if !crate::volume::can_recover() {
         return;
     }
@@ -274,7 +289,9 @@ pub(crate) async fn release_unused_volumes(cfg: &Config) {
         }
     };
     for lease in leases {
-        if !is_onlyboxes_terminal_session_box_name(&lease.session) {
+        if !is_onlyboxes_terminal_session_box_name(&lease.session)
+            || managed_sessions.contains(&lease.session)
+        {
             continue;
         }
         if matches!(rt.get(&lease.box_name()).await, Ok(None)) {
@@ -383,47 +400,57 @@ pub(crate) async fn copy_out_terminal_file(
     }
 }
 
-pub(crate) async fn remove_box(cfg: &Config, box_id: &str) {
+pub(crate) async fn remove_box(cfg: &Config, box_id: &str) -> bool {
     let box_id = box_id.trim();
     if box_id.is_empty() {
-        return;
+        return true;
     }
 
     let cached = drop_terminal_session_box(box_id);
     let Ok(runtime) = runtime(cfg) else {
-        return;
+        return false;
     };
 
-    let mut volume_lease = None;
     if crate::volume::can_recover() {
         let found = match cached {
             Some(b) => Some(b),
-            None => runtime.get(box_id).await.ok().flatten().map(Arc::new),
+            None => match runtime.get(box_id).await {
+                Ok(Some(b)) => Some(Arc::new(b)),
+                Ok(None) => return true,
+                Err(err) => {
+                    tracing::warn!(%box_id, %err, "lookup volume Box before cleanup failed");
+                    return false;
+                }
+            },
         };
         if let Some(b) = found {
             if let Ok(info) = b.info().await {
-                if let Some((_, id)) = info.name.as_deref().and_then(volume_box_name) {
-                    volume_lease = Some(id.to_owned());
-                    if let Err(err) = b.stop().await {
-                        tracing::warn!(%box_id, %err, "volume Box shutdown failed");
+                if info.name.as_deref().and_then(volume_box_name).is_some() {
+                    match tokio::time::timeout(BOX_CLEANUP_TIMEOUT, b.stop()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!(%box_id, %err, "volume Box shutdown failed");
+                        }
+                        Err(_) => {
+                            tracing::warn!(%box_id, "volume Box shutdown timed out");
+                        }
                     }
                 }
             }
         }
     }
     match tokio::time::timeout(BOX_CLEANUP_TIMEOUT, runtime.remove(box_id, true)).await {
-        Ok(Ok(())) => {
-            if let Some(id) = volume_lease {
-                if let Err(error) = crate::volume::release(&id).await {
-                    tracing::warn!(%error, lease = %id, "volume release pending");
-                }
-            }
-        }
+        Ok(Ok(())) => true,
         Ok(Err(err)) => {
+            if matches!(runtime.exists(box_id).await, Ok(false)) {
+                return true;
+            }
             tracing::warn!(box_id = %box_id, error = %err, "boxlite box cleanup failed");
+            false
         }
         Err(_) => {
             tracing::warn!(box_id = %box_id, "boxlite box cleanup timed out");
+            false
         }
     }
 }
