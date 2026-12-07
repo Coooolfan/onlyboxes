@@ -30,10 +30,10 @@ Create the volume with `POST /api/v1/volumes` on Console. Use the account's exec
 Submit a terminal command using the account's usual authentication:
 
 ```json
-{"volume_id":"project","command":"pwd && echo ready > state.txt"}
+{"volume_id":"project","command":"echo ready > /workspace/state.txt"}
 ```
 
-The initial working directory is `/workspace`. Subsequent commands can use the returned session ID. Once the session expires and the Worker finishes synchronization and release, a new Docker or BoxLite session can request the same workspace. Use the same Console account and `volume_id`, omit the old `session_id`, and point both Workers at the same bucket and volume settings. Create the volume once. Console checks that the previous Worker has released the volume before admitting a new session.
+The volume is mounted at `/workspace`. Subsequent commands can use the returned session ID. Once the session expires and the Worker finishes synchronization and release, a new Docker or BoxLite session can request the same workspace. Use the same Console account and `volume_id`, omit the old `session_id`, and point both Workers at the same bucket and volume settings. Create the volume once. Console checks that the previous Worker has released the volume before admitting a new session.
 
 ## Inspect and retire
 

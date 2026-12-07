@@ -436,7 +436,6 @@ func (m *terminalSessionManager) createAndStartContainer(ctx context.Context, se
 			"--label", volumeKeyLabel + "=" + session.volumeKey,
 			"--label", volumeLeaseLabel + "=" + session.volumeLease,
 			"--mount", "type=bind,source=" + path + ",target=/workspace",
-			"--workdir", "/workspace",
 		}
 	}
 	args := terminalExecDockerCreateArgsWithNetwork(

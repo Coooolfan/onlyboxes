@@ -101,7 +101,7 @@ On Linux amd64 and arm64, set `WORKER_PERSISTENT_VOLUME_ENABLED=true` to receive
 
 The Worker embeds the shared `onlyboxes-volume` storage helper built from `pkg/volume` (including `s3backer` and `nbdkit`). The host needs KVM, free NBD devices, and privileges to mount ext4. Place the BoxLite home and runtime in directories traversable by the BoxLite jailer, for example a service-owned tree under `/var/lib`. [Console storage configuration](../../docs/persistent-volumes.md)
 
-Create a volume through Console with `POST /api/v1/volumes`. Use the account's execution token and submit `{"volume_id":"project"}`. When `GET /api/v1/volumes/project` reports `ready`, pass `{"volume_id":"project","command":"pwd && echo ready > state.txt"}` to the terminal API. The microVM starts in `/workspace`.
+Create a volume through Console with `POST /api/v1/volumes`. Use the account's execution token and submit `{"volume_id":"project"}`. When `GET /api/v1/volumes/project` reports `ready`, pass `{"volume_id":"project","command":"echo ready > /workspace/state.txt"}` to the terminal API. The volume is mounted at `/workspace`.
 
 BoxLite and Docker can use the same volume. After the previous session ends and its Worker releases the volume, create a new session with the same account and `volume_id` and omit the old `session_id`. Use `DELETE /api/v1/volumes/project` to delete an idle volume.
 

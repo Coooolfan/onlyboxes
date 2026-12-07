@@ -32,12 +32,12 @@ func TestPersistentVolumeHandoff(t *testing.T) {
 	defer second.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	req := terminalExecRequest{SessionID: "handoff-first-" + id, Mount: volumeproto.Mount{VolumeKey: key}, CreateIfMissing: true, Command: "printf persisted > .handoff && chmod 640 .handoff && ln -sf .handoff .handoff-link"}
+	req := terminalExecRequest{SessionID: "handoff-first-" + id, Mount: volumeproto.Mount{VolumeKey: key}, CreateIfMissing: true, Command: "cd /workspace && printf persisted > .handoff && chmod 640 .handoff && ln -sf .handoff .handoff-link"}
 	result, err := first.Execute(ctx, req)
 	if err != nil || !result.Created || result.ExitCode != 0 {
 		t.Fatalf("create: %+v %v", result, err)
 	}
-	req.Command = "cat .handoff-link"
+	req.Command = "cat /workspace/.handoff-link"
 	result, err = first.Execute(ctx, req)
 	if err != nil || result.Created || result.Stdout != "persisted" {
 		t.Fatalf("reuse: %+v %v", result, err)
@@ -53,7 +53,7 @@ func TestPersistentVolumeHandoff(t *testing.T) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	req.Command = "test \"$(stat -c %a .handoff)\" = 640 && cat .handoff-link && rm .handoff .handoff-link"
+	req.Command = "cd /workspace && test \"$(stat -c %a .handoff)\" = 640 && cat .handoff-link && rm .handoff .handoff-link"
 	result, err = second.Execute(ctx, req)
 	if err != nil || !result.Created || result.Stdout != "persisted" || result.ExitCode != 0 {
 		t.Fatalf("reopen: %+v %v", result, err)

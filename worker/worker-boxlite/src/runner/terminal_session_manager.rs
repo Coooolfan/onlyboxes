@@ -2980,10 +2980,10 @@ mod tests {
             let manager = shared_terminal_session_manager(&cfg);
             let scoped = std::env::var("BOXLITE_VOLUME_TEST_SCOPED_ID").unwrap();
             let first = manager
-                .execute(request("", "pwd && echo persisted > marker", &scoped))
+                .execute(request("", "echo persisted > /workspace/marker", &scoped))
                 .await
                 .unwrap();
-            assert_eq!((first.exit_code, first.stdout.trim()), (0, "/workspace"));
+            assert_eq!((first.exit_code, first.stdout.trim()), (0, ""));
             std::fs::write(state, serde_json::to_vec(&first).unwrap()).unwrap();
             manager.close_preserving().await;
             return;
@@ -3033,7 +3033,7 @@ mod tests {
         );
         assert_eq!(
             manager
-                .execute(request(&first.session_id, "cat marker", ""))
+                .execute(request(&first.session_id, "cat /workspace/marker", ""))
                 .await
                 .unwrap()
                 .stdout
@@ -3047,20 +3047,17 @@ mod tests {
 
         // The fixture uses a 64 MiB block device.
         let full = manager.execute(request(&first.session_id,
-            "LC_ALL=C dd if=/dev/zero of=fill bs=1M count=65; result=$?; rm -f fill; exit $result", "")).await.unwrap();
+            "LC_ALL=C dd if=/dev/zero of=/workspace/fill bs=1M count=65; result=$?; rm -f /workspace/fill; exit $result", "")).await.unwrap();
         assert_ne!(full.exit_code, 0);
         assert!(full.stderr.contains("No space left on device"), "{full:?}");
         manager.release_and_destroy_session(&first.session_id).await;
         assert!(crate::volume::owned(&cfg).await.unwrap().is_empty());
         let next = manager
-            .execute(request("", "pwd && cat marker", &scoped))
+            .execute(request("", "cat /workspace/marker", &scoped))
             .await
             .unwrap();
         assert_ne!(first.session_id, next.session_id);
-        assert_eq!(
-            (next.exit_code, next.stdout.trim()),
-            (0, "/workspace\npersisted")
-        );
+        assert_eq!((next.exit_code, next.stdout.trim()), (0, "persisted"));
         manager.release_and_destroy_session(&next.session_id).await;
         assert!(crate::volume::owned(&cfg).await.unwrap().is_empty());
         let missing = manager

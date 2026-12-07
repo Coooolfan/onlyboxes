@@ -120,7 +120,6 @@ pub(crate) async fn create_terminal_session_box(
                 &lease.mount,
                 "/workspace",
             ));
-        box_options.working_dir = Some("/workspace".into());
     }
     let litebox = run_with_shutdown_and_deadline(
         runtime.create(box_options, Some(box_name.trim().to_owned())),
