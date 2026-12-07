@@ -1,3 +1,5 @@
+import { PersistentStorageDiagram } from '../../features/docs/PersistentStorageDiagram'
+
 export const meta = {
   title: '持久化存储',
   description: '为终端沙盒配置 S3 兼容存储，让新会话可以继续使用上一次会话留下的工作目录。',
@@ -91,6 +93,19 @@ curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
 - 卷仍在使用时返回 `409 volume_in_use`。
 - 接受删除后返回 `202`，同时停止接受新挂载；Worker 清理完卷前缀下的 S3 对象后，查询详情返回 `404`。
 - 若桶开启了版本控制，历史对象版本仍按桶的生命周期规则保留。
+
+## 细节
+
+<PersistentStorageDiagram className="mt-6" />
+
+持久化卷统一在**宿主机块设备与文件系统层**实现，向上以普通宿主机目录挂载到沙盒的 `/workspace`，不依赖具体沙盒运行时的存储驱动，因此 Docker 与 BoxLite 可以直接交接同一卷并保留完整 POSIX 语义。
+
+维护时需了解的几条边界：
+
+- **异步落盘**：写入先经 Linux page cache 与 64 MiB 内存块缓存，后台异步上传到 S3；长会话可主动执行 `sync -f /workspace` 落盘，会话正常释放后保证全部同步。
+- **独立守护进程**：挂载由脱离 Worker 进程组的守护进程管理，Worker 重启不会中断卷挂载（systemd 需配 `KillMode=process`）。
+- **单写者保护**：依靠 Console 准入、宿主机锁和 S3 静态标记 `s3backer-mounted` 协作保证，无自动过期机制；节点失联时保持阻塞，避免脑裂损坏 ext4。
+- **空间回收**：删除文件占用的 S3 对象在卷释放阶段通过 `FITRIM` 回收，不影响运行期命令速度。
 
 ## 管理员手动恢复卷
 

@@ -1,3 +1,5 @@
+import { PersistentStorageDiagram } from '../../features/docs/PersistentStorageDiagram'
+
 export const meta = {
   title: 'Persistent Storage',
   description: 'Configure S3-compatible storage so a new terminal session can reopen the workspace from a previous session.',
@@ -91,6 +93,19 @@ Use the same execution token with `GET /api/v1/volumes` to list volumes and `DEL
 - Returns `409 volume_in_use` if the volume is still mounted.
 - Returns `202` once deletion is accepted and blocks new mounts; after the Worker removes all S3 objects under the volume prefix, the details endpoint returns `404`.
 - If bucket versioning is enabled, historical object versions follow the bucket's lifecycle rules.
+
+## Details
+
+<PersistentStorageDiagram className="mt-6" />
+
+Persistent volumes are implemented at the **host block-device and filesystem layer** and exposed to sandboxes as a plain host directory at `/workspace`. Because storage is decoupled from sandbox runtime drivers, Docker and BoxLite Workers can hand off the same volume while preserving full POSIX semantics.
+
+Key operational boundaries:
+
+- **Asynchronous durability**: Writes go through the Linux page cache and a 64 MiB in-memory block cache before uploading asynchronously to S3. Run `sync -f /workspace` to flush early during a long session; clean release guarantees full durability.
+- **Detached supervisors**: Each mount is managed outside the Worker process group so Worker restarts do not interrupt active volumes (set `KillMode=process` under systemd).
+- **Single-writer safety**: Exclusivity relies on Console admission, host-local locks, and the static S3 marker `s3backer-mounted` with no auto-expiry; when a Worker disappears, mounts stay blocked to avoid split-brain ext4 corruption.
+- **Space reclamation**: Freed blocks from deleted files are reclaimed from S3 via `FITRIM` during release without slowing down runtime commands.
 
 ## Manually recover a blocked volume
 
