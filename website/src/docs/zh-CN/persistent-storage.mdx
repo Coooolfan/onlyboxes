@@ -1,6 +1,6 @@
 export const meta = {
   title: '持久化存储',
-  description: '为终端沙盒配置 S3 兼容存储，让新会话可以继续使用上一次留下的工作目录。',
+  description: '为终端沙盒配置 S3 兼容存储，让新会话可以继续使用上一次会话留下的工作目录。',
   section: '集成',
   order: 75,
   slug: 'persistent-storage',
@@ -8,37 +8,39 @@ export const meta = {
 
 # 持久化存储
 
-如果希望沙盒关闭后仍能使用项目源码、依赖或构建产物，可以给终端会话挂载持久化卷。沙盒从 `/workspace` 启动，写入这个目录的文件会随卷保留。旧会话结束并释放卷后，即使新会话被调度到另一台已启用持久化存储的 Worker，也能从同一目录继续工作。
+如果希望沙盒关闭后仍能保留项目源码、依赖或构建产物，可以为终端会话挂载持久化卷。卷挂载到沙盒的 `/workspace` 目录，写入该目录的文件会随卷保留。旧会话结束并释放卷后，新会话挂载同一卷即可继续读写原有数据。
+
+## 提醒
+
+- 受 Linux NBD 设备限制，当前仅支持 Linux 环境下的 `worker-docker` 和 `worker-boxlite`。
+- 请将启用持久化存储的 Worker 与 S3 兼容存储部署在同一高速内网中，**不要通过公网连接**。
+- 当前版本仅依赖基础 S3 对象读写接口，阿里云 OSS 等常见 S3 兼容存储均可直接使用。后续如引入基于条件写的分布式锁，可能要求对象存储完整支持 `If-Match` / `If-None-Match` 语义。
 
 ## 1. 配置 Console 和 Worker
 
-在 Linux amd64 或 arm64 宿主机上部署 `worker-docker` 或 `worker-boxlite`。单个可执行文件内置 S3 存储工具，首次使用卷时自动解包。准备一个 S3 兼容桶，并让 Worker 能使用空闲的 Linux NBD 设备、挂载 ext4 文件系统。
+在 Linux amd64 或 arm64 宿主机上部署 `worker-docker` 或 `worker-boxlite`。二进制内置 S3 存储工具，首次使用卷时自动解包。提前准备一个 S3 兼容桶，并确保宿主机具备空闲的 Linux NBD 设备和 ext4 挂载能力。
 
-- **Docker**：确保 Docker 守护进程能通过与 Worker 相同的宿主机路径访问挂载目录。若 Worker 本身运行在容器中，以共享挂载传播的方式将宿主机的 `/var/lib/onlyboxes/volumes` 绑定到容器内的同一路径。
-- **BoxLite**：确保宿主机支持 KVM，并允许 BoxLite 的隔离进程访问其运行时目录和主目录。重启 Worker 时保留原有 Worker ID 和 `WORKER_BOXLITE_HOME`，以便恢复会话。
+- **权限要求**：在需要处理卷的 Worker 上设置 `WORKER_PERSISTENT_VOLUME_ENABLED=true`（默认 `false`）。启用后，Worker 必须以 `root` 运行并具备有效的 `CAP_SYS_ADMIN` 权限；启动检查失败或无法从 Console 获取存储配置时，Worker 会报错退出。
+- **NBD 设备数**：Linux `nbd` 内核模块默认仅提供 `16` 个设备（即单台 Worker 最多同时挂载 16 个活跃卷）。如需更高并发，可调大 `nbds_max`（例如 `modprobe nbd nbds_max=128 max_part=0`，并通过 `/etc/modprobe.d/nbd.conf` 持久化）；每个活跃卷最高会占用约 `64 MiB` 的块缓存内存，请结合宿主机内存规划并发数。
+- **容器化部署**：若 `worker-docker` 运行在容器中，需以共享挂载传播（`rshared`）方式将宿主机的 `/var/lib/onlyboxes/volumes` 绑定到容器内同一路径。
+- **服务管理**：若由 systemd 管理 Worker，在 `[Service]` 中设置 `KillMode=process`，避免 Worker 重启时中断卷管理进程。停止 Worker 所在容器或关闭宿主机前，先结束使用卷的会话并等待卷释放完成。
 
-如果由 systemd 管理 Worker，在服务的 `[Service]` 中设置 `KillMode=process`，让卷管理进程在 Worker 重启时继续运行。停止 Worker 所在的容器或关闭宿主机之前，先结束使用卷的会话，并等待同步完成、卷释放。
-
-在需要处理卷的 Worker 上设置 `WORKER_PERSISTENT_VOLUME_ENABLED=true`，默认值为 `false`。启用后，Worker 必须以 root 运行并具备有效的 `CAP_SYS_ADMIN`。如果启动检查失败，或者未能从 Console 获取并安装存储配置，Worker 会报错退出。
-
-在 Console 设置以下环境变量。Console 校验 Worker 凭据后，通过注册连接向已启用卷功能的 Worker 下发配置。Worker 跨不受信任的网络连接 Console 时，使用 TLS 保护 gRPC 连接。
+在 Console 设置以下环境变量。Console 校验 Worker 凭据后，会在注册连接时自动下发给已启用卷功能的 Worker：
 
 | Console 环境变量 | 用途 |
 | --- | --- |
-| `CONSOLE_VOLUME_ENDPOINT` | Worker 能访问的 S3 端点 |
+| `CONSOLE_VOLUME_ENDPOINT` | Worker 可访问的 S3 端点 |
 | `CONSOLE_VOLUME_BUCKET_NAME` | 已创建的桶名 |
 | `CONSOLE_VOLUME_AK`、`CONSOLE_VOLUME_SK` | S3 访问密钥 ID 和密钥 |
 | `CONSOLE_VOLUME_SIZE` | 每个卷的固定逻辑容量，例如 `1G` |
-| `CONSOLE_VOLUME_PREFIX` | 可选的桶内对象键前缀，默认 `onlyboxes`。 |
-| `CONSOLE_VOLUME_REGION` | 可选的签名地域。设置时使用虚拟主机寻址，省略时使用路径寻址。 |
+| `CONSOLE_VOLUME_PREFIX` | 可选的桶内对象键前缀，默认 `onlyboxes` |
+| `CONSOLE_VOLUME_REGION` | 可选的签名地域；设置时使用虚拟主机寻址，省略时使用路径寻址 |
 
-请在创建卷之前确定容量和前缀。比如前缀为 `sandbox/prod` 时，卷对象存放在 `sandbox/prod/<卷哈希>/`。容量格式和修改设置对已有卷的影响见 [Console 配置](/zh-CN/docs/console-config)。
-
-凭据需要能列举桶，并读写和删除卷前缀下的对象。使用阿里云 OSS 时，建议让 Worker 与桶位于同一地域，使用内网端点。修改配置后重启 Console，Worker 重连时获取配置。
+请在创建卷前确定容量和前缀（例如前缀为 `sandbox/prod` 时，卷对象存放在 `sandbox/prod/<卷哈希>/`），详细说明见 [Console 配置](/zh-CN/docs/console-config)。凭据需要具备列举桶以及读写、删除卷前缀下对象的权限。修改配置后重启 Console，Worker 会在重连时获取新配置。
 
 ## 2. 通过 Console API 创建卷
 
-将 `CONSOLE_URL` 设为 Console 根地址，`ACCESS_TOKEN` 设为使用该卷的账号执行令牌。传入卷名 `project`，Console 会调度支持持久化存储的 Worker 初始化该卷。
+将 `CONSOLE_URL` 设为 Console 根地址，`ACCESS_TOKEN` 设为账号执行令牌，创建名为 `project` 的卷：
 
 ```bash
 curl -sS "$CONSOLE_URL/api/v1/volumes" \
@@ -47,13 +49,13 @@ curl -sS "$CONSOLE_URL/api/v1/volumes" \
   -d '{"volume_id":"project"}'
 ```
 
-首次创建返回 `202`。查询 `GET /api/v1/volumes/project`，等 `status` 变为 `ready` 再挂载。用同一账号重复提交同一卷名会返回现有卷。该卷可以供 Docker 和 BoxLite 的会话接力使用。
+首次创建返回 `202`，轮询 `GET /api/v1/volumes/project` 待 `status` 变为 `ready` 后即可挂载。同一账号重复提交相同卷名会返回现有卷。
 
-每个新卷按 Console 的 `CONSOLE_VOLUME_SIZE` 格式化为 ext4。卷就绪后，详情中的 `size_bytes` 表示逻辑容量。在沙盒内可用 `df -h /workspace` 查看文件系统的可用空间。新卷就绪时，S3 里存的是 ext4 初始化产生的非零块。后续存储占用随非零块写入而变化。
+新卷会按 `CONSOLE_VOLUME_SIZE` 格式化为 ext4，就绪后详情中的 `size_bytes` 表示逻辑容量（沙盒内可用 `df -h /workspace` 查看可用空间）。S3 仅存储非零数据块，实际占用随写入数据变化。
 
-## 3. 在新会话中读回文件
+## 3. 挂载卷并验证跨会话持久化
 
-第一次请求省略 `session_id`，让 Console 创建会话并挂载 `project`。
+首次请求省略 `session_id`，让 Console 创建新会话并挂载 `project`：
 
 ```bash
 curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
@@ -62,7 +64,16 @@ curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
   -d '{"volume_id":"project","command":"printf ready > /workspace/state.txt"}'
 ```
 
-若要继续使用当前沙盒，后续请求带上返回的 `session_id` 即可。若要验证跨会话持久化，等租约到期、Worker 完成同步并释放卷，再发起下面的请求。新会话的 `stdout` 应为 `ready`。
+- **继续使用当前沙盒**：后续请求带上首次响应返回的 `session_id`（替换 `<session-id>`），无需重复传 `volume_id`：
+
+```bash
+curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"session_id":"<session-id>","command":"ls -la /workspace"}'
+```
+
+- **验证跨会话持久化**：等旧会话租约到期、Worker 完成同步并释放卷后，**省略 `session_id`** 再发起下面的请求创建新会话。返回的 `stdout` 应为 `ready`：
 
 ```bash
 curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
@@ -71,33 +82,37 @@ curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
   -d '{"volume_id":"project","command":"cat /workspace/state.txt"}'
 ```
 
-使用任务 API 时，将 `capability` 设为 `terminalExec`，把卷名放在 `input.volume_id`。两个 REST 接口的参数见 [Console API 参考](/zh-CN/docs/console-api)。
-
-一个卷同时供一个沙盒使用。卷仍被占用或尚未就绪时，Console 拒绝创建挂载该卷的新会话。同步失败时，Worker 保留占用并重试清理。运行中的进程和 `/tmp` 中的文件随原沙盒结束。
-
-## Docker 与 BoxLite 之间的交接
-
-等原 Worker 同步并释放卷后，用同一账号和相同的 `volume_id` 创建新会话，省略旧的 `session_id`。只要两个 Worker 使用同一套存储配置，新会话调度到 Docker 或 BoxLite 都能在 `/workspace` 继续使用原有文件。
-
-原 Worker 临时失联时，Console 会等它重连并确认卷已释放。原 Worker 从 Console 移除后，如果之前的挂载尝试都已有结果，使用同一存储后端的其他 Worker 可以通过 S3 确认卷是否已释放。如果仍有挂载结果不明，或卷的 S3 挂载标记一直存在，新挂载和删除会保持阻塞，需要管理员手动处理。
+一个卷同一时刻只能挂载到一个沙盒；卷仍被占用或尚未就绪时，新挂载请求会被拒绝。同步失败时 Worker 会保留占用并重试清理。旧沙盒的进程和 `/tmp` 文件不会随卷保留。原会话释放卷后，新会话无论是调度到 Docker 还是 BoxLite Worker，都能在 `/workspace` 中继续访问原有文件。
 
 ## 查看和删除卷
 
-用同一执行令牌调用 `GET /api/v1/volumes` 查看该账号的卷。用 `DELETE /api/v1/volumes/project` 删除卷。卷仍在使用时返回 `409 volume_in_use`。接受删除后返回 `202`，卷停止接受新挂载。Worker 清理卷前缀下的 S3 对象后，查询详情返回 `404`。如果桶开启了版本控制，历史对象版本仍按桶的生命周期规则保留。
+使用同一执行令牌调用 `GET /api/v1/volumes` 查看卷列表，调用 `DELETE /api/v1/volumes/project` 删除卷：
+
+- 卷仍在使用时返回 `409 volume_in_use`。
+- 接受删除后返回 `202`，同时停止接受新挂载；Worker 清理完卷前缀下的 S3 对象后，查询详情返回 `404`。
+- 若桶开启了版本控制，历史对象版本仍按桶的生命周期规则保留。
 
 ## 管理员手动恢复卷
 
-原 Worker 只是临时离线时，先让同一台 Worker 使用原 ID 和原运行目录重连。如果卷仍有会话占用，结束该会话或等租约到期，让 Worker 完成同步和释放。
+- **原 Worker 仅临时离线**：让该 Worker 使用原 ID 和原运行目录重连，再结束占用会话或等待租约到期即可自动同步并释放，无需手动恢复。
+- **原 Worker 已退役**：按以下步骤确认停写并清理 S3 残留标记。对于 `ready` 卷，如果 `persistent_volume_mount_attempts` 中没有该卷的未确认记录，清理完 S3 标记并移除原 Worker 后即可直接由其他 Worker 重新挂载，**无需修改 Console 数据库**；只有存在未确认的挂载记录，或卷卡在 `creating` / `deleting`（返回 `volume_manual_recovery_required`）时，才需要停止 Console 并执行下方的恢复 SQL。
 
-原 Worker 已退役时，先按下面的步骤核对卷并确认停写。卷为 `creating` 或 `deleting` 且详情返回 `volume_manual_recovery_required` 时，Console 已暂停后台重试。
+### 前置检查与清理
 
-1. **确认卷和原 Worker。** 使用受影响账号的执行令牌查询 `GET /api/v1/volumes/{volume_id}`。在 Console 的 SQLite 数据库中按 `owner_id` 和 `volume_id` 查询 `persistent_volumes`，核对 `status`、`mount_node` 和 `mount_session`，并在 `persistent_volume_mount_attempts` 中检查同一卷的待确认挂载和 `expires_at_unix_ms`。数据库位置由 `CONSOLE_DB_PATH` 指定。对于 `creating` 或 `deleting`，在卷记录中查看 `operation_node` 和 `operation_until_unix_ms`，并等操作截止时间过去。
-2. **确认原 Worker 已停止写入。** 在原宿主机及 Worker 所用的挂载命名空间中，核对对应沙盒、卷管理进程和 NBD 存储进程均已停止，且 `/var/lib/onlyboxes/volumes/active/<卷哈希>/data` 已卸载。若原宿主机不可达，通过基础设施确认它已关机且不会重新启动，或已销毁。在确认停写前保留阻塞。若原宿主机有未同步的数据，先保留本地状态用于恢复。确认宿主机关机只能排除继续写入，磁盘上未同步的数据仍可能丢失。若 Worker 仍在 Console 中登记，确认它退役后通过 Console 移除该 Worker。
-3. **备份并清理残留标记。** 停止 Console，备份 SQLite 数据库和该卷在原 S3 后端的对象。卷哈希是 UTF-8 字符串 `obx:<account_id>:<volume_id>` 的 SHA-256 十六进制值。用原来的桶和前缀定位 `<前缀>/<卷哈希>/s3backer-mounted`。确认标记已无活动写入者后，仅删除这个标记对象，保留卷前缀下的其他对象。
+1. **核对卷状态与原 Worker**
+   - 调用 `GET /api/v1/volumes/{volume_id}` 查看状态。
+   - 在 Console SQLite（路径由 `CONSOLE_DB_PATH` 指定）中按 `owner_id` 和 `volume_id` 查询 `persistent_volumes`（关注 `status`、`mount_node`、`mount_session`、`operation_node`、`operation_until_unix_ms`）以及 `persistent_volume_mount_attempts`（关注 `expires_at_unix_ms`），并等待对应截止时间过去。
+2. **确认原 Worker 已停止写入**
+   - 在原宿主机及其挂载命名空间中，确认对应沙盒、卷管理进程和 NBD 进程均已停止，且 `/var/lib/onlyboxes/volumes/active/<卷哈希>/data` 已卸载。
+   - 若原宿主机不可达，需通过基础设施确认它已关机且不会重启，或已销毁（确认停写前保持阻塞；关机可排除继续写入，但未同步的本地数据可能丢失，如有需要请先保留本地状态）。
+   - 确认退役后，从 Console 移除该 Worker。
+3. **备份并清理 S3 残留标记**
+   - 停止 Console，备份 SQLite 数据库及该卷在原 S3 后端的对象。
+   - 卷哈希为 UTF-8 字符串 `obx:<account_id>:<volume_id>` 的 SHA-256 十六进制值。定位 `<前缀>/<卷哈希>/s3backer-mounted`，确认已无活动写入者后**仅删除该标记对象**，保留其余对象。
 
-### 恢复 `ready` 卷
+### 恢复 `ready` 卷（仅存在未确认挂载记录时）
 
-如果仍有未确认的挂载记录，等这些记录的截止时间全部过去，然后在仍处于停止状态的 Console 数据库中执行下面的 SQL。将 `acc_example` 和 `project` 替换为实际的账号 ID 和卷名。SQL 只清理该卷已过期的挂载尝试，保留卷记录和最后挂载位置，由其他 Worker 再检查 S3。
+确认未确认挂载记录的截止时间均已过去后，在 Console 保持停止的状态下执行以下 SQL（替换 `acc_example` 和 `project`）：
 
 ```sql
 BEGIN IMMEDIATE;
@@ -116,16 +131,16 @@ SELECT changes();
 COMMIT;
 ```
 
-重启 Console，让使用原 S3 后端的 Worker 连接。用受影响的账号和同一 `volume_id` 发起新会话，省略旧的 `session_id`，在 `/workspace` 读回已知文件。如果原意是删除卷，改用卷删除 API 并确认详情最终返回 `404`。
+重启 Console 并连接使用原 S3 后端的 Worker。用受影响账号和同一 `volume_id` 发起新会话（省略旧 `session_id`），验证可在 `/workspace` 读回文件；若原意是删除卷，则调用删除 API 并确认详情最终返回 `404`。
 
 ### 恢复 `creating` 或 `deleting` 卷
 
-完成前面的停写确认和备份后，核对 Console 当前使用的是这次操作原来的 S3 后端。确认桶和对象前缀后，根据卷状态处理。
+完成前置检查与备份后，确认 Console 当前指向原 S3 后端，按卷状态处理对象数据：
 
-- **`deleting`**：保留前缀下剩余的卷对象，让 Worker 继续删除。
-- **`creating`**：如果前缀下没有卷数据，Worker 会重新初始化。如果已有数据，先确认其中的 ext4 文件系统已完成初始化，再交给 Worker 接续。如果只留下部分初始化数据，保留备份，并在确认可以舍弃该卷数据后清空该卷前缀再重试。
+- **`deleting`**：保留前缀下剩余对象，交给 Worker 继续清理。
+- **`creating`**：前缀下无数据时 Worker 会重新初始化；已有数据时先确认 ext4 初始化是否完整，不完整则保留备份并在确认可舍弃后清空该卷前缀再重试。
 
-保持 Console 停止，将下面的账号 ID、卷名和原 Worker 的节点 ID 替换为实际值后执行。确认 SQL 返回 `1`，再启动 Console。后台任务会为该卷选择 Worker。创建完成时卷变为 `ready`，删除完成时详情返回 `404`。
+保持 Console 停止，替换账号 ID、卷名和原 Worker 节点 ID 后执行以下 SQL，确认返回 `1` 后重启 Console。后台任务会自动调度 Worker 继续处理（创建完成后变为 `ready`，删除完成后返回 `404`）：
 
 ```sql
 BEGIN IMMEDIATE;
