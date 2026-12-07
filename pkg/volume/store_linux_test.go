@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/api/volumeproto"
@@ -91,5 +92,15 @@ func TestVolumeStoreUsesConfiguredObjectPrefix(t *testing.T) {
 	}
 	if err := store.delete(context.Background(), key); err != nil || !deleted.Load() {
 		t.Fatalf("configured prefix deletion failed: %v", err)
+	}
+}
+
+func TestFITRIMRangeABI(t *testing.T) {
+	if got := unsafe.Sizeof(fstrimRange{}); got != 24 {
+		t.Fatalf("sizeof(fstrimRange) = %d, want 24", got)
+	}
+	wantIoctl := uintptr((3 << 30) | (24 << 16) | ('X' << 8) | 121)
+	if ioctlFITRIM != wantIoctl {
+		t.Fatalf("ioctlFITRIM = 0x%x, want 0x%x", ioctlFITRIM, wantIoctl)
 	}
 }

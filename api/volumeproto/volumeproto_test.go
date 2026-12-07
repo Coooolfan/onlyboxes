@@ -34,4 +34,22 @@ func TestNormalizeConfigAndHelpers(t *testing.T) {
 	if got := ObjectPrefix(cfg.GetPrefix(), "abc"); got != "sandbox/prod/abc/" {
 		t.Fatalf("ObjectPrefix = %q", got)
 	}
+	if _, err := NormalizeConfig(&registryv1.PersistentVolumeConfig{
+		Endpoint:        "http://storage.example",
+		Bucket:          "volumes",
+		AccessKeyId:     "ak",
+		SecretAccessKey: "sk",
+		Size:            "64K",
+	}); err == nil {
+		t.Fatal("expected 64K volume size to be rejected")
+	}
+	if _, err := NormalizeConfig(&registryv1.PersistentVolumeConfig{
+		Endpoint:        "http://storage.example",
+		Bucket:          "volumes",
+		AccessKeyId:     "ak",
+		SecretAccessKey: "sk",
+		Size:            "128K",
+	}); err != nil {
+		t.Fatalf("expected 128K volume size to be accepted: %v", err)
+	}
 }

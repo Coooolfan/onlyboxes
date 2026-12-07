@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -16,10 +17,23 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"golang.org/x/sys/unix"
 )
+
+const (
+	volumeBlockSizeBytes = 128 * 1024
+	// Linux <linux/fs.h>: #define FITRIM _IOWR('X', 121, struct fstrim_range)
+	ioctlFITRIM = 0xC0185879
+)
+
+type fstrimRange struct {
+	Start  uint64
+	Len    uint64
+	MinLen uint64
+}
 
 type storage struct {
 	Lease
@@ -113,7 +127,8 @@ func (s *storage) startServer(mode string) error {
 	args := []string{
 		"-f", "-U", s.nbdSocket(),
 		filepath.Join(s.tools, "lib", "plugin.so"),
-		"blockSize=64K", "blockCacheSize=1024", "listBlocks=true",
+		"blockSize=128K", "blockCacheSize=512", "listBlocks=true",
+		"md5CacheSize=0", "md5CacheTime=0", "minWriteDelay=0",
 		"accessFile=" + filepath.Join(s.Config, "access"),
 		"statsFileMirror=" + filepath.Join(s.dir(), "stats"),
 		"statsFileMirrorInterval=1000",
@@ -233,7 +248,7 @@ func (s *storage) attach(mode string) (int64, error) {
 	if err := os.Mkdir(s.Mount, 0700); err != nil {
 		return 0, err
 	}
-	if err := unix.Mount(s.device, s.Mount, "ext4", unix.MS_NODEV|unix.MS_NOSUID, ""); err != nil {
+	if err := unix.Mount(s.device, s.Mount, "ext4", unix.MS_NODEV|unix.MS_NOSUID|unix.MS_NOATIME, ""); err != nil {
 		return 0, err
 	}
 	s.mounted = true
@@ -278,6 +293,19 @@ func (s *storage) verify() error {
 	}
 }
 
+func trimMount(fd int) error {
+	r := fstrimRange{
+		Start:  0,
+		Len:    math.MaxUint64,
+		MinLen: volumeBlockSizeBytes,
+	}
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), ioctlFITRIM, uintptr(unsafe.Pointer(&r)))
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
 func (s *storage) release() error {
 	if s.mounted {
 		if err := s.verify(); err != nil {
@@ -286,6 +314,9 @@ func (s *storage) release() error {
 		f, err := os.Open(s.Mount)
 		if err != nil {
 			return err
+		}
+		if trimErr := trimMount(int(f.Fd())); trimErr != nil && !errors.Is(trimErr, unix.EOPNOTSUPP) {
+			fmt.Fprintf(os.Stderr, "volume trim skipped: key=%s err=%v\n", s.Key, trimErr)
 		}
 		err = unix.Syncfs(int(f.Fd()))
 		f.Close()

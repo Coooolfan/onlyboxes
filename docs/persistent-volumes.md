@@ -21,7 +21,7 @@ Configure the persistent storage backend on Console. Console supplies the settin
 | `CONSOLE_VOLUME_PREFIX` | Optional object key prefix within the bucket, e.g. `sandbox/prod`. Defaults to `onlyboxes`. |
 | `CONSOLE_VOLUME_REGION` | Optional signing region. Workers use virtual-host addressing when set and path-style addressing when omitted. |
 
-The endpoint must be reachable from the Worker. For OSS, use a same-region internal endpoint and the corresponding signing region and virtual-host addressing. Give the credentials permission to list the bucket and read, write, and delete objects under its volume prefixes. The block size is 64 KiB and the cache holds 1024 blocks.
+The endpoint must be reachable from the Worker. For OSS, use a same-region internal endpoint and the corresponding signing region and virtual-host addressing. Give the credentials permission to list the bucket and read, write, and delete objects under its volume prefixes. The block size is 128 KiB and the cache holds 512 blocks.
 
 ## Create and use a volume
 

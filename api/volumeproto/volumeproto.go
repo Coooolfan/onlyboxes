@@ -95,8 +95,8 @@ func NormalizeConfig(cfg *registryv1.PersistentVolumeConfig) (*registryv1.Persis
 	size := strings.ToUpper(sizeRaw)
 	count, err := strconv.ParseUint(size[:len(size)-1], 10, 63)
 	shift := 10 * (strings.IndexByte("KMGTPE", size[len(size)-1]) + 1)
-	if err != nil || count > uint64((1<<63-1)>>shift) || count<<shift < 64*1024 || (count<<shift)%(64*1024) != 0 {
-		return nil, errors.New("volume size must be a multiple of 64 KiB within the supported range")
+	if err != nil || count > uint64((1<<63-1)>>shift) || count<<shift < 128*1024 || (count<<shift)%(128*1024) != 0 {
+		return nil, errors.New("volume size must be a multiple of 128 KiB within the supported range")
 	}
 
 	prefix := "onlyboxes"
