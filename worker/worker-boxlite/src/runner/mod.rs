@@ -91,6 +91,7 @@ pub async fn run(shutdown: CancellationToken, cfg: Config) -> Result<(), RunnerE
         memory_mib = cfg.python_exec_memory_mib,
         cpus = cfg.python_exec_cpus,
         max_processes = cfg.python_exec_max_processes,
+        disk_size_gb = cfg.python_exec_disk_size_gb,
         "pythonExec configured"
     );
     tracing::info!(
@@ -98,6 +99,7 @@ pub async fn run(shutdown: CancellationToken, cfg: Config) -> Result<(), RunnerE
         memory_mib = cfg.terminal_exec_memory_mib,
         cpus = cfg.terminal_exec_cpus,
         max_processes = cfg.terminal_exec_max_processes,
+        disk_size_gb = cfg.terminal_exec_disk_size_gb,
         lease_min_sec = cfg.terminal_lease_min_sec,
         lease_max_sec = cfg.terminal_lease_max_sec,
         lease_default_sec = cfg.terminal_lease_default_sec,

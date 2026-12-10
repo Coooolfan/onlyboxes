@@ -11,10 +11,14 @@ const DEFAULT_PYTHON_EXEC_IMAGE: &str = "ghcr.io/astral-sh/uv:python3.12-bookwor
 const DEFAULT_PYTHON_EXEC_MEMORY_MIB: u32 = 256;
 const DEFAULT_PYTHON_EXEC_CPUS: u32 = 1;
 const DEFAULT_PYTHON_EXEC_MAX_PROCESSES: u32 = 128;
+/// Zero keeps BoxLite's default base-image rootfs size.
+const DEFAULT_PYTHON_EXEC_DISK_SIZE_GB: u64 = 0;
 const DEFAULT_TERMINAL_EXEC_IMAGE: &str = "coolfan1024/onlyboxes-runtime:default";
 const DEFAULT_TERMINAL_EXEC_MEMORY_MIB: u32 = 256;
 const DEFAULT_TERMINAL_EXEC_CPUS: u32 = 1;
 const DEFAULT_TERMINAL_EXEC_MAX_PROCESSES: u32 = 128;
+/// Zero keeps BoxLite's default base-image rootfs size.
+const DEFAULT_TERMINAL_EXEC_DISK_SIZE_GB: u64 = 0;
 const DEFAULT_TERMINAL_LEASE_MIN_SEC: u32 = 60;
 const DEFAULT_TERMINAL_LEASE_MAX_SEC: u32 = 1800;
 const DEFAULT_TERMINAL_LEASE_DEFAULT_SEC: u32 = 60;
@@ -49,10 +53,12 @@ pub struct Config {
     pub python_exec_memory_mib: u32,
     pub python_exec_cpus: u32,
     pub python_exec_max_processes: u32,
+    pub python_exec_disk_size_gb: u64,
     pub terminal_exec_image: String,
     pub terminal_exec_memory_mib: u32,
     pub terminal_exec_cpus: u32,
     pub terminal_exec_max_processes: u32,
+    pub terminal_exec_disk_size_gb: u64,
     pub terminal_lease_min_sec: u32,
     pub terminal_lease_max_sec: u32,
     pub terminal_lease_default_sec: u32,
@@ -138,6 +144,10 @@ impl Config {
                 "WORKER_PYTHON_EXEC_MAX_PROCESSES",
                 DEFAULT_PYTHON_EXEC_MAX_PROCESSES,
             ),
+            python_exec_disk_size_gb: src.positive_u64(
+                "WORKER_PYTHON_EXEC_DISK_SIZE_GB",
+                DEFAULT_PYTHON_EXEC_DISK_SIZE_GB,
+            ),
             terminal_exec_image: src.string_value(
                 "WORKER_TERMINAL_EXEC_BOXLITE_IMAGE",
                 DEFAULT_TERMINAL_EXEC_IMAGE,
@@ -151,6 +161,10 @@ impl Config {
             terminal_exec_max_processes: src.positive_u32(
                 "WORKER_TERMINAL_EXEC_MAX_PROCESSES",
                 DEFAULT_TERMINAL_EXEC_MAX_PROCESSES,
+            ),
+            terminal_exec_disk_size_gb: src.positive_u64(
+                "WORKER_TERMINAL_EXEC_DISK_SIZE_GB",
+                DEFAULT_TERMINAL_EXEC_DISK_SIZE_GB,
             ),
             terminal_lease_min_sec,
             terminal_lease_max_sec,
@@ -297,6 +311,30 @@ mod tests {
             DEFAULT_TERMINAL_MAX_ACTIVE_SESSIONS
         );
         std::env::remove_var("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS");
+    }
+
+    #[test]
+    fn load_parses_disk_size_gb() {
+        std::env::remove_var("WORKER_PYTHON_EXEC_DISK_SIZE_GB");
+        std::env::remove_var("WORKER_TERMINAL_EXEC_DISK_SIZE_GB");
+        let defaults = Config::load();
+        assert_eq!(defaults.python_exec_disk_size_gb, 0);
+        assert_eq!(defaults.terminal_exec_disk_size_gb, 0);
+
+        std::env::set_var("WORKER_PYTHON_EXEC_DISK_SIZE_GB", "2");
+        std::env::set_var("WORKER_TERMINAL_EXEC_DISK_SIZE_GB", "10");
+        let configured = Config::load();
+        assert_eq!(configured.python_exec_disk_size_gb, 2);
+        assert_eq!(configured.terminal_exec_disk_size_gb, 10);
+
+        std::env::set_var("WORKER_PYTHON_EXEC_DISK_SIZE_GB", "0");
+        std::env::set_var("WORKER_TERMINAL_EXEC_DISK_SIZE_GB", "-4");
+        let fallback = Config::load();
+        assert_eq!(fallback.python_exec_disk_size_gb, 0);
+        assert_eq!(fallback.terminal_exec_disk_size_gb, 0);
+
+        std::env::remove_var("WORKER_PYTHON_EXEC_DISK_SIZE_GB");
+        std::env::remove_var("WORKER_TERMINAL_EXEC_DISK_SIZE_GB");
     }
 
     #[test]

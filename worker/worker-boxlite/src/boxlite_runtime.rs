@@ -490,6 +490,7 @@ fn build_python_exec_box_options(cfg: &Config) -> BoxOptions {
     let mut options = BoxOptions {
         cpus: Some(resolve_cpus(cfg.python_exec_cpus)),
         memory_mib: Some(cfg.python_exec_memory_mib),
+        disk_size_gb: resolve_disk_size_gb(cfg.python_exec_disk_size_gb),
         rootfs: RootfsSpec::Image(cfg.python_exec_image.clone()),
         auto_delete: Some(0),
         entrypoint: Some(vec!["sleep".to_owned()]),
@@ -505,6 +506,7 @@ fn build_terminal_exec_box_options(cfg: &Config) -> BoxOptions {
     let mut options = BoxOptions {
         cpus: Some(resolve_cpus(cfg.terminal_exec_cpus)),
         memory_mib: Some(cfg.terminal_exec_memory_mib),
+        disk_size_gb: resolve_disk_size_gb(cfg.terminal_exec_disk_size_gb),
         rootfs: RootfsSpec::Image(cfg.terminal_exec_image.clone()),
         auto_delete: Some(0),
         detach: true,
@@ -809,6 +811,10 @@ fn resolve_cpus(cpus: u32) -> u8 {
     cpus.clamp(1, u8::MAX as u32) as u8
 }
 
+fn resolve_disk_size_gb(disk_size_gb: u64) -> Option<u64> {
+    (disk_size_gb > 0).then_some(disk_size_gb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,10 +875,12 @@ mod tests {
             python_exec_memory_mib: 256,
             python_exec_cpus: 1,
             python_exec_max_processes: 128,
+            python_exec_disk_size_gb: 0,
             terminal_exec_image: "coolfan1024/onlyboxes-runtime:default".to_owned(),
             terminal_exec_memory_mib: 256,
             terminal_exec_cpus: 1,
             terminal_exec_max_processes: 128,
+            terminal_exec_disk_size_gb: 8,
             terminal_lease_min_sec: 60,
             terminal_lease_max_sec: 1800,
             terminal_lease_default_sec: 60,
@@ -903,6 +911,7 @@ mod tests {
             Some(vec![TERMINAL_EXEC_IDLE_COMMAND.to_owned()])
         );
         assert_eq!(options.auto_delete, Some(0));
+        assert_eq!(options.disk_size_gb, Some(8));
         assert!(options.ports.is_empty());
         assert!(options.detach);
     }
@@ -927,10 +936,12 @@ mod tests {
             python_exec_memory_mib: 256,
             python_exec_cpus: 1,
             python_exec_max_processes: 128,
+            python_exec_disk_size_gb: 0,
             terminal_exec_image: "coolfan1024/onlyboxes-runtime:default".to_owned(),
             terminal_exec_memory_mib: 256,
             terminal_exec_cpus: 1,
             terminal_exec_max_processes: 128,
+            terminal_exec_disk_size_gb: 0,
             terminal_lease_min_sec: 60,
             terminal_lease_max_sec: 1800,
             terminal_lease_default_sec: 60,
@@ -954,6 +965,7 @@ mod tests {
         let options = build_python_exec_box_options(&cfg);
         assert_eq!(options.entrypoint, Some(vec!["sleep".to_owned()]));
         assert_eq!(options.cmd, Some(vec!["infinity".to_owned()]));
+        assert_eq!(options.disk_size_gb, None);
     }
 
     #[test]

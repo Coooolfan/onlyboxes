@@ -88,10 +88,14 @@ Worker 向 Console 上报二进制中内置的构建版本。
 | `WORKER_PYTHON_EXEC_MEMORY_MIB` | 否 | `256` | Python 虚拟机内存（MiB） |
 | `WORKER_PYTHON_EXEC_CPUS` | 否 | `1` | Python 虚拟机 CPU 数 |
 | `WORKER_PYTHON_EXEC_MAX_PROCESSES` | 否 | `128` | Python 最大进程数 |
+| `WORKER_PYTHON_EXEC_DISK_SIZE_GB` | 否 | `0`（沿用基础镜像大小） | Python 虚拟机根盘虚拟容量（GiB，稀疏按需增长） |
 | `WORKER_TERMINAL_EXEC_BOXLITE_IMAGE` | 否 | `coolfan1024/onlyboxes-runtime:default` | 终端执行镜像 |
 | `WORKER_TERMINAL_EXEC_MEMORY_MIB` | 否 | `256` | 终端虚拟机内存（MiB） |
 | `WORKER_TERMINAL_EXEC_CPUS` | 否 | `1` | 终端虚拟机 CPU 数 |
 | `WORKER_TERMINAL_EXEC_MAX_PROCESSES` | 否 | `128` | 终端最大进程数 |
+| `WORKER_TERMINAL_EXEC_DISK_SIZE_GB` | 否 | `0`（沿用基础镜像大小） | 终端虚拟机根盘虚拟容量（GiB，稀疏按需增长） |
+
+`WORKER_PYTHON_EXEC_DISK_SIZE_GB` 和 `WORKER_TERMINAL_EXEC_DISK_SIZE_GB` 设为 `0` 时沿用基础镜像自带的根盘容量；设为正整数时会在新建微虚拟机时按该容量（不小于基础镜像大小）创建稀疏 COW 根盘并扩展文件系统。该参数仅在新建沙盒时生效，重启已有沙盒不会扩容。安装大型依赖或执行构建任务时建议调大 `WORKER_TERMINAL_EXEC_DISK_SIZE_GB`（例如 `4` 或 `10`）。
 
 默认终端镜像是通用执行镜像，包含 Python 3、Node.js 24、npm、Corepack、常用 shell/文件工具、轻量文档处理库，以及基于 Lightpanda 的 `agent-browser`。LobeHub 专用 sandbox 工具链请使用 `coolfan1024/onlyboxes-runtime:lobehub`。
 

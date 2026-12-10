@@ -52,6 +52,7 @@ Capability behavior:
 - when receiving a `terminalExec` command, worker expects `payload_json` with:
   - `{"command":"...","session_id":"optional","create_if_missing":false,"lease_ttl_sec":60}`
 - `terminalExec` image is configured by `WORKER_TERMINAL_EXEC_BOXLITE_IMAGE`.
+- `pythonExec` and `terminalExec` rootfs disk size can be configured via `WORKER_PYTHON_EXEC_DISK_SIZE_GB` and `WORKER_TERMINAL_EXEC_DISK_SIZE_GB` (in GiB). `0` keeps the base image disk size; a positive integer creates a sparse COW rootfs disk of at least that size when creating a new box (existing boxes are not resized on restart).
 - `terminalExec` session behavior:
   - same `session_id` reuses the same box and keeps filesystem state.
   - missing `session_id` creates a new box/session automatically.
@@ -63,7 +64,7 @@ Capability behavior:
 - `terminalExec` session concurrency:
   - `WORKER_TERMINAL_SESSION_MAX_INFLIGHT` counts `terminalExec` and `terminalResource` commands together, so both can run at once in one session once it is above `1`.
   - concurrent commands share the box and therefore its filesystem, but each runs as an independent `sh -lc` process with its own boxlite `execution_id` and does not share shell state (cwd, environment, shell variables).
-  - concurrent commands share one microVM's resource budget (`WORKER_TERMINAL_EXEC_MEMORY_MIB`, `WORKER_TERMINAL_EXEC_CPUS`, `WORKER_TERMINAL_EXEC_MAX_PROCESSES`); raise those alongside the concurrency cap.
+  - concurrent commands share one microVM's resource budget (`WORKER_TERMINAL_EXEC_MEMORY_MIB`, `WORKER_TERMINAL_EXEC_CPUS`, `WORKER_TERMINAL_EXEC_MAX_PROCESSES`, `WORKER_TERMINAL_EXEC_DISK_SIZE_GB`); raise those alongside the concurrency cap.
   - the worker-level caps (`WORKER_TERMINAL_EXEC_MAX_INFLIGHT`, `WORKER_TERMINAL_RESOURCE_MAX_INFLIGHT`) bound the per-session cap. Raise them too, or a single session can consume the worker's entire quota.
   - a session whose box is still being created makes concurrent callers wait for it; if creation fails they all receive the same error.
 - `terminalExec` cleanup behavior:
@@ -116,8 +117,8 @@ Defaults:
 - Call timeout: `ceil(2.5 * WORKER_HEARTBEAT_INTERVAL_SEC)` (default heartbeat `5s` => `13s`)
 - pythonExec image: `ghcr.io/astral-sh/uv:python3.12-bookworm-slim`
 - terminalExec image: `coolfan1024/onlyboxes-runtime:default`
-- pythonExec memory / cpus / max processes: `256 MiB` / `1` / `128`
-- terminalExec memory / cpus / max processes: `256 MiB` / `1` / `128`
+- pythonExec memory / cpus / max processes / disk size: `256 MiB` / `1` / `128` / `0` (base image disk size)
+- terminalExec memory / cpus / max processes / disk size: `256 MiB` / `1` / `128` / `0` (base image disk size)
 - terminal lease min/max/default: `60s` / `1800s` / `60s`
 - terminal output limit: `1048576` bytes per stream (`stdout`/`stderr`) and per `terminalResource read`
 - terminal max active sessions: unlimited (`0`); values above `2147483647` fail startup before the reconnect loop
@@ -140,10 +141,12 @@ Main environment variables:
 - `WORKER_PYTHON_EXEC_MEMORY_MIB`
 - `WORKER_PYTHON_EXEC_CPUS`
 - `WORKER_PYTHON_EXEC_MAX_PROCESSES`
+- `WORKER_PYTHON_EXEC_DISK_SIZE_GB`
 - `WORKER_TERMINAL_EXEC_BOXLITE_IMAGE`
 - `WORKER_TERMINAL_EXEC_MEMORY_MIB`
 - `WORKER_TERMINAL_EXEC_CPUS`
 - `WORKER_TERMINAL_EXEC_MAX_PROCESSES`
+- `WORKER_TERMINAL_EXEC_DISK_SIZE_GB`
 - `WORKER_TERMINAL_LEASE_MIN_SEC`
 - `WORKER_TERMINAL_LEASE_MAX_SEC`
 - `WORKER_TERMINAL_LEASE_DEFAULT_SEC`
