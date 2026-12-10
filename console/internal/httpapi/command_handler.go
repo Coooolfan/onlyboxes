@@ -60,19 +60,9 @@ type echoCommandResponse struct {
 }
 
 type terminalCommandRequest struct {
-	Command         string `json:"command"`
-	SessionID       string `json:"session_id,omitempty"`
-	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
-	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
-	TimeoutMS       *int   `json:"timeout_ms,omitempty"`
-	RequestID       string `json:"request_id,omitempty"`
-}
-
-type terminalExecPayload struct {
-	Command         string `json:"command"`
-	SessionID       string `json:"session_id,omitempty"`
-	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
-	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
+	grpcserver.TerminalExecPayload
+	TimeoutMS *int   `json:"timeout_ms,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
 }
 
 type computerUseCommandRequest struct {
@@ -208,12 +198,8 @@ func (h *WorkerHandler) TerminalCommand(c *gin.Context) {
 		return
 	}
 
-	payloadJSON, err := json.Marshal(terminalExecPayload{
-		Command:         req.Command,
-		SessionID:       strings.TrimSpace(req.SessionID),
-		CreateIfMissing: req.CreateIfMissing,
-		LeaseTTLSec:     req.LeaseTTLSec,
-	})
+	req.SessionID = strings.TrimSpace(req.SessionID)
+	payloadJSON, err := json.Marshal(req.TerminalExecPayload)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode terminal payload"})
 		return
@@ -349,6 +335,9 @@ func mapTerminalTaskFailure(task grpcserver.TaskSnapshot) (int, string) {
 		message = "terminal command failed"
 	}
 
+	if status := volumeErrorStatus(code); status != 0 {
+		return status, message
+	}
 	switch code {
 	case terminalExecSessionNotFoundCode:
 		return http.StatusNotFound, message

@@ -142,7 +142,7 @@ Executes Python code on a worker and returns the result. Each call runs in an is
 
 ### `terminalExec`
 
-Executes a shell command inside a persistent terminal session, with state preserved across calls (working directory, environment variables, processes).
+Executes a shell command in a terminal session. Reuse the session ID to keep working in the same sandbox while its lease is active.
 
 **Input:**
 

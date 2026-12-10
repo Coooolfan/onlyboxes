@@ -30,6 +30,8 @@ For `terminalResource` validate/read/export operations, the worker probes file m
 - Docker Engine
 - Network access to the control node gRPC endpoint
 
+On Linux amd64 and arm64, set `WORKER_PERSISTENT_VOLUME_ENABLED=true` to enable persistent volumes. See [Persistent Storage](/en/docs/persistent-storage) for host requirements and setup.
+
 ## Starting the worker
 
 Download the matching version of the `worker-docker` binary from the [GitHub releases page](https://github.com/Coooolfan/onlyboxes/releases/latest), then run:
@@ -78,8 +80,9 @@ See the [annotated configuration template](https://github.com/Coooolfan/onlyboxe
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `WORKER_NODE_NAME` | No | | Human-readable node name |
-| `WORKER_VERSION` | No | build version | Version reported to console |
 | `WORKER_LABELS` | No | | CSV labels, e.g. `region=us,owner=team-a` |
+
+The Worker reports its embedded build version to Console.
 
 ### Docker images
 

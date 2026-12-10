@@ -26,6 +26,8 @@ Validation is identical to the environment variable path: an invalid value norma
 
 The loaded config file path is reported once at startup via the `config file loaded` log line.
 
+Console supplies persistent storage settings to Linux Workers during registration. See the [persistent storage instructions](../README.md#persistent-terminal-workspaces) for host requirements and the terminal request.
+
 Public preview is opt-in. Set `WORKER_PROXY_ENABLED=true`, a fixed `WORKER_PROXY_LISTEN_ADDR`, the Nginx-reachable `WORKER_PROXY_ADVERTISE_ADDR` using the same port, and a comma-separated `WORKER_PROXY_SANDBOX_PORTS` list. Boxlite port mappings are fixed when each microVM is created, so routes can only target listed ports. The worker binds every VM mapping to a random loopback port and exposes only its token-protected fixed proxy listener.
 
 See `config.example.toml` in the worker root for a full annotated template.

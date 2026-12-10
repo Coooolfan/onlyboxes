@@ -34,11 +34,11 @@ type listSessionsResponse struct {
 	PageSize int           `json:"page_size"`
 }
 
-func (h *WorkerHandler) SetTerminalSessionRegistry(registry *grpcserver.RegistryService) {
+func (h *WorkerHandler) SetRegistryService(registry *grpcserver.RegistryService) {
 	if h == nil {
 		return
 	}
-	h.sessions = registry
+	h.registry = registry
 }
 
 func (h *WorkerHandler) ListSessions(c *gin.Context) {
@@ -46,7 +46,7 @@ func (h *WorkerHandler) ListSessions(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if h.sessions == nil {
+	if h.registry == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "session registry is unavailable"})
 		return
 	}
@@ -66,7 +66,7 @@ func (h *WorkerHandler) ListSessions(c *gin.Context) {
 		return
 	}
 
-	views := h.sessions.ListTerminalSessions(ownerID, h.nowFn())
+	views := h.registry.ListTerminalSessions(ownerID, h.nowFn())
 	total := len(views)
 	start := (page - 1) * pageSize
 	if start > total {
@@ -94,7 +94,7 @@ func (h *WorkerHandler) GetSession(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if h.sessions == nil {
+	if h.registry == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "session registry is unavailable"})
 		return
 	}
@@ -103,7 +103,7 @@ func (h *WorkerHandler) GetSession(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
 		return
 	}
-	view, found := h.sessions.GetTerminalSession(ownerID, sessionID, h.nowFn())
+	view, found := h.registry.GetTerminalSession(ownerID, sessionID, h.nowFn())
 	if !found {
 		c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
 		return
@@ -116,7 +116,7 @@ func (h *WorkerHandler) DeleteSession(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if h.sessions == nil {
+	if h.registry == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "session registry is unavailable"})
 		return
 	}
@@ -125,7 +125,7 @@ func (h *WorkerHandler) DeleteSession(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
 		return
 	}
-	deleted, err := h.sessions.DeleteTerminalSession(ownerID, sessionID, h.nowFn())
+	deleted, err := h.registry.DeleteTerminalSession(ownerID, sessionID, h.nowFn())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete session"})
 		return
@@ -142,7 +142,7 @@ func (h *WorkerHandler) RenewSessionLease(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if h.sessions == nil {
+	if h.registry == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "session registry is unavailable"})
 		return
 	}
@@ -161,7 +161,7 @@ func (h *WorkerHandler) RenewSessionLease(c *gin.Context) {
 		return
 	}
 
-	view, err := h.sessions.RenewTerminalSessionLease(
+	view, err := h.registry.RenewTerminalSessionLease(
 		c.Request.Context(),
 		ownerID,
 		sessionID,

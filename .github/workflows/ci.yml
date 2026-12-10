@@ -50,12 +50,14 @@ jobs:
               - 'console/**'
             worker-docker:
               - *shared
+              - 'pkg/volume/**'
               - 'worker/worker-docker/**'
             worker-sys:
               - *shared
               - 'worker/worker-sys/**'
             worker-boxlite:
               - *shared
+              - 'pkg/volume/**'
               - 'worker/worker-boxlite/**'
             worker-bridge-e2b:
               - *shared
@@ -83,7 +85,15 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: console/go.mod
-          cache-dependency-path: console/go.sum
+          cache-dependency-path: |
+            api/go.sum
+            console/go.sum
+
+      - name: Check api
+        working-directory: ./api
+        run: |
+          go vet ./...
+          go test ./...
 
       - name: Vet
         run: go vet ./...
@@ -107,7 +117,15 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: worker/worker-docker/go.mod
-          cache-dependency-path: worker/worker-docker/go.sum
+          cache-dependency-path: |
+            pkg/volume/go.sum
+            worker/worker-docker/go.sum
+
+      - name: Check pkg/volume
+        working-directory: ./pkg/volume
+        run: |
+          go vet ./...
+          go test ./...
 
       - name: Vet
         run: go vet ./...
@@ -158,6 +176,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler
           protoc --version
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: pkg/volume/go.mod
+          cache-dependency-path: pkg/volume/go.sum
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable

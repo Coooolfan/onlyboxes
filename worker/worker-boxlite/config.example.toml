@@ -29,12 +29,18 @@ python_exec_boxlite_image = "ghcr.io/astral-sh/uv:python3.12-bookworm-slim"
 python_exec_memory_mib = 256
 python_exec_cpus = 1
 python_exec_max_processes = 128
+# Rootfs COW disk virtual size in GiB (sparse, applied when creating a box).
+# 0 keeps the base image disk size.
+python_exec_disk_size_gb = 0
 
 # terminalExec capability.
 terminal_exec_boxlite_image = "coolfan1024/onlyboxes-runtime:default"
 terminal_exec_memory_mib = 256
 terminal_exec_cpus = 1
 terminal_exec_max_processes = 128
+# Rootfs COW disk virtual size in GiB (sparse, applied when creating a box).
+# 0 keeps the base image disk size.
+terminal_exec_disk_size_gb = 0
 terminal_lease_min_sec = 60
 terminal_lease_max_sec = 1800
 terminal_lease_default_sec = 60
@@ -52,6 +58,9 @@ echo_max_inflight = 4
 python_exec_max_inflight = 4
 terminal_exec_max_inflight = 4
 terminal_resource_max_inflight = 4
+
+# Opt in to Console-managed persistent volumes on a privileged Linux host.
+persistent_volume_enabled = false
 
 # Public preview proxy. sandbox_ports are the only guest ports that can be routed.
 proxy_enabled = false

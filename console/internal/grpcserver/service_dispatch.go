@@ -12,6 +12,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -32,6 +33,7 @@ type dispatchOptions struct {
 }
 
 type sessionPickOptions struct {
+	requiresVolume        bool
 	terminalSessionIntent terminalSessionIntent
 	excludedNodeIDs       map[string]struct{}
 	taskID                string
@@ -129,7 +131,27 @@ func (s *RegistryService) dispatchCommand(
 	}
 	defer cancel()
 
-	terminalSessionID := terminalSessionIDFromPayload(capability, payloadJSON)
+	var mount *volumeMountTarget
+	var terminalSessionID string
+	if capability == taskCapabilityTerminalExec {
+		var terminal TerminalExecPayload
+		if err := json.Unmarshal(payloadJSON, &terminal); err != nil {
+			return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid terminalExec payload")
+		}
+		terminalSessionID = strings.TrimSpace(terminal.SessionID)
+		if terminal.VolumeID != "" {
+			owner := normalizeTaskOwnerID(options.ownerID)
+			if owner == "" || !isValidExternalID(terminal.VolumeID) {
+				return commandOutcome{}, status.Error(codes.InvalidArgument, "invalid volume scope")
+			}
+			if _, err := s.getReadyVolume(commandCtx, owner, terminal.VolumeID); err != nil {
+				return commandOutcome{err: volumeMountError(err)}, nil
+			}
+			mount = &volumeMountTarget{req: terminal, owner: owner, id: terminal.VolumeID}
+		}
+	} else {
+		terminalSessionID = terminalSessionIDFromPayload(capability, payloadJSON)
+	}
 	maxAttempts := 1
 	if capability == taskCapabilityTerminalExec && terminalSessionID != "" {
 		maxAttempts = len(s.listOnlineNodeIDsForCapability(capability, options.ownerID))
@@ -140,6 +162,7 @@ func (s *RegistryService) dispatchCommand(
 
 	attemptedNodeIDs := make(map[string]struct{}, maxAttempts)
 	pickOptions := sessionPickOptions{
+		requiresVolume:        mount != nil,
 		terminalSessionIntent: options.terminalSessionIntent,
 		excludedNodeIDs:       attemptedNodeIDs,
 		taskID:                options.taskID,
@@ -184,6 +207,7 @@ func (s *RegistryService) dispatchCommand(
 			commandCtx,
 			capability,
 			payloadJSON,
+			mount,
 			terminalSessionID,
 			session,
 			terminalRouteReservationID,
@@ -224,6 +248,7 @@ func (s *RegistryService) dispatchCommandAttempt(
 	commandCtx context.Context,
 	capability string,
 	payloadJSON []byte,
+	mount *volumeMountTarget,
 	terminalSessionID string,
 	session *activeSession,
 	terminalRouteReservationID uint64,
@@ -276,6 +301,25 @@ func (s *RegistryService) dispatchCommandAttempt(
 		return dispatchAttemptResult{}, status.Error(codes.Internal, "failed to create command_id")
 	}
 
+	mountAttempt := false
+	if mount != nil {
+		payloadJSON, err = s.admitVolumeMount(commandCtx, terminalSessionID, session.nodeID, commandID, *mount)
+		if err != nil {
+			session.releaseCapability(capability)
+			rollbackTerminalRouteReservation()
+			return dispatchAttemptResult{outcome: commandOutcome{err: volumeMountError(err)}}, nil
+		}
+		mountAttempt = true
+	}
+	mountSettled := true
+	if mountAttempt {
+		defer func() {
+			if mountSettled {
+				s.completeVolumeMount(commandID)
+			}
+		}()
+	}
+
 	resultCh, err := session.registerPending(commandID, capability)
 	if err != nil {
 		session.releaseCapability(capability)
@@ -313,6 +357,7 @@ func (s *RegistryService) dispatchCommandAttempt(
 		}
 		return dispatchAttemptResult{}, status.Error(codes.Unavailable, "worker session unavailable")
 	}
+	mountSettled = false
 	if onDispatched != nil {
 		if err := onDispatched(commandID); err != nil {
 			if terminalRouteReservationID != 0 {
@@ -338,6 +383,11 @@ func (s *RegistryService) dispatchCommandAttempt(
 			rollbackTerminalRouteReservation()
 			return dispatchAttemptResult{}, status.Error(codes.Unavailable, "worker session closed before command result")
 		}
+		// A disconnected stream can synthesize an outcome. A timed-out
+		// attachment may also still be unwinding on the worker.
+		mountSettled = !outcome.completedAt.IsZero() && (outcome.err == nil ||
+			isSessionCapacityCommandError(outcome.err) || isSessionNotFoundCommandError(outcome.err) ||
+			isCommandErrorCode(outcome.err, volumeproto.CodeUnavailable) || isCommandErrorCode(outcome.err, "invalid_payload"))
 		if outcome.err == nil && terminalSessionID != "" {
 			if capability == taskCapabilityTerminalExec || capability == taskCapabilityTerminalLeaseRenew {
 				if err := commitTerminalRoute(outcome.payloadJSON); err != nil {
@@ -359,6 +409,8 @@ func (s *RegistryService) dispatchCommandAttempt(
 			} else if err := s.clearTerminalSessionRoute(terminalSessionID, session.nodeID); err != nil {
 				return dispatchAttemptResult{}, status.Errorf(codes.Internal, "delete terminal session route: %v", err)
 			}
+		case isCommandErrorCode(outcome.err, volumeproto.CodeUnavailable) && terminalRouteReservationID != 0:
+			rollbackTerminalRouteReservation()
 		case isSessionCapacityCommandError(outcome.err):
 			releaseResult := rollbackTerminalRouteReservation()
 			return dispatchAttemptResult{
@@ -382,7 +434,7 @@ func (s *RegistryService) pickSessionForDispatch(
 	options sessionPickOptions,
 ) (*activeSession, uint64, error) {
 	if targetNodeID := strings.TrimSpace(options.targetNodeID); targetNodeID != "" {
-		session, err := s.pickSessionForNodeAndCapability(targetNodeID, capability)
+		session, err := s.pickSessionForNodeAndCapabilityWithOptions(targetNodeID, capability, options)
 		if errors.Is(err, ErrNoCapabilityWorker) {
 			if targetErr := s.checkTargetCapabilityAvailability(targetNodeID, capability); targetErr != nil {
 				return nil, 0, targetErr
@@ -415,7 +467,7 @@ func (s *RegistryService) pickSessionForDispatch(
 		return nil, 0, errTerminalSessionRetryRouteConflict
 	}
 
-	session, err := s.pickSessionForNodeAndCapability(nodeID, capability)
+	session, err := s.pickSessionForNodeAndCapabilityWithOptions(nodeID, capability, options)
 	if err == nil {
 		return session, reservationID, nil
 	}
@@ -457,7 +509,7 @@ func (s *RegistryService) tryReserveAndPickTerminalSession(
 			return nil, 0, errTerminalSessionRetryRouteConflict
 		}
 
-		session, err = s.pickSessionForNodeAndCapability(resolvedNodeID, capability)
+		session, err = s.pickSessionForNodeAndCapabilityWithOptions(resolvedNodeID, capability, options)
 		if err == nil {
 			return session, reservationID, nil
 		}
@@ -480,14 +532,18 @@ func isNodeExcluded(nodeID string, excludedNodeIDs map[string]struct{}) bool {
 	return excluded
 }
 
-func (s *RegistryService) pickSessionForNodeAndCapability(nodeID string, capability string) (*activeSession, error) {
+func (s *RegistryService) pickSessionForNodeAndCapability(nodeID, capability string) (*activeSession, error) {
+	return s.pickSessionForNodeAndCapabilityWithOptions(nodeID, capability, sessionPickOptions{})
+}
+
+func (s *RegistryService) pickSessionForNodeAndCapabilityWithOptions(nodeID string, capability string, options sessionPickOptions) (*activeSession, error) {
 	normalizedNodeID := strings.TrimSpace(nodeID)
 	if normalizedNodeID == "" {
 		return nil, ErrNoCapabilityWorker
 	}
 
 	session := s.getSession(normalizedNodeID)
-	if session == nil || !session.isReady() || !session.hasCapability(capability) {
+	if session == nil || !session.isReady() || !session.hasCapability(capability) || (options.requiresVolume && !session.hasCapability(volumeproto.CapabilityNormalized)) {
 		return nil, ErrNoCapabilityWorker
 	}
 
@@ -532,7 +588,7 @@ func (s *RegistryService) pickSessionForCapability(
 			continue
 		}
 		session := s.getSession(nodeID)
-		if session == nil || !session.isReady() || !session.hasCapability(capability) {
+		if session == nil || !session.isReady() || !session.hasCapability(capability) || (options.requiresVolume && !session.hasCapability(volumeproto.CapabilityNormalized)) {
 			continue
 		}
 		hasSession = true
@@ -653,12 +709,6 @@ func terminalSessionIDFromPayload(capability string, payload []byte) string {
 		return ""
 	}
 	switch capability {
-	case taskCapabilityTerminalExec:
-		var decoded terminalExecScopedPayload
-		if err := json.Unmarshal(payload, &decoded); err != nil {
-			return ""
-		}
-		return strings.TrimSpace(decoded.SessionID)
 	case taskCapabilityTerminalLeaseRenew:
 		var decoded terminalLeaseRenewPayload
 		if err := json.Unmarshal(payload, &decoded); err != nil {

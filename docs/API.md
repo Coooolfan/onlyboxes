@@ -38,6 +38,7 @@ Onlyboxes has these auth paths:
 - Used by:
   - `/api/v1/commands/*`
   - `/api/v1/tasks*`
+  - `/api/v1/volumes*`
   - `/mcp`
 - Accepted token types:
   - trusted token managed by cookie-authenticated token APIs
@@ -659,6 +660,7 @@ Rules:
 
 - `command`: required, non-empty
 - `session_id`: optional; omit it to create a new sandbox terminal session
+- Optional `volume_id` selects a provisioned, account-scoped ext4 workspace. Supply it when creating a session. A new session can reuse the volume after the previous Worker releases it.
 - `create_if_missing`: optional; when `true`, a missing named sandbox session is created
 - `lease_ttl_sec`: optional session lease extension
 - `create_if_missing=true` rejects session IDs beginning with the reserved Computer Use prefix (default `CU:`); `create_if_missing=false` retains normal sandbox lookup semantics
@@ -751,6 +753,23 @@ Errors:
 - `503` selected Worker is offline or lacks the requested capability
 - `504` timeout
 - `502` unexpected execution failure
+
+### 6.4 Persistent Volumes
+
+Use the same Bearer Token as the terminal execution API. Console derives the volume owner from the token. Different accounts can use the same volume name.
+
+| Endpoint | Behavior |
+| --- | --- |
+| `POST /api/v1/volumes` | Submit `{"volume_id":"project"}`. Returns `202` during creation and `200` when ready. Repeating the request returns the existing volume while it is creating or ready. During deletion it returns `409 volume_not_ready`. The `Location` header points to the details endpoint. |
+| `GET /api/v1/volumes` | Lists volumes by name with `items`, `total`, `page`, and `page_size`. The first page is `1`, with `20` items by default and a maximum of `100`. |
+| `GET /api/v1/volumes/{volume_id}` | Returns volume details, or `404` when the volume does not exist in the account. |
+| `DELETE /api/v1/volumes/{volume_id}` | Deletes an idle volume and its data. Returns `202` with the details URL in `Location`. The details endpoint returns `404` after cleanup. |
+
+`volume_id` is case-sensitive and 1 to 256 characters long. It starts with an ASCII letter or digit and can also contain `.`, `_`, `:`, and `-`. Console sets capacity through `CONSOLE_VOLUME_SIZE`. Details include `volume_id`, `status`, `created_at`, and `updated_at`. The status is `creating`, `ready`, or `deleting`. The response includes `size_bytes` once ready. Console reports the last background failure in `error_code`. If the assigned Worker has been removed and the operation outcome is unknown, Console pauses retries and reports `volume_manual_recovery_required`.
+
+Deletion returns `409 volume_in_use` for an occupied volume, `409 volume_not_ready` during creation, or `503 volume_unavailable` when Console cannot confirm release. New mounts are blocked while the volume is `deleting`. On versioned buckets, the bucket's retention policy controls historical object versions.
+
+---
 
 ## 7. Terminal Session APIs (Management Auth, Role-Scoped)
 
