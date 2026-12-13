@@ -7,6 +7,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/pkg/volume"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
 )
 
@@ -163,6 +164,15 @@ func (m *terminalSessionManager) recoverOneAttempt(
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
 
+	if key := labels[volumeKeyLabel]; key != "" {
+		helper := labels[volumeLeaseLabel]
+		if helper == "" {
+			return registryv1.TerminalSessionRecoveryResult_INVALID, false
+		}
+		if err := volume.Verify(ctx, helper); err != nil {
+			return registryv1.TerminalSessionRecoveryResult_INVALID, true
+		}
+	}
 	switch strings.TrimSpace(strings.ToLower(parts[1])) {
 	case "running":
 	case "created", "exited", "stopped":
@@ -202,6 +212,7 @@ func (m *terminalSessionManager) recoverOneAttempt(
 		return registryv1.TerminalSessionRecoveryResult_RECOVERED, false
 	}
 	session := &terminalSession{
+		volumeKey: labels[volumeKeyLabel], volumeLease: labels[volumeLeaseLabel],
 		sessionID:        sessionID,
 		containerName:    containerName,
 		containerIP:      containerIP,

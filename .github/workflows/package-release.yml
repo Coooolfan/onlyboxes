@@ -314,7 +314,9 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: "1.24.x"
-          cache-dependency-path: worker/worker-docker/go.sum
+          cache-dependency-path: |
+            worker/worker-docker/go.sum
+            pkg/volume/go.sum
 
       - name: Build worker binary
         run: |
@@ -641,6 +643,13 @@ jobs:
               ;;
           esac
           protoc --version
+
+      - name: Setup Go
+        if: runner.os == 'Linux'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: pkg/volume/go.mod
+          cache-dependency-path: pkg/volume/go.sum
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable

@@ -25,13 +25,13 @@ Value mapping:
 - strings, integers, floats and booleans map to their environment variable form.
 - arrays map to a list; `hidden_tools = ["echo"]` is equivalent to `CONSOLE_HIDDEN_TOOLS="echo"`.
 
-Validation is identical to the environment variable path: an invalid or out-of-range value falls back to the default instead of aborting startup. MCP tool overrides keep their `unset` vs `explicitly empty` distinction: a key declared in the config file counts as set, and an empty param description still hides the parameter.
+Validation follows the environment variable path. Settings with defaults fall back to those defaults on invalid input. Partial or invalid persistent volume settings produce a startup error. MCP tool overrides keep their `unset` vs `explicitly empty` distinction: a key declared in the config file counts as set, and an empty param description still hides the parameter.
 
 `CONSOLE_COMPUTER_USE_SESSION_ID_PREFIX` / `computer_use_session_id_prefix` controls the case-sensitive prefix used to interpret `readImage` and `exportFile` session IDs as Worker System targets. It defaults to `CU:`; for example, `CU:worker-id` selects that caller-owned Worker System. Changing the prefix changes public session-ID interpretation and is generally not recommended. An empty or whitespace-only value falls back to `CU:` and emits a warning.
 
 The loaded config file path is reported once at startup via the `config file loaded` log line.
 
-Secrets such as `dashboard_password`, `hash_key`, `jit_signing_key` and `export_file_sk` are better supplied through environment variables; keep the config file out of version control when they are inlined.
+Secrets such as `dashboard_password`, `hash_key`, `jit_signing_key`, `export_file_sk` and `volume_sk` are better supplied through environment variables; keep the config file out of version control when they are inlined.
 
 Public preview proxy configuration:
 
@@ -60,3 +60,6 @@ log_level = "info"
 [mcp_tool.python_exec]
 description = "Execute python code in a sandbox."
 ```
+
+
+Persistent volumes use `CONSOLE_VOLUME_ENDPOINT`, `CONSOLE_VOLUME_BUCKET_NAME`, `CONSOLE_VOLUME_AK`, `CONSOLE_VOLUME_SK`, and `CONSOLE_VOLUME_SIZE` (for example `1G`). `CONSOLE_VOLUME_PREFIX` sets the object key prefix and defaults to `onlyboxes`. Nested prefixes such as `sandbox/prod` are supported. Set the prefix before creating volumes. Changing it leaves existing data at the original prefix. `CONSOLE_VOLUME_REGION` is optional. Workers use virtual-host addressing when a region is set and path-style addressing when it is omitted. Console sends these settings during the authenticated Worker handshake. Use a TLS-protected gRPC connection when Workers connect across an untrusted network.

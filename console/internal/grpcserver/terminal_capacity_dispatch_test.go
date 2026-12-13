@@ -520,7 +520,7 @@ func TestSubmitTaskRetriesCapacityAcrossConnectedWorkers(t *testing.T) {
 	if dispatchB.GetCommandId() != "connected-command-b" {
 		t.Fatalf("unexpected worker B command ID: %s", dispatchB.GetCommandId())
 	}
-	var scopedPayload terminalExecScopedPayload
+	var scopedPayload TerminalExecPayload
 	if err := json.Unmarshal(dispatchB.GetPayloadJson(), &scopedPayload); err != nil {
 		t.Fatalf("decode scoped terminal payload: %v", err)
 	}

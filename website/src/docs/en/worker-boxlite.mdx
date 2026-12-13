@@ -24,8 +24,10 @@ export const meta = {
 
 ## Prerequisites
 
-- KVM available on the host
+- KVM on Linux amd64 or arm64 hosts. A build is also available for macOS arm64.
 - Network access to the control node gRPC endpoint
+
+On Linux amd64 and arm64, set `WORKER_PERSISTENT_VOLUME_ENABLED=true` to enable persistent volumes. The host also needs free NBD devices and mount privileges. See [Persistent Storage](/en/docs/persistent-storage).
 
 ## Starting the worker
 
@@ -73,8 +75,9 @@ See the [annotated configuration template](https://github.com/Coooolfan/onlyboxe
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `WORKER_NODE_NAME` | No | | Human-readable node name |
-| `WORKER_VERSION` | No | build version | Version reported to console |
 | `WORKER_LABELS` | No | | CSV labels, e.g. `region=us,owner=team-a` |
+
+The Worker reports its embedded build version to Console.
 
 ### Boxlite
 
@@ -85,10 +88,14 @@ See the [annotated configuration template](https://github.com/Coooolfan/onlyboxe
 | `WORKER_PYTHON_EXEC_MEMORY_MIB` | No | `256` | Python VM memory (MiB) |
 | `WORKER_PYTHON_EXEC_CPUS` | No | `1` | Python VM CPU count |
 | `WORKER_PYTHON_EXEC_MAX_PROCESSES` | No | `128` | Python max processes |
+| `WORKER_PYTHON_EXEC_DISK_SIZE_GB` | No | `0` (base image size) | Python VM rootfs virtual disk size in GiB (sparse, grows on demand) |
 | `WORKER_TERMINAL_EXEC_BOXLITE_IMAGE` | No | `coolfan1024/onlyboxes-runtime:default` | Image for terminal execution |
 | `WORKER_TERMINAL_EXEC_MEMORY_MIB` | No | `256` | Terminal VM memory (MiB) |
 | `WORKER_TERMINAL_EXEC_CPUS` | No | `1` | Terminal VM CPU count |
 | `WORKER_TERMINAL_EXEC_MAX_PROCESSES` | No | `128` | Terminal max processes |
+| `WORKER_TERMINAL_EXEC_DISK_SIZE_GB` | No | `0` (base image size) | Terminal VM rootfs virtual disk size in GiB (sparse, grows on demand) |
+
+When `WORKER_PYTHON_EXEC_DISK_SIZE_GB` or `WORKER_TERMINAL_EXEC_DISK_SIZE_GB` is `0`, BoxLite keeps the base image disk size. A positive integer creates a sparse COW rootfs disk of at least that size and expands the filesystem when creating a new microVM. The size is applied only at sandbox creation time and does not resize existing sandboxes on restart. Raise `WORKER_TERMINAL_EXEC_DISK_SIZE_GB` (for example, `4` or `10`) for workloads that install large dependencies or run builds.
 
 The default terminal image is a general execution image with Python 3, Node.js 24, npm, Corepack, common shell/file utilities, lightweight document helpers, and `agent-browser` with Lightpanda. Use `coolfan1024/onlyboxes-runtime:lobehub` for LobeHub-specific sandbox tooling.
 
@@ -139,6 +146,7 @@ The Worker advertises `terminalLeaseRenew` as an internal Console-only capabilit
 
 ## Related docs
 
+- [Persistent Storage](/en/docs/persistent-storage)
 - [Architecture](/en/docs/architecture)
 - [Docker Runtime](/en/docs/worker-docker)
 - [System Process Runtime](/en/docs/worker-sys)

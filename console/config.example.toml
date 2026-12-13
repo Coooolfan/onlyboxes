@@ -62,6 +62,18 @@ export_file_download_presign_ttl_sec = 3600
 # ALL | SIGNED_URL | OBJECTKEY
 export_return_schema = "ALL"
 
+# Persistent volume object storage. Set the endpoint, bucket, credentials and fixed size together.
+# Console sends this configuration to authenticated volume-capable Linux Workers.
+volume_endpoint = ""
+volume_bucket_name = ""
+volume_ak = ""
+volume_sk = ""
+volume_size = ""
+# Object key prefix within the bucket. Defaults to onlyboxes.
+# volume_prefix = "onlyboxes"
+# Optional S3 signing region. Setting it enables virtual-host addressing.
+volume_region = ""
+
 # MCP.
 mcp_token_query_param = "token"
 # Case-sensitive prefix for routing readImage/exportFile to worker-sys.

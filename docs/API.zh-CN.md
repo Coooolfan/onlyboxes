@@ -38,6 +38,7 @@ Onlyboxes 有以下鉴权路径：
 - 用于：
   - `/api/v1/commands/*`
   - `/api/v1/tasks*`
+  - `/api/v1/volumes*`
   - `/mcp`
 - 支持的 token 类型：
   - 通过控制台 Cookie 会话管理的 trusted token
@@ -661,6 +662,7 @@ Worker 类型：
 
 - `command` 必填且 trim 后不能为空
 - `session_id` 可选；省略时创建新的 sandbox terminal session
+- 可选字段 `volume_id` 指定此账号下已置备的持久化卷。创建会话时挂载到 `/workspace`。原 Worker 释放后，新会话可以复用同一卷。
 - `create_if_missing` 可选；为 `true` 时可创建缺失的具名 sandbox session
 - `lease_ttl_sec` 可选，用于延长 session lease
 - 当 `create_if_missing=true` 时，使用保留 Computer Use 前缀（默认 `CU:`）的 session ID 会被拒绝；`create_if_missing=false` 仍按普通 sandbox 查找语义处理
@@ -753,6 +755,23 @@ Worker 类型：
 - `503` 指定 Worker 离线或缺少请求的 capability
 - `504` 超时
 - `502` 其他执行失败
+
+### 6.4 持久化卷
+
+使用与终端执行 API 相同的 Bearer Token。Console 从令牌确定卷所属账号。不同账号可以使用相同的卷名。
+
+| 接口 | 行为 |
+| --- | --- |
+| `POST /api/v1/volumes` | 请求体为 `{"volume_id":"project"}`。创建中返回 `202`，已就绪返回 `200`。卷创建中或就绪后重复提交会返回现有卷。卷删除中返回 `409 volume_not_ready`。响应的 `Location` 指向详情。 |
+| `GET /api/v1/volumes` | 按卷名排序，返回 `items`、`total`、`page` 和 `page_size`。页码默认 `1`，每页默认 `20`，最大 `100`。 |
+| `GET /api/v1/volumes/{volume_id}` | 返回卷详情。卷不存在或属于其他账号时返回 `404`。 |
+| `DELETE /api/v1/volumes/{volume_id}` | 删除空闲卷及其数据。接受删除后返回 `202` 和详情 URL，清理完成后详情返回 `404`。 |
+
+`volume_id` 区分大小写，长度为 1 至 256，首字符为英文字母或数字，其余字符还可以使用 `.`、`_`、`:` 和 `-`。容量由 Console 的 `CONSOLE_VOLUME_SIZE` 固定。详情包含 `volume_id`、`status`、`created_at` 和 `updated_at`。状态为 `creating`、`ready` 或 `deleting`，卷就绪后返回 `size_bytes`。详情中的 `error_code` 表示最近一次后台操作失败的原因。如果执行操作的 Worker 已移除且结果不明，Console 暂停重试并返回 `volume_manual_recovery_required`。
+
+删除时，卷仍被占用返回 `409 volume_in_use`，仍在创建返回 `409 volume_not_ready`，无法确认存储已释放返回 `503 volume_unavailable`。卷进入 `deleting` 后停止接受新挂载。桶开启版本管理时，历史对象版本遵循桶的保留策略。
+
+---
 
 ## 7. Terminal Session API（管理鉴权，按角色作用域）
 

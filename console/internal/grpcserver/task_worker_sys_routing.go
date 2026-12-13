@@ -97,7 +97,7 @@ func (s *RegistryService) prepareTaskInput(capability string, ownerID string, in
 		return prepared, nil
 
 	case taskCapabilityTerminalExec:
-		payload := terminalExecScopedPayload{}
+		payload := TerminalExecPayload{}
 		if err := json.Unmarshal(inputJSON, &payload); err != nil {
 			return prepared, nil
 		}

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
+	"github.com/onlyboxes/onlyboxes/pkg/volume"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
 	"google.golang.org/grpc"
@@ -20,6 +22,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
+
+var errPersistentVolumeConfig = errors.New("persistent volume configuration")
 
 func runSession(ctx context.Context, cfg config.Config) error {
 	conn, err := dial(ctx, cfg)
@@ -57,6 +61,20 @@ func runSession(ctx context.Context, cfg config.Config) error {
 	sessionID := strings.TrimSpace(ack.GetSessionId())
 	if sessionID == "" {
 		return fmt.Errorf("connect_ack.session_id is required")
+	}
+
+	if cfg.PersistentVolumeEnabled {
+		settings := ack.GetPersistentVolumeConfig()
+		if settings == nil {
+			return fmt.Errorf("%w: Console did not supply storage settings; configure CONSOLE_VOLUME_*", errPersistentVolumeConfig)
+		}
+		installed, err := volume.InstallConfig(settings)
+		if err != nil {
+			return fmt.Errorf("%w: install settings: %w", errPersistentVolumeConfig, err)
+		}
+		setVolumeConfig(installed)
+	} else {
+		clearVolumeConfig()
 	}
 
 	heartbeatInterval := durationFromServer(ack.GetHeartbeatIntervalSec(), cfg.HeartbeatInterval)
@@ -240,7 +258,7 @@ func commandDispatchSummaryForLog(capability string, payload []byte) string {
 		}
 		return fmt.Sprintf("code_len=%d", len(decoded.Code))
 	case terminalExecCapabilityName:
-		decoded := terminalExecPayload{}
+		decoded := terminalExecRequest{}
 		if err := json.Unmarshal(payload, &decoded); err != nil {
 			return parseFailed
 		}
@@ -297,6 +315,12 @@ func commandDispatchSummaryForLog(capability string, payload []byte) string {
 			len(path),
 			signedURLPresent,
 		)
+	case volumeproto.CapabilityNormalized:
+		var req volumeproto.LifecycleRequest
+		if json.Unmarshal(payload, &req) != nil {
+			return parseFailed
+		}
+		return fmt.Sprintf("operation=%q", req.Operation)
 	default:
 		return fmt.Sprintf("payload_len=%d summary=unsupported_capability", len(payload))
 	}

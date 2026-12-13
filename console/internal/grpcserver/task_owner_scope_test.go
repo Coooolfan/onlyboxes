@@ -176,3 +176,26 @@ func TestScopeTaskInputByOwnerPreservesTerminalResourceHeaders(t *testing.T) {
 		t.Fatalf("expected Transfer-Encoding header to be filtered, got %#v", payload.Headers)
 	}
 }
+
+func TestVolumeIdentityIsScopedIndependentlyOfSession(t *testing.T) {
+	svc := &RegistryService{}
+	for _, owner := range []string{"alice", "bob"} {
+		input, err := svc.scopeTaskInputByOwner(taskCapabilityTerminalExec, owner, []byte(`{"session_id":"s","volume_id":"v"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload TerminalExecPayload
+		if err := json.Unmarshal(input, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.VolumeID != "v" || payload.SessionID != "obx:"+owner+":s" {
+			t.Fatalf("incorrect identity: %+v", payload)
+		}
+	}
+	if volumeKey("alice", "v") == volumeKey("bob", "v") {
+		t.Fatal("volume key did not isolate owners")
+	}
+	if _, err := svc.scopeTaskInputByOwner(taskCapabilityTerminalExec, "alice", []byte(`{"session_id":"s","volume_id":"../v"}`)); err == nil {
+		t.Fatal("invalid volume accepted")
+	}
+}

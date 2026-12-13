@@ -37,7 +37,7 @@ Console 提供五种鉴权凭据，覆盖不同使用场景：
 | 凭据类型 | Cookie `onlyboxes_console_session` | `Authorization: Bearer obxk_*` | `Authorization: Bearer obx_dashboard_jit_v1.*` | `Authorization: Bearer obx_*` | `Authorization: Bearer obx_jit_v1.*` |
 | 来源 | `POST /api/v1/auth/login` | `POST /api/v1/api-keys`（仅 Cookie） | 外部签名（HMAC-SHA256，`CONSOLE_DASHBOARD_JIT_SIGNING_KEY`） | `POST /api/v1/tokens`（仅 Cookie） | 外部签名（HMAC-SHA256，`CONSOLE_JIT_SIGNING_KEY`） |
 | 有效期 | 12 小时（内存态，console 重启后全部失效） | 持久，直到手动删除 | 无状态；通过 payload `exp` 过期或轮换签名密钥吊销 | 持久，直到手动删除 | 无状态；轮换签名密钥即可吊销 |
-| 适用端点 | 所有管理端点 | 大多数管理端点（只读及部分写） | 用于 worker-sys 配置的部分管理 API | `/api/v1/commands/*`、`/api/v1/tasks*`、`/mcp` | `/api/v1/commands/*`、`/api/v1/tasks*`、`/mcp` |
+| 适用端点 | 所有管理端点 | 大多数管理端点（只读及部分写） | 用于 worker-sys 配置的部分管理 API | `/api/v1/commands/*`、`/api/v1/tasks*`、`/api/v1/volumes*`、`/mcp` | `/api/v1/commands/*`、`/api/v1/tasks*`、`/api/v1/volumes*`、`/mcp` |
 | 主要用途 | Web UI 管理操作 | 程序化管理操作 | 不授予 MCP 访问权的服务端 Dashboard 自动化 | 命令执行与 MCP | 无需预创建账户的第三方执行集成 |
 
 > 以下端点**仅接受 Cookie 会话**，拒绝 API Key Bearer 与 Dashboard JIT：`POST /api/v1/auth/password`、`POST /api/v1/api-keys`、`DELETE /api/v1/api-keys/:api_key_id`，以及所有 `/api/v1/tokens*` 端点。
@@ -955,6 +955,7 @@ Console 会请求持有该 session 的 Worker 延长租约，然后持久化 Wor
 |------|------|------|------|
 | `command` | string | 是 | trim 后非空 |
 | `session_id` | string | 否 | 已有会话 ID；省略时自动创建新会话 |
+| `volume_id` | string | 否 | 创建会话时挂载到 `/workspace` 的账号卷名。[持久化存储](/zh-CN/docs/persistent-storage) |
 | `create_if_missing` | bool | 否 | `session_id` 不存在时是否自动创建，默认 `false` |
 | `lease_ttl_sec` | int | 否 | 会话租约时长（秒），会被 worker 配置的 `[min, max]` 范围截断（默认 min/default: `60`，默认 max: `1800`） |
 | `timeout_ms` | int | 否 | `1..600000`，默认 `60000` |
@@ -1116,6 +1117,175 @@ Sandbox 元数据按 Bearer token 对应账号隔离。执行 Token 与 MCP JIT 
 
 ---
 
+### 持久化卷
+
+这些接口接受执行 Token 或 MCP JIT Token，使用 `Authorization: Bearer <token>`。Console 从令牌确定账号。同一个卷名可以在不同账号下分别使用。
+
+卷接口的业务错误返回 `{"error":"volume is in use","code":"volume_in_use"}` 这样的 JSON。卷记录中的 `error_code` 则表示最近一次后台操作失败，查询卷时仍返回 `200`。
+
+#### 创建卷
+
+`POST /api/v1/volumes`
+
+Console 在后台调度支持持久化存储的 Worker 初始化卷。新卷的逻辑容量由 `CONSOLE_VOLUME_SIZE` 决定。即使暂时没有可用 Worker，只要 Console 已配置卷存储，也可以先受理创建请求。
+
+**请求体**
+
+```json
+{
+  "volume_id": "project"
+}
+```
+
+| 字段 | 类型 | 必填 | 约束 |
+|------|------|------|------|
+| `volume_id` | string | 是 | 1 至 256 个字符，区分大小写。首字符为英文字母或数字，其余字符还可使用 `.`、`_`、`:` 和 `-` |
+
+请求使用 `Content-Type: application/json`，请求体只接受 `volume_id`。
+
+**响应 `202`**
+
+卷正在创建。同一账号重复提交该卷名时，返回已有的创建记录。响应头 `Location` 指向详情，例如 `/api/v1/volumes/project`。
+
+```json
+{
+  "volume_id": "project",
+  "status": "creating",
+  "created_at": "2026-02-21T00:00:00Z",
+  "updated_at": "2026-02-21T00:00:00Z"
+}
+```
+
+轮询详情，等 `status` 变为 `ready` 后，再在终端请求中传入 `volume_id`。后台创建失败时，Console 保留 `creating` 状态并重试。
+
+**响应 `200`**
+
+同名卷已经就绪。响应体与查询详情相同，响应头仍包含 `Location`。
+
+**错误码**
+
+| 状态码 | 错误码 | 说明 |
+|--------|--------|------|
+| `400` | `invalid_request` | 请求体非法，或包含额外字段 |
+| `400` | `invalid_volume_id` | 卷名不符合约束 |
+| `401` | — | Bearer Token 缺失或无效 |
+| `409` | `volume_not_ready` | 同名卷正在删除 |
+| `500` | `volume_operation_failed` | Console 未能保存或读取卷记录 |
+| `503` | `volume_unavailable` | Console 未配置卷存储且卷不存在，或卷服务不可用 |
+
+#### 查询卷列表
+
+`GET /api/v1/volumes`
+
+按 `volume_id` 排序，返回当前账号的卷及其状态。Console 从数据库读取记录。
+
+**查询参数**
+
+| 参数 | 类型 | 默认值 | 约束 |
+|------|------|--------|------|
+| `page` | int | `1` | 正整数 |
+| `page_size` | int | `20` | 正整数，最大 `100` |
+
+**响应 `200`**
+
+`total` 是当前账号的卷总数。当前页无记录时，`items` 为 `[]`。
+
+```json
+{
+  "items": [
+    {
+      "volume_id": "project",
+      "status": "ready",
+      "size_bytes": 1073741824,
+      "created_at": "2026-02-21T00:00:00Z",
+      "updated_at": "2026-02-21T00:00:02Z"
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "page_size": 20
+}
+```
+
+**错误码**
+
+| 状态码 | 错误码 | 说明 |
+|--------|--------|------|
+| `400` | `invalid_request` | 分页参数非法 |
+| `401` | — | Bearer Token 缺失或无效 |
+| `500` | `volume_operation_failed` | Console 未能读取卷列表 |
+| `503` | `volume_unavailable` | 卷服务不可用 |
+
+#### 查询卷详情
+
+`GET /api/v1/volumes/{volume_id}`
+
+路径参数 `volume_id` 是当前账号下的卷名。Console 从数据库读取卷记录，即使 Worker 离线也可以查询。
+
+**响应 `200`**
+
+```json
+{
+  "volume_id": "project",
+  "status": "ready",
+  "size_bytes": 1073741824,
+  "created_at": "2026-02-21T00:00:00Z",
+  "updated_at": "2026-02-21T00:00:02Z"
+}
+```
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `volume_id` | string | 当前账号的卷名 |
+| `status` | string | `creating` 正在初始化，`ready` 已就绪，`deleting` 正在清理。已就绪的卷在空闲时可挂载 |
+| `size_bytes` | int | 建卷时记录的逻辑容量，单位为字节。创建中省略，就绪和删除中均返回 |
+| `created_at` | string | 创建时间，RFC3339 |
+| `updated_at` | string | 最近一次更新记录的时间，RFC3339 |
+| `error_code` | string | 可选。最近一次后台操作的错误码。`volume_manual_recovery_required` 表示执行操作的 Worker 已移除，Console 已暂停重试。参见[管理员手动恢复卷](/zh-CN/docs/persistent-storage)。 |
+
+**错误码**
+
+| 状态码 | 错误码 | 说明 |
+|--------|--------|------|
+| `401` | — | Bearer Token 缺失或无效 |
+| `404` | `volume_not_found` | 当前账号下没有该卷 |
+| `500` | `volume_operation_failed` | Console 未能读取卷记录 |
+| `503` | `volume_unavailable` | 卷服务不可用 |
+
+#### 删除卷
+
+`DELETE /api/v1/volumes/{volume_id}`
+
+路径参数 `volume_id` 是当前账号下的卷名。卷须处于 `ready` 且空闲。Console 检查挂载尝试后，向最后一次挂载该卷的 Worker 确认是否已释放。如果该 Worker 已从 Console 移除，且之前的挂载尝试都有结果，使用同一存储后端的其他 Worker 可以检查 S3 挂载标记。从未记录过挂载的卷，可以由该存储后端上的任一 Worker 检查。
+
+最后一次挂载该卷的 Worker 移除后，如果仍有挂载结果不明，或卷的 S3 挂载标记一直存在，删除请求会被拒绝，直到管理员手动处理。
+
+**响应 `202`**
+
+卷进入 `deleting` 后停止接受新挂载。仍在删除时重复请求也返回 `202`。响应头 `Location` 指向详情。
+
+```json
+{
+  "volume_id": "project",
+  "status": "deleting"
+}
+```
+
+轮询详情，直到返回 `404 volume_not_found`。Worker 清理卷前缀下的对象后，Console 才删除卷记录。后台清理失败时，Console 保留 `deleting` 状态并重试。若桶开启版本控制，历史对象版本遵循桶的生命周期规则。
+
+**错误码**
+
+| 状态码 | 错误码 | 说明 |
+|--------|--------|------|
+| `401` | — | Bearer Token 缺失或无效 |
+| `404` | `volume_not_found` | 当前账号下没有该卷，或已完成删除 |
+| `409` | `volume_in_use` | 卷仍被挂载，或仍有待完成的挂载 |
+| `409` | `volume_not_ready` | 卷仍在创建 |
+| `500` | `volume_operation_failed` | Console 未能读取或更新卷记录 |
+| `503` | `volume_unavailable` | 卷服务不可用，或 Console 无法让 Worker 确认卷已释放 |
+
+---
+
 ### 任务 API
 
 Task 适合需要异步执行或结果轮询的场景。所有权按 token 对应账号严格隔离。
@@ -1150,6 +1320,7 @@ Task 适合需要异步执行或结果轮询的场景。所有权按 token 对�
 
 - `computerUse` 从 `input.worker_id` 读取目标；省略时任务在 Console 内直接完成，`result.worker_list` 返回全部自有 Worker System，不产生 Worker dispatch。
 - `readImage` 使用 `input.session_id="CU:<worker_id>"` 指定自有 Worker System；其他值作为 sandbox terminal session ID。
+- `terminalExec` 任务通过 `input.volume_id` 指定持久化卷。
 - `terminalExec` 在 `create_if_missing=true` 且 `input.session_id` 使用保留 Computer Use 前缀时拒绝请求。
 
 > `CU:` 是默认且大小写敏感的 Computer Use session ID 前缀。可通过环境变量 `CONSOLE_COMPUTER_USE_SESSION_ID_PREFIX` 或 TOML 配置项 `computer_use_session_id_prefix` 修改；上述示例使用默认值。Console 会使用同一配置解释任务 API、MCP `readImage`/`exportFile` 和 `terminalExec` 中的 session ID。
@@ -1282,7 +1453,7 @@ Onlyboxes 有两条 JIT 通道，分别使用不同前缀和签名密钥：
 
 | 通道 | 前缀 | 签名密钥 | 必需 Payload | 接受方 | 拒绝方 |
 |------|------|----------|--------------|--------|--------|
-| MCP JIT | `obx_jit_v1.` | `CONSOLE_JIT_SIGNING_KEY` | `iss`、`sub`；可选 `exp` | `/api/v1/commands/*`、`/api/v1/tasks*`、`/mcp` | Dashboard 管理 API |
+| MCP JIT | `obx_jit_v1.` | `CONSOLE_JIT_SIGNING_KEY` | `iss`、`sub`；可选 `exp` | `/api/v1/commands/*`、`/api/v1/tasks*`、`/api/v1/volumes*`、`/mcp` | Dashboard 管理 API |
 | Dashboard JIT | `obx_dashboard_jit_v1.` | `CONSOLE_DASHBOARD_JIT_SIGNING_KEY` | `iss`、`sub`、`scope:"dashboard"`；可选 `exp` | 部分管理 API，例如 worker-sys 配置 | `/mcp` 与 cookie-only 接口 |
 
 两把签名密钥必须不同。这样即使两条通道共享账号派生逻辑，MCP 执行访问权与 Dashboard 自动化访问权仍然彼此隔离。
@@ -1324,7 +1495,7 @@ Payload 示例：
 { "iss": "my-platform", "sub": "user-42", "exp": 1770000000000 }
 ```
 
-**接受端点：** `/api/v1/commands/*`、`/api/v1/tasks*`、`/mcp`
+**接受端点：** `/api/v1/commands/*`、`/api/v1/tasks*`、`/api/v1/volumes*`、`/mcp`
 
 **拒绝端点：** Dashboard 管理 API，包括 worker 与 token 管理路由。
 

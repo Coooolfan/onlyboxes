@@ -1228,7 +1228,7 @@ func TestDispatchCommandTerminalRouteRollbackWhenEnqueueFails(t *testing.T) {
 		}
 	}
 
-	payloadJSON, err := json.Marshal(terminalExecScopedPayload{
+	payloadJSON, err := json.Marshal(TerminalExecPayload{
 		Command:         "uname -a",
 		SessionID:       "session-rollback",
 		CreateIfMissing: true,
@@ -1280,7 +1280,7 @@ func TestDispatchCommandTerminalSessionNotFoundClearsRoute(t *testing.T) {
 		})
 	}()
 
-	payloadJSON, err := json.Marshal(terminalExecScopedPayload{
+	payloadJSON, err := json.Marshal(TerminalExecPayload{
 		Command:   "uname -a",
 		SessionID: "session-missing",
 	})
@@ -1349,7 +1349,7 @@ func TestDispatchCommandTerminalSessionCapacityOnlyClearsNewRoute(t *testing.T) 
 				})
 			}()
 
-			payloadJSON, err := json.Marshal(terminalExecScopedPayload{
+			payloadJSON, err := json.Marshal(TerminalExecPayload{
 				Command:         "uname -a",
 				SessionID:       "session-full",
 				CreateIfMissing: true,
@@ -1397,7 +1397,7 @@ func TestDispatchCommandTerminalSessionCapacityDoesNotClearConcurrentProvisional
 
 	payload := func(command string) []byte {
 		t.Helper()
-		encoded, err := json.Marshal(terminalExecScopedPayload{
+		encoded, err := json.Marshal(TerminalExecPayload{
 			Command:         command,
 			SessionID:       "session-shared",
 			CreateIfMissing: true,
@@ -2351,7 +2351,7 @@ func terminalExecResponder(stream grpc.BidiStreamingClient[registryv1.ConnectReq
 			continue
 		}
 
-		payload := terminalExecScopedPayload{}
+		payload := TerminalExecPayload{}
 		if err := json.Unmarshal(dispatch.GetPayloadJson(), &payload); err != nil {
 			sendTerminalExecError(stream, dispatch.GetCommandId(), "invalid_payload", "invalid terminal payload")
 			continue
@@ -2501,7 +2501,7 @@ func delayedTerminalExecResponder(
 			continue
 		}
 
-		payload := terminalExecScopedPayload{}
+		payload := TerminalExecPayload{}
 		if err := json.Unmarshal(dispatch.GetPayloadJson(), &payload); err != nil {
 			sendTerminalExecError(stream, dispatch.GetCommandId(), "invalid_payload", "invalid terminal payload")
 			continue

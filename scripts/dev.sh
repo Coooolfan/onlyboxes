@@ -478,6 +478,25 @@ EOF
     exit 1
 }
 
+cmd_build() {
+    [ "${1:-}" = worker-docker ] && [ "$#" -le 2 ] || die "用法：scripts/dev.sh build worker-docker [amd64|arm64]"
+    local arch="${2:-$(go env GOARCH)}" dest
+    case "$arch" in
+        amd64|arm64) ;;
+        *) die "不支持的构建目标：$arch" ;;
+    esac
+    dest="$LOG_DIR/dist/linux-$arch"
+    mkdir -p "$dest"
+    require_tmux
+    local job="$SESSION-build-worker-linux-$arch"
+    if tmux has-session -t "=$job" 2>/dev/null; then
+        echo "构建进行中（日志 $dest/build.log）"
+        return
+    fi
+    tmux new-session -d -s "$job" bash -c '"$1" package-worker "$2" "$3/worker-docker" >"$3/build.log" 2>&1 && echo "构建完成" >>"$3/build.log"' bash "$PREVIEW_HELPER" "$arch" "$dest"
+    echo "正在构建 $dest/worker-docker（日志 $dest/build.log）"
+}
+
 usage() {
     cat <<'EOF'
 Onlyboxes 本地开发服务编排（tmux + Docker/OrbStack）
@@ -485,6 +504,7 @@ Onlyboxes 本地开发服务编排（tmux + Docker/OrbStack）
 用法：scripts/dev.sh <命令> [服务...]
 
 命令：
+  build worker-docker [amd64|arm64]  后台构建单文件 Worker
   start   [svc...]   后台启动服务（默认 console web website），终端不阻塞
   stop    [svc...]   停止指定服务；不带参数停止全部服务
   restart [svc...]   重启指定服务
@@ -521,6 +541,7 @@ main() {
     local cmd="${1:-}"
     [ "$#" -gt 0 ] && shift || true
     case "$cmd" in
+        build) cmd_build "$@" ;;
         start) cmd_start "$@" ;;
         stop) cmd_stop "$@" ;;
         restart) cmd_restart "$@" ;;

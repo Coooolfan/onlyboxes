@@ -10,6 +10,7 @@ sql:
       - "db/migrations/00006_terminal_session_routes.sql"
       - "db/migrations/00007_proxy_routes.sql"
       - "db/migrations/00009_multiple_worker_sys_per_owner.sql"
+      - "db/migrations/00010_persistent_volumes.sql"
     queries:
       - "db/queries/accounts.sql"
       - "db/queries/workers.sql"
@@ -19,6 +20,7 @@ sql:
       - "db/queries/maintenance.sql"
       - "db/queries/terminal_session_routes.sql"
       - "db/queries/proxy_routes.sql"
+      - "db/queries/persistent_volumes.sql"
     gen:
       go:
         package: "sqlc"

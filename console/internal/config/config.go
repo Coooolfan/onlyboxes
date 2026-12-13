@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 )
 
@@ -44,6 +45,7 @@ const (
 )
 
 type Config struct {
+	volume                     *registryv1.PersistentVolumeConfig
 	ConfigFile                 string
 	HTTPAddr                   string
 	GRPCAddr                   string
@@ -125,6 +127,7 @@ func Load() Config {
 	proxyRouteMaxPerSession := src.positiveInt("CONSOLE_PROXY_ROUTE_MAX_PER_SESSION", defaultProxyRouteMaxPerSession)
 
 	return Config{
+		volume:                     loadVolumeConfig(src),
 		ConfigFile:                 src.Path(),
 		HTTPAddr:                   src.stringValue("CONSOLE_HTTP_ADDR", defaultHTTPAddr),
 		GRPCAddr:                   src.stringValue("CONSOLE_GRPC_ADDR", defaultGRPCAddr),

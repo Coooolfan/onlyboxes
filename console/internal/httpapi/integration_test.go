@@ -634,7 +634,7 @@ func TestTerminalLifecycle(t *testing.T) {
 			capability := strings.TrimSpace(strings.ToLower(dispatch.GetCapability()))
 			switch capability {
 			case "terminalexec":
-				payload := terminalExecPayload{}
+				payload := grpcserver.TerminalExecPayload{}
 				if err := json.Unmarshal(dispatch.GetPayloadJson(), &payload); err != nil {
 					_ = stream.Send(&registryv1.ConnectRequest{
 						Payload: &registryv1.ConnectRequest_CommandResult{
@@ -1145,7 +1145,7 @@ func TestTokenIsolationLifecycle(t *testing.T) {
 					},
 				})
 			case "terminalexec":
-				payload := terminalExecPayload{}
+				payload := grpcserver.TerminalExecPayload{}
 				if err := json.Unmarshal(dispatch.GetPayloadJson(), &payload); err != nil {
 					_ = stream.Send(&registryv1.ConnectRequest{
 						Payload: &registryv1.ConnectRequest_CommandResult{

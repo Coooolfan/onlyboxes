@@ -65,6 +65,7 @@ type Config struct {
 	PythonExecMaxInflight       int
 	TerminalExecMaxInflight     int
 	TerminalResourceMaxInflight int
+	PersistentVolumeEnabled     bool
 	ProxyEnabled                bool
 	ProxyListenAddr             string
 	ProxyAdvertiseAddr          string
@@ -123,6 +124,7 @@ func Load() Config {
 		PythonExecMaxInflight:       src.positiveInt("WORKER_PYTHON_EXEC_MAX_INFLIGHT", defaultMaxInflight),
 		TerminalExecMaxInflight:     src.positiveInt("WORKER_TERMINAL_EXEC_MAX_INFLIGHT", defaultMaxInflight),
 		TerminalResourceMaxInflight: src.positiveInt("WORKER_TERMINAL_RESOURCE_MAX_INFLIGHT", defaultMaxInflight),
+		PersistentVolumeEnabled:     src.boolValue("WORKER_PERSISTENT_VOLUME_ENABLED", false),
 		ProxyEnabled:                src.boolValue("WORKER_PROXY_ENABLED", false),
 		ProxyListenAddr:             strings.TrimSpace(src.stringValue("WORKER_PROXY_LISTEN_ADDR", defaultProxyListenAddr)),
 		ProxyAdvertiseAddr:          strings.TrimSpace(src.get("WORKER_PROXY_ADVERTISE_ADDR")),

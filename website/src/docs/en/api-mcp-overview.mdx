@@ -37,7 +37,7 @@ The Console exposes five credential types for different use cases:
 | Credential type | Cookie `onlyboxes_console_session` | `Authorization: Bearer obxk_*` | `Authorization: Bearer obx_dashboard_jit_v1.*` | `Authorization: Bearer obx_*` | `Authorization: Bearer obx_jit_v1.*` |
 | Origin | `POST /api/v1/auth/login` | `POST /api/v1/api-keys` (cookie only) | Externally signed (HMAC-SHA256, `CONSOLE_DASHBOARD_JIT_SIGNING_KEY`) | `POST /api/v1/tokens` (cookie only) | Externally signed (HMAC-SHA256, `CONSOLE_JIT_SIGNING_KEY`) |
 | Lifetime | 12 hours (in-memory; invalidated on console restart) | Persistent until manually deleted | Stateless; expires via payload `exp` or by rotating the signing key | Persistent until manually deleted | Stateless; revoke by rotating the signing key |
-| Applicable endpoints | All management endpoints | Most management endpoints (read + selective write) | Selected management APIs for worker-sys provisioning | `/api/v1/commands/*`, `/api/v1/tasks*`, `/mcp` | `/api/v1/commands/*`, `/api/v1/tasks*`, `/mcp` |
+| Applicable endpoints | All management endpoints | Most management endpoints (read + selective write) | Selected management APIs for worker-sys provisioning | `/api/v1/commands/*`, `/api/v1/tasks*`, `/api/v1/volumes*`, `/mcp` | `/api/v1/commands/*`, `/api/v1/tasks*`, `/api/v1/volumes*`, `/mcp` |
 | Primary use | Web UI management | Programmatic management | Server-to-server dashboard automation without MCP access | Command execution and MCP | Third-party execution integrations without pre-created accounts |
 
 > The following endpoints accept **cookie session only** and reject API Key Bearer and Dashboard JIT: `POST /api/v1/auth/password`, `POST /api/v1/api-keys`, `DELETE /api/v1/api-keys/:api_key_id`, and all `/api/v1/tokens*` endpoints.
@@ -955,6 +955,7 @@ Executes a shell command inside a persistent terminal session, supporting state 
 |-------|------|----------|-------------|
 | `command` | string | Yes | Trimmed non-empty |
 | `session_id` | string | No | Existing session ID; omit to auto-create a new session |
+| `volume_id` | string | No | Account-scoped volume to mount at `/workspace` when creating a session. [Persistent Storage](/en/docs/persistent-storage) |
 | `create_if_missing` | bool | No | Auto-create if `session_id` not found, default `false` |
 | `lease_ttl_sec` | int | No | Session lease duration in seconds; clamped to worker's configured `[min, max]` range (default min/default: `60`, default max: `1800`) |
 | `timeout_ms` | int | No | `1..600000`, default `60000` |
@@ -1116,6 +1117,175 @@ Sandbox metadata is account-scoped by bearer token. Execution tokens and MCP JIT
 
 ---
 
+### Persistent Volumes
+
+These endpoints accept an execution token or an MCP JIT token in `Authorization: Bearer <token>`. Console derives the account from the token. Different accounts can use the same volume name.
+
+Volume API errors include an error message and code, for example `{"error":"volume is in use","code":"volume_in_use"}`. The `error_code` field in a volume record describes the latest background failure. Reading that record still returns `200`.
+
+#### Create Volume
+
+`POST /api/v1/volumes`
+
+Console schedules a Worker that supports persistent storage to initialize the volume in the background. `CONSOLE_VOLUME_SIZE` sets the logical capacity of new volumes. Once volume storage is configured, Console can accept a create request while no Worker is available.
+
+**Request body**
+
+```json
+{
+  "volume_id": "project"
+}
+```
+
+| Field | Type | Required | Constraints |
+|-------|------|----------|-------------|
+| `volume_id` | string | Yes | 1 to 256 characters, case-sensitive. Starts with an ASCII letter or digit. The remaining characters can also include `.`, `_`, `:`, and `-` |
+
+Use `Content-Type: application/json` and send only the `volume_id` field.
+
+**Response `202`**
+
+The volume is being created. A repeated request for the same name in the same account returns the existing record. The `Location` header points to the details endpoint, for example `/api/v1/volumes/project`.
+
+```json
+{
+  "volume_id": "project",
+  "status": "creating",
+  "created_at": "2026-02-21T00:00:00Z",
+  "updated_at": "2026-02-21T00:00:00Z"
+}
+```
+
+Poll the details endpoint until `status` is `ready`, then pass `volume_id` in a terminal request. If background creation fails, Console keeps the volume in `creating` and retries.
+
+**Response `200`**
+
+The named volume is already ready. The response body is the same as the volume details response, and the `Location` header also points to the details endpoint.
+
+**Error codes**
+
+| Status | Code | Description |
+|--------|------|-------------|
+| `400` | `invalid_request` | Invalid request body or extra fields |
+| `400` | `invalid_volume_id` | The volume name fails validation |
+| `401` | — | Missing or invalid bearer token |
+| `409` | `volume_not_ready` | The named volume is being deleted |
+| `500` | `volume_operation_failed` | Console could not save or read the volume record |
+| `503` | `volume_unavailable` | Volume storage is unconfigured and the volume does not exist, or the volume service is unavailable |
+
+#### List Volumes
+
+`GET /api/v1/volumes`
+
+Lists the current account's volumes and their states in `volume_id` order. Console reads the records from its database.
+
+**Query parameters**
+
+| Parameter | Type | Default | Constraints |
+|-----------|------|---------|-------------|
+| `page` | int | `1` | Positive integer |
+| `page_size` | int | `20` | Positive integer, maximum `100` |
+
+**Response `200`**
+
+`total` is the number of volumes in the account. An empty page has `items: []`.
+
+```json
+{
+  "items": [
+    {
+      "volume_id": "project",
+      "status": "ready",
+      "size_bytes": 1073741824,
+      "created_at": "2026-02-21T00:00:00Z",
+      "updated_at": "2026-02-21T00:00:02Z"
+    }
+  ],
+  "total": 1,
+  "page": 1,
+  "page_size": 20
+}
+```
+
+**Error codes**
+
+| Status | Code | Description |
+|--------|------|-------------|
+| `400` | `invalid_request` | Invalid pagination parameters |
+| `401` | — | Missing or invalid bearer token |
+| `500` | `volume_operation_failed` | Console could not read the volume list |
+| `503` | `volume_unavailable` | Volume service unavailable |
+
+#### Get Volume Details
+
+`GET /api/v1/volumes/{volume_id}`
+
+The `volume_id` path parameter is a volume name in the current account. Console reads the record from its database, so the details remain available when Workers are offline.
+
+**Response `200`**
+
+```json
+{
+  "volume_id": "project",
+  "status": "ready",
+  "size_bytes": 1073741824,
+  "created_at": "2026-02-21T00:00:00Z",
+  "updated_at": "2026-02-21T00:00:02Z"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `volume_id` | string | Volume name in the current account |
+| `status` | string | `creating` during initialization, `ready` after initialization, or `deleting` during cleanup. Ready volumes can be mounted when idle |
+| `size_bytes` | int | Logical capacity in bytes recorded at creation. Omitted while creating and included when ready or deleting |
+| `created_at` | string | Creation time in RFC3339 |
+| `updated_at` | string | Last record update in RFC3339 |
+| `error_code` | string | Optional. The latest background error. `volume_manual_recovery_required` means Console has paused retries because the assigned Worker was removed. See [manual volume recovery](/en/docs/persistent-storage). |
+
+**Error codes**
+
+| Status | Code | Description |
+|--------|------|-------------|
+| `401` | — | Missing or invalid bearer token |
+| `404` | `volume_not_found` | No such volume in the current account |
+| `500` | `volume_operation_failed` | Console could not read the volume record |
+| `503` | `volume_unavailable` | Volume service unavailable |
+
+#### Delete Volume
+
+`DELETE /api/v1/volumes/{volume_id}`
+
+The `volume_id` path parameter is a volume name in the current account. The volume must be ready and idle. Console checks for pending mounts and asks the Worker that last mounted the volume to confirm release. If that Worker has been removed from Console and there are no unresolved mount attempts, another Worker on the same storage backend can check the S3 mount marker. A volume with no mount record can be checked by any Worker on that backend.
+
+After the last Worker to mount the volume is removed, Console rejects deletion while a mount attempt remains unresolved or the S3 mount marker persists. An administrator must resolve the issue manually.
+
+**Response `202`**
+
+The volume enters `deleting` and stops accepting new mounts. Repeating the request during deletion also returns `202`. The `Location` header points to the details endpoint.
+
+```json
+{
+  "volume_id": "project",
+  "status": "deleting"
+}
+```
+
+Poll the details endpoint until it returns `404 volume_not_found`. Console removes the volume record after the Worker deletes the objects under the volume prefix. If cleanup fails, Console keeps the volume in `deleting` and retries. On versioned buckets, historical object versions follow the bucket's lifecycle rules.
+
+**Error codes**
+
+| Status | Code | Description |
+|--------|------|-------------|
+| `401` | — | Missing or invalid bearer token |
+| `404` | `volume_not_found` | No such volume in the current account, or deletion is complete |
+| `409` | `volume_in_use` | The volume is mounted or has a pending mount |
+| `409` | `volume_not_ready` | The volume is still being created |
+| `500` | `volume_operation_failed` | Console could not read or update the volume record |
+| `503` | `volume_unavailable` | Volume service unavailable, or Console could not get a Worker to confirm release |
+
+---
+
 ### Task API
 
 Tasks are suited for asynchronous execution or polling workflows. Ownership is strictly scoped to the token's owning account.
@@ -1150,6 +1320,7 @@ Capability-specific routing is identical to MCP and the dedicated command endpoi
 
 - `computerUse` reads `input.worker_id`; when omitted, the task completes locally with `result.worker_list` and no Worker dispatch.
 - `readImage` uses `input.session_id="CU:<worker_id>"` to target a caller-owned Worker System. Other values are sandbox terminal session IDs.
+- A `terminalExec` task accepts the volume name in `input.volume_id`.
 - `terminalExec` rejects `create_if_missing=true` when `input.session_id` starts with the reserved Computer Use prefix.
 
 > `CU:` is the default, case-sensitive Computer Use session ID prefix. It can be changed with the `CONSOLE_COMPUTER_USE_SESSION_ID_PREFIX` environment variable or the `computer_use_session_id_prefix` TOML setting; the example above uses the default. Console uses the same setting to interpret session IDs in the task API, MCP `readImage`/`exportFile`, and `terminalExec`.
@@ -1282,7 +1453,7 @@ Onlyboxes has two JIT channels with separate prefixes and signing keys:
 
 | Channel | Prefix | Signing key | Required payload | Accepted by | Rejected by |
 |---------|--------|-------------|------------------|-------------|-------------|
-| MCP JIT | `obx_jit_v1.` | `CONSOLE_JIT_SIGNING_KEY` | `iss`, `sub`; optional `exp` | `/api/v1/commands/*`, `/api/v1/tasks*`, `/mcp` | Dashboard management APIs |
+| MCP JIT | `obx_jit_v1.` | `CONSOLE_JIT_SIGNING_KEY` | `iss`, `sub`; optional `exp` | `/api/v1/commands/*`, `/api/v1/tasks*`, `/api/v1/volumes*`, `/mcp` | Dashboard management APIs |
 | Dashboard JIT | `obx_dashboard_jit_v1.` | `CONSOLE_DASHBOARD_JIT_SIGNING_KEY` | `iss`, `sub`, `scope:"dashboard"`; optional `exp` | Selected management APIs, such as worker-sys provisioning | `/mcp` and cookie-only endpoints |
 
 The two signing keys must be different. This keeps MCP execution access and dashboard automation access isolated even though they share account derivation.
@@ -1324,7 +1495,7 @@ Example payload:
 { "iss": "my-platform", "sub": "user-42", "exp": 1770000000000 }
 ```
 
-**Accepted endpoints:** `/api/v1/commands/*`, `/api/v1/tasks*`, `/mcp`
+**Accepted endpoints:** `/api/v1/commands/*`, `/api/v1/tasks*`, `/api/v1/volumes*`, `/mcp`
 
 **Rejected endpoints:** dashboard management APIs, including worker and token management routes.
 

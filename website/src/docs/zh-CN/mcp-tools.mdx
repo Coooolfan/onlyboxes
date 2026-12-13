@@ -142,7 +142,7 @@ Accept: application/json, text/event-stream
 
 ### `terminalExec`
 
-在持久化 terminal 会话中执行 shell 命令，支持跨调用的会话状态保持（工作目录、环境变量、进程等）。
+在终端会话中执行 shell 命令。租约有效时，使用同一个会话 ID 可以继续在原沙盒中工作。
 
 **入参：**
 

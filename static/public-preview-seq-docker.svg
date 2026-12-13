@@ -92,8 +92,8 @@
   <text x="709" y="470" text-anchor="middle" font-size="15" font-weight="500" fill="#000000">proxy_pass + x-onlyboxes-route-token</text>
 
   <!-- 5: Worker self-loop -->
-  <path d="M 994 520 L 1050 520 L 1050 550 L 998 550" fill="none" stroke="#000000" stroke-width="2" marker-end="url(#arrow-solid)"/>
-  <text x="1060" y="540" font-size="13" font-weight="500" fill="#666666">resolve session &#8594; host port</text>
+  <path d="M 986 520 L 936 520 L 936 550 L 982 550" fill="none" stroke="#000000" stroke-width="2" marker-end="url(#arrow-solid)"/>
+  <text x="924" y="540" text-anchor="end" font-size="13" font-weight="500" fill="#666666">resolve session &#8594; host port</text>
 
   <!-- 6: Worker -> Nginx -->
   <line x1="984" y1="590" x2="434" y2="590" stroke="#666666" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arrow-dashed)"/>

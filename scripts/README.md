@@ -7,6 +7,7 @@
 ```bash
 scripts/dev.sh start                       # 启动默认服务：console / web / website
 scripts/dev.sh start console web           # 只启动控制节点与前端
+scripts/dev.sh build worker-docker arm64   # 构建 scripts/.dev/dist/linux-arm64/worker-docker
 scripts/dev.sh start worker-docker         # 显式启动 Docker Worker
 scripts/dev.sh start public-preview        # 启动 console / worker-docker / nginx
 scripts/dev.sh status                      # 会话、端口监听与窗口状态

@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 540" width="100%" height="100%" style="background-color: #FFFFFF; font-family: 'Geist', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+    <defs>
+        <pattern id="dot-grid" x="0" y="0" width="24" height="24" patternUnits="userSpaceOnUse">
+            <circle cx="2" cy="2" r="1" fill="#EAEAEA" />
+        </pattern>
+        <filter id="shadow-sm" x="-10%" y="-10%" width="120%" height="120%">
+            <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000000" flood-opacity="0.04" />
+        </filter>
+        <radialGradient id="fade-gradient" cx="50%" cy="50%" r="60%">
+            <stop offset="35%" stop-color="white" stop-opacity="1" />
+            <stop offset="100%" stop-color="white" stop-opacity="0" />
+        </radialGradient>
+        <mask id="dot-mask">
+            <rect width="800" height="540" fill="url(#fade-gradient)" />
+        </mask>
+
+        <path id="p1" d="M 248 106 C 248 150, 340 150, 340 194" />
+        <path id="p2" d="M 552 106 C 552 150, 460 150, 460 194" />
+        <path id="p3" d="M 400 268 L 400 308" />
+        <path id="p4" d="M 400 382 L 400 436" />
+    </defs>
+
+    <!-- Background Grid -->
+    <rect width="800" height="540" fill="url(#dot-grid)" mask="url(#dot-mask)" />
+
+    <!-- Host Shared Storage Layer Container -->
+    <g id="host-boundary">
+        <rect x="96" y="160" width="608" height="242" rx="14" fill="#FAFAFA" fill-opacity="0.7" stroke="#D4D4D4" stroke-width="1" stroke-dasharray="5 5" />
+        <text x="116" y="181" font-size="11" font-weight="600" fill="#666666" letter-spacing="0.8">LINUX HOST · SHARED STORAGE LAYER</text>
+    </g>
+
+    <!-- Data Flow Lines -->
+    <g id="data-flow">
+        <g stroke="#EAEAEA" stroke-width="1.5" fill="none">
+            <use href="#p1" />
+            <use href="#p2" />
+            <use href="#p3" />
+            <use href="#p4" />
+        </g>
+        <g stroke="#000000" stroke-width="1.5" stroke-dasharray="6 12" fill="none">
+            <use href="#p1"><animate attributeName="stroke-dashoffset" from="18" to="0" dur="1.2s" repeatCount="indefinite" calcMode="linear" /></use>
+            <use href="#p2"><animate attributeName="stroke-dashoffset" from="18" to="0" dur="1.2s" repeatCount="indefinite" calcMode="linear" /></use>
+            <use href="#p3"><animate attributeName="stroke-dashoffset" from="18" to="0" dur="1.2s" repeatCount="indefinite" calcMode="linear" /></use>
+            <use href="#p4"><animate attributeName="stroke-dashoffset" from="18" to="0" dur="1.2s" repeatCount="indefinite" calcMode="linear" /></use>
+        </g>
+    </g>
+
+    <!-- Edge Labels -->
+    <text x="236" y="138" text-anchor="end" font-size="11" font-weight="500" fill="#666666">bind mount</text>
+    <text x="564" y="138" text-anchor="start" font-size="11" font-weight="500" fill="#666666">VirtioFS</text>
+    <text x="414" y="292" text-anchor="start" font-size="11" font-weight="500" fill="#666666">Unix socket</text>
+    <text x="414" y="422" text-anchor="start" font-size="11" font-weight="500" fill="#666666">Async block I/O · HTTPS</text>
+
+    <!-- Connection Anchors -->
+    <g id="anchors" fill="#FFFFFF" stroke="#000000" stroke-width="1.5">
+        <circle cx="248" cy="106" r="3.5" />
+        <circle cx="552" cy="106" r="3.5" />
+        <circle cx="340" cy="194" r="3.5" />
+        <circle cx="460" cy="194" r="3.5" />
+        <circle cx="400" cy="268" r="3.5" />
+        <circle cx="400" cy="308" r="3.5" />
+        <circle cx="400" cy="382" r="3.5" />
+        <circle cx="400" cy="436" r="3.5" />
+    </g>
+
+    <!-- Layer 1: Sandbox Runtimes -->
+    <g transform="translate(120, 32)">
+        <rect width="256" height="74" rx="8" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1" stroke-dasharray="4 4" filter="url(#shadow-sm)" />
+        <rect x="14" y="17" width="40" height="40" rx="6" fill="#FAFAFA" stroke="#EAEAEA" stroke-width="1" />
+        <svg x="22" y="25" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="14" width="16" height="6" rx="1" />
+            <rect x="8" y="8" width="8" height="6" rx="1" />
+        </svg>
+        <text x="66" y="32" font-size="10" font-weight="600" fill="#888888" letter-spacing="1.2">DOCKER SANDBOX</text>
+        <text x="66" y="52" font-size="14" font-weight="500" fill="#000000">Container /workspace</text>
+    </g>
+
+    <g transform="translate(424, 32)">
+        <rect width="256" height="74" rx="8" fill="#FFFFFF" stroke="#CCCCCC" stroke-width="1" stroke-dasharray="4 4" filter="url(#shadow-sm)" />
+        <rect x="14" y="17" width="40" height="40" rx="6" fill="#FAFAFA" stroke="#EAEAEA" stroke-width="1" />
+        <svg x="22" y="25" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" />
+            <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" />
+        </svg>
+        <text x="66" y="32" font-size="10" font-weight="600" fill="#888888" letter-spacing="1.2">BOXLITE SANDBOX</text>
+        <text x="66" y="52" font-size="14" font-weight="500" fill="#000000">MicroVM /workspace</text>
+    </g>
+
+    <!-- Layer 2: Host Filesystem & NBD -->
+    <g transform="translate(120, 194)">
+        <rect width="560" height="74" rx="8" fill="#FFFFFF" stroke="#EAEAEA" stroke-width="1" filter="url(#shadow-sm)" />
+        <rect x="14" y="17" width="40" height="40" rx="6" fill="#FAFAFA" stroke="#EAEAEA" stroke-width="1" />
+        <svg x="22" y="25" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="22" y1="12" x2="2" y2="12" />
+            <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+            <line x1="6" y1="16" x2="6.01" y2="16" />
+            <line x1="10" y1="16" x2="10.01" y2="16" />
+        </svg>
+        <text x="66" y="31" font-size="10" font-weight="600" fill="#888888" letter-spacing="1.2">HOST FILESYSTEM &amp; BLOCK DEVICE</text>
+        <text x="66" y="52" font-size="14" font-weight="500" fill="#000000">ext4 Host Directory ← Linux NBD (/dev/nbdN)</text>
+        <rect x="418" y="24" width="128" height="26" rx="13" fill="#FAFAFA" stroke="#EAEAEA" stroke-width="1" />
+        <text x="482" y="41" text-anchor="middle" font-size="11" font-weight="500" fill="#666666">noatime · FITRIM</text>
+    </g>
+
+    <!-- Layer 3: Block Storage Engine -->
+    <g transform="translate(120, 308)">
+        <rect width="560" height="74" rx="8" fill="#FFFFFF" stroke="#EAEAEA" stroke-width="1" filter="url(#shadow-sm)" />
+        <rect x="14" y="17" width="40" height="40" rx="6" fill="#FAFAFA" stroke="#EAEAEA" stroke-width="1" />
+        <svg x="22" y="25" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 2 7 12 12 22 7 12 2" />
+            <polyline points="2 17 12 22 22 17" />
+            <polyline points="2 12 12 17 22 12" />
+        </svg>
+        <text x="66" y="31" font-size="10" font-weight="600" fill="#888888" letter-spacing="1.2">BLOCK ENGINE · DETACHED SUPERVISOR</text>
+        <text x="66" y="52" font-size="14" font-weight="500" fill="#000000">nbdkit + s3backer</text>
+        <rect x="418" y="24" width="128" height="26" rx="13" fill="#FAFAFA" stroke="#EAEAEA" stroke-width="1" />
+        <text x="482" y="41" text-anchor="middle" font-size="11" font-weight="500" fill="#666666">64 MiB cache</text>
+    </g>
+
+    <!-- Layer 4: Object Storage -->
+    <g transform="translate(120, 436)">
+        <rect width="560" height="74" rx="8" fill="#FFFFFF" stroke="#EAEAEA" stroke-width="1" filter="url(#shadow-sm)" />
+        <rect x="14" y="17" width="40" height="40" rx="6" fill="#FAFAFA" stroke="#EAEAEA" stroke-width="1" />
+        <svg x="22" y="25" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <ellipse cx="12" cy="5" rx="9" ry="3" />
+            <path d="M3 5v14a9 3 0 0 0 18 0V5" />
+            <path d="M3 12a9 3 0 0 0 18 0" />
+        </svg>
+        <text x="66" y="31" font-size="10" font-weight="600" fill="#888888" letter-spacing="1.2">OBJECT STORAGE BACKEND</text>
+        <text x="66" y="52" font-size="14" font-weight="500" fill="#000000">S3-Compatible Bucket</text>
+        <rect x="418" y="24" width="128" height="26" rx="13" fill="#FAFAFA" stroke="#EAEAEA" stroke-width="1" />
+        <text x="482" y="41" text-anchor="middle" font-size="11" font-weight="500" fill="#666666">128 KiB blocks</text>
+    </g>
+</svg>

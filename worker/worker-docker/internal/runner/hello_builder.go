@@ -73,5 +73,6 @@ func buildHello(cfg config.Config) (*registryv1.ConnectHello, error) {
 			},
 		},
 	}
+	hello.SupportsManagedVolumes = cfg.PersistentVolumeEnabled
 	return hello, nil
 }

@@ -23,6 +23,10 @@ import (
 
 func main() {
 	cfg := config.Load()
+	volumeConfig, err := cfg.PersistentVolumeConfig()
+	if err != nil {
+		fatal("invalid persistent volume configuration", "error", err)
+	}
 	slog.SetDefault(newLogger(cfg))
 	if cfg.ConfigFile != "" {
 		slog.Info("config file loaded", "path", cfg.ConfigFile)
@@ -93,6 +97,7 @@ func main() {
 		cfg.ReplayWindow,
 	)
 	registryService.SetHasher(db.Hasher)
+	registryService.SetPersistentVolumeConfig(volumeConfig)
 	registryService.SetWorkerConnectionConflictPolicy(cfg.WorkerConnectionPolicy)
 	registryService.SetTaskRetention(time.Duration(cfg.TaskRetentionDays) * 24 * time.Hour)
 	registryService.SetComputerUseSessionIDPrefix(cfg.ComputerUseSessionIDPrefix)
@@ -113,7 +118,7 @@ func main() {
 		cfg.GRPCAddr,
 	)
 	httpHandler.SetComputerUseSessionIDPrefix(cfg.ComputerUseSessionIDPrefix)
-	httpHandler.SetTerminalSessionRegistry(registryService)
+	httpHandler.SetRegistryService(registryService)
 	var proxyRouteHandler *httpapi.ProxyRouteHandler
 	if cfg.ProxyEnabled {
 		if len(cfg.ProxyAllowedDirectDomains) == 0 {
@@ -197,6 +202,7 @@ func main() {
 	defer cancelRun()
 	go startOfflinePruner(runCtx, store, cfg.OfflineTTL)
 	go startTaskPruner(runCtx, registryService)
+	go registryService.RunVolumeOperations(runCtx)
 	go startTerminalSessionRoutePruner(runCtx, registryService)
 	if proxyRouteHandler != nil {
 		go startProxyRoutePruner(runCtx, proxyRouteHandler)

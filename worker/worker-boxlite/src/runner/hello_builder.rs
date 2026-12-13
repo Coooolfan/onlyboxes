@@ -41,34 +41,36 @@ pub(crate) fn build_hello(
         );
     }
 
+    let capabilities = vec![
+        CapabilityDeclaration {
+            name: ECHO_CAPABILITY_NAME.to_owned(),
+            max_inflight: cfg.echo_max_inflight,
+        },
+        CapabilityDeclaration {
+            name: PYTHON_EXEC_CAPABILITY_DECLARED.to_owned(),
+            max_inflight: cfg.python_exec_max_inflight,
+        },
+        CapabilityDeclaration {
+            name: TERMINAL_EXEC_CAPABILITY_DECLARED.to_owned(),
+            max_inflight: cfg.terminal_exec_max_inflight,
+        },
+        CapabilityDeclaration {
+            name: TERMINAL_LEASE_RENEW_CAPABILITY_DECLARED.to_owned(),
+            max_inflight: cfg.terminal_exec_max_inflight,
+        },
+        CapabilityDeclaration {
+            name: TERMINAL_RESOURCE_CAPABILITY_DECLARED.to_owned(),
+            max_inflight: cfg.terminal_resource_max_inflight,
+        },
+    ];
     Ok(ConnectHello {
+        supports_managed_volumes: cfg.persistent_volume_enabled,
         node_id: cfg.worker_id.clone(),
         node_name,
         executor_kind: cfg.executor_kind.clone(),
         labels,
         version: crate::buildinfo::version().to_owned(),
-        capabilities: vec![
-            CapabilityDeclaration {
-                name: ECHO_CAPABILITY_NAME.to_owned(),
-                max_inflight: cfg.echo_max_inflight,
-            },
-            CapabilityDeclaration {
-                name: PYTHON_EXEC_CAPABILITY_DECLARED.to_owned(),
-                max_inflight: cfg.python_exec_max_inflight,
-            },
-            CapabilityDeclaration {
-                name: TERMINAL_EXEC_CAPABILITY_DECLARED.to_owned(),
-                max_inflight: cfg.terminal_exec_max_inflight,
-            },
-            CapabilityDeclaration {
-                name: TERMINAL_LEASE_RENEW_CAPABILITY_DECLARED.to_owned(),
-                max_inflight: cfg.terminal_exec_max_inflight,
-            },
-            CapabilityDeclaration {
-                name: TERMINAL_RESOURCE_CAPABILITY_DECLARED.to_owned(),
-                max_inflight: cfg.terminal_resource_max_inflight,
-            },
-        ],
+        capabilities,
         worker_secret: cfg.worker_secret.clone(),
         terminal_session_capacity: Some(TerminalSessionCapacity {
             max_active_sessions: cfg.terminal_max_active_sessions as i32,
@@ -96,15 +98,18 @@ mod tests {
             node_name: String::new(),
             executor_kind: "boxlite".to_owned(),
             labels: Default::default(),
+            persistent_volume_enabled: false,
             boxlite_home: String::new(),
             python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
             python_exec_memory_mib: 256,
             python_exec_cpus: 1,
             python_exec_max_processes: 128,
+            python_exec_disk_size_gb: 0,
             terminal_exec_image: "coolfan1024/onlyboxes-runtime:default".to_owned(),
             terminal_exec_memory_mib: 256,
             terminal_exec_cpus: 1,
             terminal_exec_max_processes: 128,
+            terminal_exec_disk_size_gb: 0,
             terminal_lease_min_sec: 60,
             terminal_lease_max_sec: 1800,
             terminal_lease_default_sec: 60,
@@ -143,6 +148,14 @@ mod tests {
             .expect("terminal capacity declaration");
         assert_eq!(capacity.max_active_sessions, 12);
         assert_eq!(capacity.active_session_count, 7);
+    }
+
+    #[test]
+    fn hello_advertises_storage_only_when_enabled() {
+        let mut cfg = test_config();
+        assert!(!build_hello(&cfg, 0).unwrap().supports_managed_volumes);
+        cfg.persistent_volume_enabled = true;
+        assert!(build_hello(&cfg, 0).unwrap().supports_managed_volumes);
     }
 
     #[test]

@@ -32,7 +32,7 @@ type WorkerHandler struct {
 	exportDownloadTTL          time.Duration
 	exportReturnSchema         string
 	proxyRoutes                *ProxyRouteHandler
-	sessions                   *grpcserver.RegistryService
+	registry                   *grpcserver.RegistryService
 	nowFn                      func() time.Time
 	computerUseSessionIDPrefix string
 }
@@ -147,6 +147,10 @@ func NewRouter(workerHandler *WorkerHandler, consoleAuth *ConsoleAuth, mcpAuth *
 	execAPI.POST("/commands/terminal", workerHandler.TerminalCommand)
 	execAPI.POST("/commands/computer-use", workerHandler.ComputerUseCommand)
 	execAPI.GET("/sandbox/metadata", workerHandler.SandboxMetadata)
+	execAPI.POST("/volumes", workerHandler.CreateVolume)
+	execAPI.GET("/volumes", workerHandler.ListVolumes)
+	execAPI.GET("/volumes/:volume_id", workerHandler.GetVolume)
+	execAPI.DELETE("/volumes/:volume_id", workerHandler.DeleteVolume)
 	execAPI.POST("/tasks", workerHandler.SubmitTask)
 	execAPI.GET("/tasks/:task_id", workerHandler.GetTask)
 	execAPI.POST("/tasks/:task_id/cancel", workerHandler.CancelTask)

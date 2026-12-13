@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/pkg/volume"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
 	"google.golang.org/grpc/codes"
@@ -62,6 +63,11 @@ func Run(ctx context.Context, cfg config.Config) error {
 	if err := validateProxyConfig(cfg); err != nil {
 		return err
 	}
+	if cfg.PersistentVolumeEnabled {
+		if err := volume.ValidateHost(); err != nil {
+			return fmt.Errorf("WORKER_PERSISTENT_VOLUME_ENABLED: %w", err)
+		}
+	}
 	terminalDockerNetwork, pythonDockerNetwork := resolveDockerNetworks(cfg)
 	if terminalDockerNetwork != "" {
 		if err := ensureSandboxDockerNetwork(ctx, terminalDockerNetwork); err != nil {
@@ -70,6 +76,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 	}
 
 	terminalManager := newTerminalSessionManager(terminalSessionManagerConfig{
+		WorkerID:           cfg.WorkerID,
 		LeaseMinSec:        cfg.TerminalLeaseMinSec,
 		LeaseMaxSec:        cfg.TerminalLeaseMaxSec,
 		LeaseDefaultSec:    cfg.TerminalLeaseDefaultSec,
@@ -110,6 +117,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 		runTerminalResource = originalRunTerminalResource
 		activeSessionCountFn = originalActiveSessionCountFn
 		recoverTerminalSessionsFn = originalRecoverTerminalSessionsFn
+		clearVolumeConfig()
 		terminalManager.Close()
 	}()
 
@@ -196,6 +204,9 @@ func Run(ctx context.Context, cfg config.Config) error {
 			return errCtx
 		}
 
+		if errors.Is(err, errPersistentVolumeConfig) {
+			return err
+		}
 		if status.Code(err) == codes.FailedPrecondition {
 			logging.Warnf("registry session replaced for node_id=%s, reconnecting", cfg.WorkerID)
 			reconnectDelay = initialReconnectDelay
