@@ -140,6 +140,9 @@ type terminalSessionManagerConfig struct {
 	CPULimit         string
 	PidsLimit        int
 	DockerNetwork    string
+	// AccountEnvDir holds optional <account_id>.env files applied to the
+	// containers of that account. Empty disables the lookup.
+	AccountEnvDir string
 	// SessionMaxInflight caps concurrent commands per session. Defaults to 1,
 	// which preserves the original strictly serial behaviour.
 	SessionMaxInflight int
@@ -167,6 +170,7 @@ type terminalSessionManager struct {
 	cpuLimit                  string
 	pidsLimit                 int
 	dockerNetwork             string
+	accountEnvDir             string
 	sessionMaxInflight        int
 	maxActiveSessions         int
 	activeSessionReservations int
@@ -261,6 +265,7 @@ func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessio
 		cpuLimit:           cpuLimit,
 		pidsLimit:          pidsLimit,
 		dockerNetwork:      strings.TrimSpace(cfg.DockerNetwork),
+		accountEnvDir:      cfg.AccountEnvDir,
 		sessionMaxInflight: sessionMaxInflight,
 		maxActiveSessions:  maxActiveSessions,
 		preserveOnClose:    cfg.PreserveOnClose,
@@ -425,18 +430,26 @@ func (m *terminalSessionManager) resolveLeaseDuration(leaseTTLSec *int) (time.Du
 
 func (m *terminalSessionManager) createAndStartContainer(ctx context.Context, session *terminalSession) (string, error) {
 	containerName := session.containerName
-	var volumeArgs []string
+	envFile, err := accountEnvFile(m.accountEnvDir, session.sessionID)
+	if err != nil {
+		logging.Warnf("account environment rejected: %v", err)
+		return "", newTerminalExecError("execution_failed", accountEnvFailedMessage)
+	}
+	var extraArgs []string
+	if envFile != "" {
+		extraArgs = append(extraArgs, "--env-file", envFile)
+	}
 	if session.volumeKey != "" {
 		path, err := m.acquireVolume(ctx, session)
 		if err != nil {
 			logging.Warnf("volume acquisition failed: key=%s err=%v", session.volumeKey, err)
 			return "", newTerminalExecError(volumeproto.CodeUnavailable, "persistent volume could not be acquired")
 		}
-		volumeArgs = []string{
-			"--label", volumeKeyLabel + "=" + session.volumeKey,
-			"--label", volumeLeaseLabel + "=" + session.volumeLease,
-			"--mount", "type=bind,source=" + path + ",target=/workspace",
-		}
+		extraArgs = append(extraArgs,
+			"--label", volumeKeyLabel+"="+session.volumeKey,
+			"--label", volumeLeaseLabel+"="+session.volumeLease,
+			"--mount", "type=bind,source="+path+",target=/workspace",
+		)
 	}
 	args := terminalExecDockerCreateArgsWithNetwork(
 		containerName,
@@ -445,7 +458,7 @@ func (m *terminalSessionManager) createAndStartContainer(ctx context.Context, se
 		m.cpuLimit,
 		m.pidsLimit,
 		m.dockerNetwork,
-		volumeArgs...,
+		extraArgs...,
 	)
 	createResult := runDockerCommand(ctx, args...)
 	if createResult.Err != nil {
