@@ -53,6 +53,7 @@ Capability behavior:
 - `terminalExec` memory limit is configured by `WORKER_TERMINAL_EXEC_MEMORY_MIB`.
 - `terminalExec` CPU limit is configured by `WORKER_TERMINAL_EXEC_CPUS`.
 - `terminalExec` max processes limit is configured by `WORKER_TERMINAL_EXEC_MAX_PROCESSES`.
+- `terminalExec` per-account environment variables are configured by `WORKER_TERMINAL_EXEC_ACCOUNT_ENV_DIR` (see [`docs/config-file.md`](docs/config-file.md#per-account-environment)).
 - `terminalExec` session behavior:
   - same `session_id` reuses the same container and keeps filesystem state.
   - missing `session_id` creates a new container/session automatically.

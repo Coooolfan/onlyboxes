@@ -48,6 +48,18 @@ func TestLoadDockerNetworkDefaultsToEmpty(t *testing.T) {
 	}
 }
 
+func TestLoadTerminalExecAccountEnvDir(t *testing.T) {
+	t.Setenv("WORKER_TERMINAL_EXEC_ACCOUNT_ENV_DIR", "")
+	if got := Load().TerminalExecAccountEnvDir; got != "" {
+		t.Fatalf("expected empty account env dir by default, got %q", got)
+	}
+
+	t.Setenv("WORKER_TERMINAL_EXEC_ACCOUNT_ENV_DIR", "  /etc/onlyboxes/accounts  ")
+	if got := Load().TerminalExecAccountEnvDir; got != "/etc/onlyboxes/accounts" {
+		t.Fatalf("expected trimmed account env dir, got %q", got)
+	}
+}
+
 func TestLoadUsesDynamicCallTimeoutDefault(t *testing.T) {
 	t.Setenv("WORKER_HEARTBEAT_INTERVAL_SEC", "5")
 	t.Setenv("WORKER_CALL_TIMEOUT_SEC", "")

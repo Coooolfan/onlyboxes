@@ -63,6 +63,9 @@ func Run(ctx context.Context, cfg config.Config) error {
 	if err := validateProxyConfig(cfg); err != nil {
 		return err
 	}
+	if err := validateAccountEnvDir(cfg.TerminalExecAccountEnvDir); err != nil {
+		return fmt.Errorf("WORKER_TERMINAL_EXEC_ACCOUNT_ENV_DIR: %w", err)
+	}
 	if cfg.PersistentVolumeEnabled {
 		if err := volume.ValidateHost(); err != nil {
 			return fmt.Errorf("WORKER_PERSISTENT_VOLUME_ENABLED: %w", err)
@@ -87,6 +90,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 		CPULimit:           cfg.TerminalExecCPULimit,
 		PidsLimit:          cfg.TerminalExecPidsLimit,
 		DockerNetwork:      terminalDockerNetwork,
+		AccountEnvDir:      cfg.TerminalExecAccountEnvDir,
 		SessionMaxInflight: cfg.TerminalSessionMaxInflight,
 		MaxActiveSessions:  cfg.TerminalMaxActiveSessions,
 		PreserveOnClose:    true,

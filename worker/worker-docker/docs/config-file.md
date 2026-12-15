@@ -57,3 +57,22 @@ log_level = "info"
 [labels]
 region = "cn"
 ```
+
+## Per-account environment
+
+`WORKER_TERMINAL_EXEC_ACCOUNT_ENV_DIR` (`terminal_exec_account_env_dir`) points to a directory on the worker that holds one optional `<account_id>.env` file per Console account. Use it to give an account's terminal sandboxes credentials or settings that other accounts must not receive. It is disabled by default, and the worker refuses to start when the path is not a directory.
+
+```dotenv
+# /etc/onlyboxes/accounts/acc_xxx.env
+GH_TOKEN=...
+GIT_AUTHOR_NAME=...
+```
+
+- `account_id` is the `account_id` returned by the Console API, for example in `GET /api/v1/sessions`.
+- Each line must be blank, a `#` comment, or `NAME=VALUE`. Values are used literally, without quoting or expansion.
+- An account without a file gets no extra variables.
+- A malformed or unreadable file prevents new sandboxes for that account. The caller receives a generic error; the worker log names the file and line number without its content.
+- The file is read when a sandbox is created, so changes apply to new sessions and need no worker restart. Existing sessions keep their values.
+- Every process in the sandbox can read the variables. They are also visible through `docker inspect` on the Docker host.
+- `pythonExec` containers do not receive them.
+- Restrict the directory to the user running the worker, and never mount it into a sandbox.

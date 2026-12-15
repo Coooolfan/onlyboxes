@@ -32,6 +32,9 @@ terminal_exec_docker_image = "coolfan1024/onlyboxes-runtime:default"
 terminal_exec_memory_mib = 256
 terminal_exec_cpus = "1.0"
 terminal_exec_max_processes = 128
+# Optional directory of <account_id>.env files. A file's NAME=VALUE lines are
+# set in new terminal sandboxes of that account only.
+# terminal_exec_account_env_dir = "/etc/onlyboxes/accounts"
 # Optional isolated bridge shared by terminalExec and pythonExec containers.
 # When omitted, existing network behavior is preserved. Pre-create the network
 # when a specific subnet or gateway is required.
