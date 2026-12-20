@@ -35,10 +35,16 @@ func main() {
 	dbCtx, dbCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer dbCancel()
 	db, err := persistence.Open(dbCtx, persistence.Options{
-		Path:             cfg.DBPath,
-		BusyTimeoutMS:    cfg.DBBusyTimeoutMS,
-		HashKey:          cfg.HashKey,
-		TaskRetentionDay: cfg.TaskRetentionDays,
+		Driver:             cfg.DBDriver,
+		Path:               cfg.DBPath,
+		DSN:                cfg.DBDSN,
+		BusyTimeoutMS:      cfg.DBBusyTimeoutMS,
+		MaxOpenConns:       cfg.DBMaxOpenConns,
+		MaxIdleConns:       cfg.DBMaxIdleConns,
+		ConnMaxLifetimeSec: cfg.DBConnMaxLifetimeSec,
+		ConnMaxIdleTimeSec: cfg.DBConnMaxIdleTimeSec,
+		HashKey:            cfg.HashKey,
+		TaskRetentionDay:   cfg.TaskRetentionDays,
 	})
 	if err != nil {
 		fatal("failed to initialize persistence", "error", err)

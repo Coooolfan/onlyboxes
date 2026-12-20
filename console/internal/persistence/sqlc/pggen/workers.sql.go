@@ -3,7 +3,7 @@
 //   sqlc v1.30.0
 // source: workers.sql
 
-package sqlc
+package pggen
 
 import (
 	"context"
@@ -26,7 +26,7 @@ func (q *Queries) ClearAllWorkerSessions(ctx context.Context) (int64, error) {
 const clearWorkerSessionByNode = `-- name: ClearWorkerSessionByNode :execrows
 UPDATE worker_nodes
 SET session_id = ''
-WHERE node_id = ?
+WHERE node_id = $1
 `
 
 func (q *Queries) ClearWorkerSessionByNode(ctx context.Context, nodeID string) (int64, error) {
@@ -40,7 +40,7 @@ func (q *Queries) ClearWorkerSessionByNode(ctx context.Context, nodeID string) (
 const clearWorkerSessionByNodeAndSession = `-- name: ClearWorkerSessionByNodeAndSession :execrows
 UPDATE worker_nodes
 SET session_id = ''
-WHERE node_id = ? AND session_id = ?
+WHERE node_id = $1 AND session_id = $2
 `
 
 type ClearWorkerSessionByNodeAndSessionParams struct {
@@ -59,7 +59,7 @@ func (q *Queries) ClearWorkerSessionByNodeAndSession(ctx context.Context, arg Cl
 const deleteOfflineRuntimeWorkers = `-- name: DeleteOfflineRuntimeWorkers :execrows
 DELETE FROM worker_nodes
 WHERE provisioned = 0
-  AND last_seen_at_unix_ms < ?
+  AND last_seen_at_unix_ms < $1
 `
 
 func (q *Queries) DeleteOfflineRuntimeWorkers(ctx context.Context, lastSeenAtUnixMs int64) (int64, error) {
@@ -72,7 +72,7 @@ func (q *Queries) DeleteOfflineRuntimeWorkers(ctx context.Context, lastSeenAtUni
 
 const deleteWorkerCapabilitiesByNode = `-- name: DeleteWorkerCapabilitiesByNode :exec
 DELETE FROM worker_capabilities
-WHERE node_id = ?
+WHERE node_id = $1
 `
 
 func (q *Queries) DeleteWorkerCapabilitiesByNode(ctx context.Context, nodeID string) error {
@@ -82,7 +82,7 @@ func (q *Queries) DeleteWorkerCapabilitiesByNode(ctx context.Context, nodeID str
 
 const deleteWorkerCredentialByNode = `-- name: DeleteWorkerCredentialByNode :execrows
 DELETE FROM worker_credentials
-WHERE node_id = ?
+WHERE node_id = $1
 `
 
 func (q *Queries) DeleteWorkerCredentialByNode(ctx context.Context, nodeID string) (int64, error) {
@@ -95,7 +95,7 @@ func (q *Queries) DeleteWorkerCredentialByNode(ctx context.Context, nodeID strin
 
 const deleteWorkerLabelsByNode = `-- name: DeleteWorkerLabelsByNode :exec
 DELETE FROM worker_labels
-WHERE node_id = ?
+WHERE node_id = $1
 `
 
 func (q *Queries) DeleteWorkerLabelsByNode(ctx context.Context, nodeID string) error {
@@ -105,7 +105,7 @@ func (q *Queries) DeleteWorkerLabelsByNode(ctx context.Context, nodeID string) e
 
 const deleteWorkerNodeByID = `-- name: DeleteWorkerNodeByID :execrows
 DELETE FROM worker_nodes
-WHERE node_id = ?
+WHERE node_id = $1
 `
 
 func (q *Queries) DeleteWorkerNodeByID(ctx context.Context, nodeID string) (int64, error) {
@@ -124,7 +124,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM worker_credentials
-WHERE node_id = ?
+WHERE node_id = $1
 LIMIT 1
 `
 
@@ -152,7 +152,7 @@ SELECT
     registered_at_unix_ms,
     last_seen_at_unix_ms
 FROM worker_nodes
-WHERE node_id = ?
+WHERE node_id = $1
 LIMIT 1
 `
 
@@ -182,7 +182,7 @@ INSERT INTO worker_nodes (
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, '', 1, ?, '', '', ?, ?)
+) VALUES ($1, '', 1, $2, '', '', $3, $4)
 ON CONFLICT(node_id) DO NOTHING
 `
 
@@ -211,7 +211,7 @@ INSERT INTO worker_capabilities (
     node_id,
     capability_name,
     max_inflight
-) VALUES (?, ?, ?)
+) VALUES ($1, $2, $3)
 ON CONFLICT(node_id, capability_name) DO UPDATE SET
     max_inflight = excluded.max_inflight
 `
@@ -234,7 +234,7 @@ INSERT INTO worker_credentials (
     hash_algo,
     created_at_unix_ms,
     updated_at_unix_ms
-) VALUES (?, ?, ?, ?, ?)
+) VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT(node_id) DO NOTHING
 `
 
@@ -265,7 +265,7 @@ INSERT INTO worker_labels (
     node_id,
     label_key,
     label_value
-) VALUES (?, ?, ?)
+) VALUES ($1, $2, $3)
 ON CONFLICT(node_id, label_key) DO UPDATE SET
     label_value = excluded.label_value
 `
@@ -285,8 +285,8 @@ const listOnlineWorkerNodeIDsByCapability = `-- name: ListOnlineWorkerNodeIDsByC
 SELECT wn.node_id
 FROM worker_nodes wn
 JOIN worker_capabilities wc ON wc.node_id = wn.node_id
-WHERE LOWER(wc.capability_name) = ?
-  AND wn.last_seen_at_unix_ms >= ?
+WHERE LOWER(wc.capability_name) = $1
+  AND wn.last_seen_at_unix_ms >= $2
   AND wn.session_id <> ''
 ORDER BY wn.node_id ASC
 `
@@ -330,10 +330,10 @@ JOIN worker_labels owner_label
 JOIN worker_labels type_label
   ON type_label.node_id = wn.node_id
   AND type_label.label_key = 'obx.worker_type'
-WHERE LOWER(wc.capability_name) = ?
-  AND owner_label.label_value = ?
-  AND type_label.label_value = ?
-  AND wn.last_seen_at_unix_ms >= ?
+WHERE LOWER(wc.capability_name) = $1
+  AND owner_label.label_value = $2
+  AND type_label.label_value = $3
+  AND wn.last_seen_at_unix_ms >= $4
   AND wn.session_id <> ''
 ORDER BY wn.node_id ASC
 `
@@ -410,7 +410,7 @@ SELECT
     capability_name,
     max_inflight
 FROM worker_capabilities
-WHERE node_id = ?
+WHERE node_id = $1
 ORDER BY capability_name ASC
 `
 
@@ -519,7 +519,7 @@ SELECT
     label_key,
     label_value
 FROM worker_labels
-WHERE node_id = ?
+WHERE node_id = $1
 ORDER BY label_key ASC
 `
 
@@ -560,8 +560,8 @@ JOIN worker_labels owner_label
 JOIN worker_labels type_label
   ON type_label.node_id = wn.node_id
   AND type_label.label_key = 'obx.worker_type'
-WHERE owner_label.label_value = ?
-  AND type_label.label_value = ?
+WHERE owner_label.label_value = $1
+  AND type_label.label_value = $2
 ORDER BY wn.node_id ASC
 `
 
@@ -641,8 +641,8 @@ func (q *Queries) ListWorkerNodesOrdered(ctx context.Context) ([]WorkerNode, err
 
 const updateWorkerHeartbeatBySession = `-- name: UpdateWorkerHeartbeatBySession :execrows
 UPDATE worker_nodes
-SET last_seen_at_unix_ms = ?
-WHERE node_id = ? AND session_id = ?
+SET last_seen_at_unix_ms = $1
+WHERE node_id = $2 AND session_id = $3
 `
 
 type UpdateWorkerHeartbeatBySessionParams struct {
@@ -669,7 +669,7 @@ INSERT INTO worker_nodes (
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 ON CONFLICT(node_id) DO UPDATE SET
     session_id = excluded.session_id,
     provisioned = excluded.provisioned,

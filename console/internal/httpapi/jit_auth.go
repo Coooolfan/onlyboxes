@@ -270,7 +270,7 @@ func ensureJITAccount(ctx context.Context, db *persistence.DB, queries *sqlc.Que
 			return getErr
 		}
 
-		insertErr := q.InsertAccount(ctx, sqlc.InsertAccountParams{
+		rows, insertErr := q.InsertAccountIfAbsent(ctx, sqlc.InsertAccountIfAbsentParams{
 			AccountID:       accountID,
 			Username:        username,
 			UsernameKey:     strings.ToLower(username),
@@ -280,11 +280,11 @@ func ensureJITAccount(ctx context.Context, db *persistence.DB, queries *sqlc.Que
 			CreatedAtUnixMs: nowMS,
 			UpdatedAtUnixMs: nowMS,
 		})
-		if insertErr == nil {
-			return nil
-		}
-		if !isSQLiteConstraintError(insertErr) {
+		if insertErr != nil {
 			return insertErr
+		}
+		if rows > 0 {
+			return nil
 		}
 
 		existing, getErr = q.GetAccountByID(ctx, accountID)
@@ -295,7 +295,7 @@ func ensureJITAccount(ctx context.Context, db *persistence.DB, queries *sqlc.Que
 		if getErr != nil && !errors.Is(getErr, sql.ErrNoRows) {
 			return getErr
 		}
-		return insertErr
+		return errors.New("jit account conflict")
 	})
 	if err != nil {
 		return sqlc.Account{}, false

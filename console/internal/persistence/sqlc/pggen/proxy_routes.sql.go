@@ -3,7 +3,7 @@
 //   sqlc v1.30.0
 // source: proxy_routes.sql
 
-package sqlc
+package pggen
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 
 const deleteExpiredProxyRoutes = `-- name: DeleteExpiredProxyRoutes :execrows
 DELETE FROM proxy_routes
-WHERE expires_at_unix_ms <= ?
+WHERE expires_at_unix_ms <= $1
 `
 
 func (q *Queries) DeleteExpiredProxyRoutes(ctx context.Context, expiresAtUnixMs int64) (int64, error) {
@@ -24,7 +24,7 @@ func (q *Queries) DeleteExpiredProxyRoutes(ctx context.Context, expiresAtUnixMs 
 
 const deleteProxyRouteByKeyAndOwner = `-- name: DeleteProxyRouteByKeyAndOwner :execrows
 DELETE FROM proxy_routes
-WHERE route_key = ? AND owner_id = ?
+WHERE route_key = $1 AND owner_id = $2
 `
 
 type DeleteProxyRouteByKeyAndOwnerParams struct {
@@ -50,7 +50,7 @@ INSERT INTO proxy_routes (
     port,
     created_at_unix_ms,
     expires_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 ON CONFLICT(route_key) DO NOTHING
 `
 
@@ -93,7 +93,7 @@ SELECT
     created_at_unix_ms,
     expires_at_unix_ms
 FROM proxy_routes
-WHERE expires_at_unix_ms > ?
+WHERE expires_at_unix_ms > $1
 ORDER BY created_at_unix_ms ASC, route_key ASC
 `
 

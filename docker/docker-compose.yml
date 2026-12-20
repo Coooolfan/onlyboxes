@@ -8,6 +8,8 @@ services:
       CONSOLE_ENABLE_REGISTRATION: "true"
       CONSOLE_DASHBOARD_USERNAME: "admin"     # only for first run
       CONSOLE_DASHBOARD_PASSWORD: "change-me" # only for first run
+      # Database backend defaults to SQLite. See docker-compose.postgres.yml for PostgreSQL.
+      # CONSOLE_DB_DRIVER: "sqlite"
     ports:
       - "8089:8089"
       - "50051:50051"

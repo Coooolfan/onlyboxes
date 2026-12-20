@@ -2,30 +2,58 @@ version: "2"
 sql:
   - engine: sqlite
     schema:
-      - "db/migrations/00001_init.sql"
-      - "db/migrations/00002_dashboard_credentials.sql"
-      - "db/migrations/00003_accounts_and_token_binding.sql"
-      - "db/migrations/00004_worker_sys_owner_claims.sql"
-      - "db/migrations/00005_api_keys.sql"
-      - "db/migrations/00006_terminal_session_routes.sql"
-      - "db/migrations/00007_proxy_routes.sql"
-      - "db/migrations/00009_multiple_worker_sys_per_owner.sql"
-      - "db/migrations/00010_persistent_volumes.sql"
+      - "db/migrations/sqlite/00001_init.sql"
+      - "db/migrations/sqlite/00002_dashboard_credentials.sql"
+      - "db/migrations/sqlite/00003_accounts_and_token_binding.sql"
+      - "db/migrations/sqlite/00004_worker_sys_owner_claims.sql"
+      - "db/migrations/sqlite/00005_api_keys.sql"
+      - "db/migrations/sqlite/00006_terminal_session_routes.sql"
+      - "db/migrations/sqlite/00007_proxy_routes.sql"
+      - "db/migrations/sqlite/00009_multiple_worker_sys_per_owner.sql"
+      - "db/migrations/sqlite/00010_persistent_volumes.sql"
     queries:
-      - "db/queries/accounts.sql"
-      - "db/queries/workers.sql"
-      - "db/queries/tokens.sql"
-      - "db/queries/api_keys.sql"
-      - "db/queries/tasks.sql"
-      - "db/queries/maintenance.sql"
-      - "db/queries/terminal_session_routes.sql"
-      - "db/queries/proxy_routes.sql"
-      - "db/queries/persistent_volumes.sql"
+      - "db/queries/sqlite/accounts.sql"
+      - "db/queries/sqlite/workers.sql"
+      - "db/queries/sqlite/tokens.sql"
+      - "db/queries/sqlite/api_keys.sql"
+      - "db/queries/sqlite/tasks.sql"
+      - "db/queries/sqlite/maintenance.sql"
+      - "db/queries/sqlite/terminal_session_routes.sql"
+      - "db/queries/sqlite/proxy_routes.sql"
+      - "db/queries/sqlite/persistent_volumes.sql"
     gen:
       go:
-        package: "sqlc"
-        out: "internal/persistence/sqlc"
+        package: "sqlitegen"
+        out: "internal/persistence/sqlc/sqlitegen"
         emit_json_tags: true
         emit_interface: false
         emit_exact_table_names: false
         omit_unused_structs: true
+
+  - engine: postgresql
+    schema:
+      - "db/migrations/postgres/00001_init.sql"
+    queries:
+      - "db/queries/postgres/accounts.sql"
+      - "db/queries/postgres/workers.sql"
+      - "db/queries/postgres/tokens.sql"
+      - "db/queries/postgres/api_keys.sql"
+      - "db/queries/postgres/tasks.sql"
+      - "db/queries/postgres/maintenance.sql"
+      - "db/queries/postgres/terminal_session_routes.sql"
+      - "db/queries/postgres/proxy_routes.sql"
+      - "db/queries/postgres/persistent_volumes.sql"
+    gen:
+      go:
+        package: "pggen"
+        out: "internal/persistence/sqlc/pggen"
+        sql_package: "database/sql"
+        emit_json_tags: true
+        emit_interface: false
+        emit_exact_table_names: false
+        omit_unused_structs: true
+        overrides:
+          - db_type: "pg_catalog.int2"
+            go_type: "int64"
+          - db_type: "pg_catalog.int4"
+            go_type: "int64"

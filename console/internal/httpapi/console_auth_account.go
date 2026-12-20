@@ -203,7 +203,7 @@ func createAccountWithRetry(
 		if err != nil {
 			return createdAccount{}, fmt.Errorf("generate account id: %w", err)
 		}
-		err = queries.InsertAccount(ctx, sqlc.InsertAccountParams{
+		rows, err := queries.InsertAccountIfAbsent(ctx, sqlc.InsertAccountIfAbsentParams{
 			AccountID:       accountID,
 			Username:        normalizedUsername,
 			UsernameKey:     usernameKey,
@@ -213,7 +213,10 @@ func createAccountWithRetry(
 			CreatedAtUnixMs: nowMS,
 			UpdatedAtUnixMs: nowMS,
 		})
-		if err == nil {
+		if err != nil {
+			return createdAccount{}, err
+		}
+		if rows > 0 {
 			createdAt := time.UnixMilli(nowMS)
 			return createdAccount{
 				AccountID: accountID,
@@ -224,21 +227,18 @@ func createAccountWithRetry(
 			}, nil
 		}
 
-		if isSQLiteConstraintError(err) {
-			conflict, classifyErr := classifyAccountInsertConflict(ctx, queries, accountID, usernameKey)
-			if classifyErr != nil {
-				return createdAccount{}, classifyErr
-			}
-			switch conflict {
-			case accountInsertConflictAccountID:
-				continue
-			case accountInsertConflictUsernameKey:
-				return createdAccount{}, errAccountRegistrationConflict
-			default:
-				return createdAccount{}, err
-			}
+		conflict, classifyErr := classifyAccountInsertConflict(ctx, queries, accountID, usernameKey)
+		if classifyErr != nil {
+			return createdAccount{}, classifyErr
 		}
-		return createdAccount{}, err
+		switch conflict {
+		case accountInsertConflictAccountID:
+			continue
+		case accountInsertConflictUsernameKey:
+			return createdAccount{}, errAccountRegistrationConflict
+		default:
+			continue
+		}
 	}
 
 	return createdAccount{}, errors.New("failed to create account")

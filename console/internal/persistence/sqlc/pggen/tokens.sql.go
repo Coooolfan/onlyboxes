@@ -3,7 +3,7 @@
 //   sqlc v1.30.0
 // source: tokens.sql
 
-package sqlc
+package pggen
 
 import (
 	"context"
@@ -11,7 +11,7 @@ import (
 
 const deleteTrustedTokenByIDAndAccount = `-- name: DeleteTrustedTokenByIDAndAccount :execrows
 DELETE FROM trusted_tokens
-WHERE token_id = ? AND account_id = ?
+WHERE token_id = $1 AND account_id = $2
 `
 
 type DeleteTrustedTokenByIDAndAccountParams struct {
@@ -39,7 +39,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM trusted_tokens
-WHERE account_id = ? AND name_key = ?
+WHERE account_id = $1 AND name_key = $2
 LIMIT 1
 `
 
@@ -77,7 +77,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM trusted_tokens
-WHERE token_hash = ?
+WHERE token_hash = $1
 LIMIT 1
 `
 
@@ -110,7 +110,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM trusted_tokens
-WHERE token_id = ?
+WHERE token_id = $1
 LIMIT 1
 `
 
@@ -142,7 +142,7 @@ INSERT INTO trusted_tokens (
     generated,
     created_at_unix_ms,
     updated_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 `
 
 type InsertTrustedTokenParams struct {
@@ -172,6 +172,51 @@ func (q *Queries) InsertTrustedToken(ctx context.Context, arg InsertTrustedToken
 	return err
 }
 
+const insertTrustedTokenIfAbsent = `-- name: InsertTrustedTokenIfAbsent :execrows
+INSERT INTO trusted_tokens (
+    token_id,
+    account_id,
+    name,
+    name_key,
+    token_hash,
+    token_masked,
+    generated,
+    created_at_unix_ms,
+    updated_at_unix_ms
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+ON CONFLICT DO NOTHING
+`
+
+type InsertTrustedTokenIfAbsentParams struct {
+	TokenID         string `json:"token_id"`
+	AccountID       string `json:"account_id"`
+	Name            string `json:"name"`
+	NameKey         string `json:"name_key"`
+	TokenHash       string `json:"token_hash"`
+	TokenMasked     string `json:"token_masked"`
+	Generated       int64  `json:"generated"`
+	CreatedAtUnixMs int64  `json:"created_at_unix_ms"`
+	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
+}
+
+func (q *Queries) InsertTrustedTokenIfAbsent(ctx context.Context, arg InsertTrustedTokenIfAbsentParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertTrustedTokenIfAbsent,
+		arg.TokenID,
+		arg.AccountID,
+		arg.Name,
+		arg.NameKey,
+		arg.TokenHash,
+		arg.TokenMasked,
+		arg.Generated,
+		arg.CreatedAtUnixMs,
+		arg.UpdatedAtUnixMs,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const listTrustedTokensByAccount = `-- name: ListTrustedTokensByAccount :many
 SELECT
     token_id,
@@ -184,7 +229,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM trusted_tokens
-WHERE account_id = ?
+WHERE account_id = $1
 ORDER BY created_at_unix_ms ASC, token_id ASC
 `
 

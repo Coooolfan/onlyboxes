@@ -73,6 +73,19 @@ INSERT INTO accounts (
     updated_at_unix_ms
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
 
+-- name: InsertAccountIfAbsent :execrows
+INSERT INTO accounts (
+    account_id,
+    username,
+    username_key,
+    password_hash,
+    hash_algo,
+    is_admin,
+    created_at_unix_ms,
+    updated_at_unix_ms
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT DO NOTHING;
+
 -- name: UpdateAccountPasswordByID :execrows
 UPDATE accounts
 SET password_hash = ?,

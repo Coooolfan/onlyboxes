@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 )
 
 func TestStoreRegisterOverwrite(t *testing.T) {
@@ -181,12 +182,14 @@ func TestStoreSeedProvisionedWorkersCountsAsOffline(t *testing.T) {
 func TestStoreListsMultipleWorkerSysForOwner(t *testing.T) {
 	store := newTestStore(t)
 	now := time.Unix(1_700_003_500, 0)
-	var claimTableCount int
-	if err := store.Persistence().SQL.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'worker_sys_owner_claims'").Scan(&claimTableCount); err != nil {
-		t.Fatalf("inspect migrated schema: %v", err)
-	}
-	if claimTableCount != 0 {
-		t.Fatalf("worker_sys_owner_claims must be removed by migration 00009")
+	if store.Persistence().Driver == persistence.DriverSQLite {
+		var claimTableCount int
+		if err := store.Persistence().SQL.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'worker_sys_owner_claims'").Scan(&claimTableCount); err != nil {
+			t.Fatalf("inspect migrated schema: %v", err)
+		}
+		if claimTableCount != 0 {
+			t.Fatalf("worker_sys_owner_claims must be removed by migration 00009")
+		}
 	}
 
 	seeded := store.SeedProvisionedWorkers([]ProvisionedWorker{
@@ -303,16 +306,7 @@ func TestNewStoreWithPersistenceNilReturnsError(t *testing.T) {
 
 func TestStoreUpsertReturnsErrorOnTxFailure(t *testing.T) {
 	store := newTestStore(t)
-	if _, err := store.Persistence().SQL.ExecContext(
-		context.Background(),
-		`CREATE TRIGGER fail_upsert_worker_node
-BEFORE INSERT ON worker_nodes
-BEGIN
-  SELECT RAISE(FAIL, 'forced upsert failure');
-END`,
-	); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, store.Persistence(), "fail_upsert_worker_node", "INSERT", "worker_nodes", "", "forced upsert failure")
 
 	err := store.Upsert(&registryv1.ConnectHello{
 		NodeId:       "node-upsert-fail",
@@ -340,43 +334,65 @@ func TestStoreClearSessionReturnsErrorWhenDBClosed(t *testing.T) {
 func TestProxyRoutesUseTerminalSessionForeignKey(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()
-	rows, err := store.Persistence().SQL.QueryContext(ctx, "PRAGMA foreign_key_list(proxy_routes)")
-	if err != nil {
-		t.Fatalf("list proxy route foreign keys: %v", err)
-	}
-	defer rows.Close()
+	switch store.Persistence().Driver {
+	case persistence.DriverSQLite:
+		rows, err := store.Persistence().SQL.QueryContext(ctx, "PRAGMA foreign_key_list(proxy_routes)")
+		if err != nil {
+			t.Fatalf("list proxy route foreign keys: %v", err)
+		}
+		defer rows.Close()
 
-	foundCascadeSession := false
-	foundCascadeWorker := false
-	for rows.Next() {
-		var id, seq int
-		var tableName, from, to, onUpdate, onDelete, match string
-		if err := rows.Scan(&id, &seq, &tableName, &from, &to, &onUpdate, &onDelete, &match); err != nil {
-			t.Fatalf("scan proxy route foreign key: %v", err)
+		foundCascadeSession := false
+		foundCascadeWorker := false
+		for rows.Next() {
+			var id, seq int
+			var tableName, from, to, onUpdate, onDelete, match string
+			if err := rows.Scan(&id, &seq, &tableName, &from, &to, &onUpdate, &onDelete, &match); err != nil {
+				t.Fatalf("scan proxy route foreign key: %v", err)
+			}
+			if tableName != "terminal_session_routes" || onDelete != "CASCADE" {
+				continue
+			}
+			switch {
+			case from == "scoped_session_id" && to == "scoped_session_id":
+				foundCascadeSession = true
+			case from == "worker_id" && to == "node_id":
+				foundCascadeWorker = true
+			}
 		}
-		if tableName != "terminal_session_routes" || onDelete != "CASCADE" {
-			continue
+		if err := rows.Err(); err != nil {
+			t.Fatalf("iterate proxy route foreign keys: %v", err)
 		}
-		switch {
-		case from == "scoped_session_id" && to == "scoped_session_id":
-			foundCascadeSession = true
-		case from == "worker_id" && to == "node_id":
-			foundCascadeWorker = true
+		if !foundCascadeSession || !foundCascadeWorker {
+			t.Fatalf("proxy routes must cascade on terminal session and worker deletion: session=%v worker=%v", foundCascadeSession, foundCascadeWorker)
 		}
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("iterate proxy route foreign keys: %v", err)
-	}
-	if !foundCascadeSession || !foundCascadeWorker {
-		t.Fatalf("proxy routes must cascade on terminal session and worker deletion: session=%v worker=%v", foundCascadeSession, foundCascadeWorker)
-	}
 
-	var triggerCount int
-	if err := store.Persistence().SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND (name = 'ignore_proxy_routes_without_terminal_session' OR name = 'delete_proxy_routes_after_terminal_session_route')").Scan(&triggerCount); err != nil {
-		t.Fatalf("count legacy proxy route triggers: %v", err)
-	}
-	if triggerCount != 0 {
-		t.Fatalf("legacy proxy route triggers remain: %d", triggerCount)
+		var triggerCount int
+		if err := store.Persistence().SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND (name = 'ignore_proxy_routes_without_terminal_session' OR name = 'delete_proxy_routes_after_terminal_session_route')").Scan(&triggerCount); err != nil {
+			t.Fatalf("count legacy proxy route triggers: %v", err)
+		}
+		if triggerCount != 0 {
+			t.Fatalf("legacy proxy route triggers remain: %d", triggerCount)
+		}
+	case persistence.DriverPostgres:
+		var fkCount int
+		if err := store.Persistence().SQL.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM pg_constraint c
+			JOIN pg_class rel ON rel.oid = c.conrelid
+			JOIN pg_class frel ON frel.oid = c.confrelid
+			JOIN pg_namespace ns ON ns.oid = rel.relnamespace
+			WHERE ns.nspname = current_schema()
+			  AND c.contype = 'f'
+			  AND rel.relname = 'proxy_routes'
+			  AND frel.relname = 'terminal_session_routes'
+			  AND c.confdeltype = 'c'
+		`).Scan(&fkCount); err != nil {
+			t.Fatalf("inspect postgres proxy route foreign keys: %v", err)
+		}
+		if fkCount != 1 {
+			t.Fatalf("expected 1 cascading FK from proxy_routes to terminal_session_routes, got %d", fkCount)
+		}
 	}
 }
 
@@ -384,12 +400,16 @@ func TestDeleteExpiredTerminalSessionRoutesDeletesProxyRoutes(t *testing.T) {
 	store := newTestStore(t)
 	ctx := context.Background()
 	base := time.Unix(1_700_900_000, 0)
-	if _, err := store.Persistence().SQL.ExecContext(ctx, `
-		INSERT INTO accounts (
-			account_id, username, username_key, password_hash, hash_algo,
-			is_admin, created_at_unix_ms, updated_at_unix_ms
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, "owner-a", "owner-a", "owner-a", "hash", "test", 0, base.UnixMilli(), base.UnixMilli()); err != nil {
+	if err := store.Persistence().Queries.InsertAccount(ctx, sqlc.InsertAccountParams{
+		AccountID:       "owner-a",
+		Username:        "owner-a",
+		UsernameKey:     "owner-a",
+		PasswordHash:    "hash",
+		HashAlgo:        "test",
+		IsAdmin:         0,
+		CreatedAtUnixMs: base.UnixMilli(),
+		UpdatedAtUnixMs: base.UnixMilli(),
+	}); err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
 	if inserted, err := store.InsertProxyRoute(ctx, ProxyRoute{
@@ -467,18 +487,7 @@ func TestDeleteExpiredTerminalSessionRoutesDeletesProxyRoutes(t *testing.T) {
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 
-	db, err := persistence.Open(context.Background(), persistence.Options{
-		Path:             filepath.Join(t.TempDir(), "registry-store.db"),
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open test registry db: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = db.Close()
-	})
+	db := dbtest.Open(t)
 	store, err := NewStoreWithPersistence(db)
 	if err != nil {
 		t.Fatalf("new store with persistence: %v", err)

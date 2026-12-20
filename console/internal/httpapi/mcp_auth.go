@@ -15,8 +15,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -381,7 +379,7 @@ func (a *MCPAuth) createToken(ctx context.Context, accountID string, name string
 			UpdatedAt:   now,
 		}
 
-		err = a.queries.InsertTrustedToken(ctx, sqlc.InsertTrustedTokenParams{
+		rows, err := a.queries.InsertTrustedTokenIfAbsent(ctx, sqlc.InsertTrustedTokenIfAbsentParams{
 			TokenID:         record.ID,
 			AccountID:       record.AccountID,
 			Name:            record.Name,
@@ -392,36 +390,36 @@ func (a *MCPAuth) createToken(ctx context.Context, accountID string, name string
 			CreatedAtUnixMs: record.CreatedAt.UnixMilli(),
 			UpdatedAtUnixMs: record.UpdatedAt.UnixMilli(),
 		})
-		if err == nil {
+		if err != nil {
+			return trustedTokenRecord{}, false, err
+		}
+		if rows > 0 {
 			return record, generated, nil
 		}
 
-		if isSQLiteConstraintError(err) {
-			conflict, classifyErr := a.classifyTrustedTokenInsertConflict(
-				ctx,
-				record.AccountID,
-				record.NameKey,
-				record.TokenHash,
-				record.ID,
-			)
-			if classifyErr != nil {
-				return trustedTokenRecord{}, false, classifyErr
-			}
-			switch conflict {
-			case trustedTokenInsertConflictName:
-				return trustedTokenRecord{}, false, errTrustedTokenNameConflict
-			case trustedTokenInsertConflictTokenHash:
-				if generated {
-					continue
-				}
-				return trustedTokenRecord{}, false, errTrustedTokenValueConflict
-			case trustedTokenInsertConflictTokenID:
-				continue
-			default:
-				return trustedTokenRecord{}, false, err
-			}
+		conflict, classifyErr := a.classifyTrustedTokenInsertConflict(
+			ctx,
+			record.AccountID,
+			record.NameKey,
+			record.TokenHash,
+			record.ID,
+		)
+		if classifyErr != nil {
+			return trustedTokenRecord{}, false, classifyErr
 		}
-		return trustedTokenRecord{}, false, err
+		switch conflict {
+		case trustedTokenInsertConflictName:
+			return trustedTokenRecord{}, false, errTrustedTokenNameConflict
+		case trustedTokenInsertConflictTokenHash:
+			if generated {
+				continue
+			}
+			return trustedTokenRecord{}, false, errTrustedTokenValueConflict
+		case trustedTokenInsertConflictTokenID:
+			continue
+		default:
+			continue
+		}
 	}
 
 	if generated {
@@ -554,22 +552,6 @@ const (
 	trustedTokenInsertConflictTokenHash
 	trustedTokenInsertConflictTokenID
 )
-
-func isSQLiteConstraintError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var sqliteErr *sqlite.Error
-	if !errors.As(err, &sqliteErr) {
-		return false
-	}
-	switch sqliteErr.Code() {
-	case sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
-		return true
-	default:
-		return false
-	}
-}
 
 func (a *MCPAuth) classifyTrustedTokenInsertConflict(
 	ctx context.Context,

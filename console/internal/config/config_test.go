@@ -12,7 +12,13 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("CONSOLE_REPLAY_WINDOW_SEC", "")
 	t.Setenv("CONSOLE_HEARTBEAT_INTERVAL_SEC", "")
 	t.Setenv("CONSOLE_WORKER_CONNECTION_CONFLICT_POLICY", "")
+	t.Setenv("CONSOLE_DB_DRIVER", "")
 	t.Setenv("CONSOLE_DB_PATH", "")
+	t.Setenv("CONSOLE_DB_DSN", "")
+	t.Setenv("CONSOLE_DB_MAX_OPEN_CONNS", "")
+	t.Setenv("CONSOLE_DB_MAX_IDLE_CONNS", "")
+	t.Setenv("CONSOLE_DB_CONN_MAX_LIFETIME_SEC", "")
+	t.Setenv("CONSOLE_DB_CONN_MAX_IDLE_TIME_SEC", "")
 	t.Setenv("CONSOLE_DASHBOARD_USERNAME", "")
 	t.Setenv("CONSOLE_DASHBOARD_PASSWORD", "")
 	t.Setenv("CONSOLE_INITIAL_ADMIN_API_KEY", "")
@@ -61,8 +67,18 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.WorkerConnectionPolicy != WorkerConnectionConflictPolicyReplace {
 		t.Fatalf("unexpected WorkerConnectionConflictPolicy: %q", cfg.WorkerConnectionPolicy)
 	}
+	if cfg.DBDriver != defaultDBDriver {
+		t.Fatalf("expected DBDriver=%q, got %q", defaultDBDriver, cfg.DBDriver)
+	}
 	if cfg.DBPath != defaultDBPath {
 		t.Fatalf("expected DBPath=%q, got %q", defaultDBPath, cfg.DBPath)
+	}
+	if cfg.DBDSN != "" {
+		t.Fatalf("expected empty DBDSN by default, got %q", cfg.DBDSN)
+	}
+	if cfg.DBMaxOpenConns != defaultDBMaxOpenConns || cfg.DBMaxIdleConns != defaultDBMaxIdleConns ||
+		cfg.DBConnMaxLifetimeSec != defaultDBConnMaxLifetimeSec || cfg.DBConnMaxIdleTimeSec != defaultDBConnMaxIdleTimeSec {
+		t.Fatalf("unexpected default DB pool settings: %+v", cfg)
 	}
 	if cfg.DashboardUsername != "" || cfg.DashboardPassword != "" {
 		t.Fatalf("expected empty dashboard credentials, got username=%q password=%q", cfg.DashboardUsername, cfg.DashboardPassword)
@@ -491,5 +507,27 @@ func TestExportFileEnabledRequiresAllFields(t *testing.T) {
 	cfg := Load()
 	if cfg.ExportFileEnabled() {
 		t.Fatalf("expected exportFile disabled when secret key is missing")
+	}
+}
+
+func TestLoadPostgresDatabaseConfig(t *testing.T) {
+	t.Setenv("CONSOLE_DB_DRIVER", " POSTGRES ")
+	t.Setenv("CONSOLE_DB_DSN", " postgres://user:pass@localhost:5432/onlyboxes?sslmode=disable ")
+	t.Setenv("CONSOLE_DB_MAX_OPEN_CONNS", "40")
+	t.Setenv("CONSOLE_DB_MAX_IDLE_CONNS", "10")
+	t.Setenv("CONSOLE_DB_CONN_MAX_LIFETIME_SEC", "600")
+	t.Setenv("CONSOLE_DB_CONN_MAX_IDLE_TIME_SEC", "120")
+
+	cfg := Load()
+	if cfg.DBDriver != "postgres" {
+		t.Fatalf("expected DBDriver=postgres, got %q", cfg.DBDriver)
+	}
+	if cfg.DBDSN != "postgres://user:pass@localhost:5432/onlyboxes?sslmode=disable" {
+		t.Fatalf("unexpected DBDSN: %q", cfg.DBDSN)
+	}
+	if cfg.DBMaxOpenConns != 40 || cfg.DBMaxIdleConns != 10 ||
+		cfg.DBConnMaxLifetimeSec != 600 || cfg.DBConnMaxIdleTimeSec != 120 {
+		t.Fatalf("unexpected DB pool config: max_open=%d max_idle=%d lifetime=%d idle=%d",
+			cfg.DBMaxOpenConns, cfg.DBMaxIdleConns, cfg.DBConnMaxLifetimeSec, cfg.DBConnMaxIdleTimeSec)
 	}
 }

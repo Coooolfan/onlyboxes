@@ -3,7 +3,7 @@
 //   sqlc v1.30.0
 // source: accounts.sql
 
-package sqlc
+package pggen
 
 import (
 	"context"
@@ -36,7 +36,7 @@ func (q *Queries) CountAdminAccounts(ctx context.Context) (int64, error) {
 
 const deleteAccountByID = `-- name: DeleteAccountByID :execrows
 DELETE FROM accounts
-WHERE account_id = ?
+WHERE account_id = $1
 `
 
 func (q *Queries) DeleteAccountByID(ctx context.Context, accountID string) (int64, error) {
@@ -49,7 +49,7 @@ func (q *Queries) DeleteAccountByID(ctx context.Context, accountID string) (int6
 
 const deleteNonAdminAccountByID = `-- name: DeleteNonAdminAccountByID :execrows
 DELETE FROM accounts
-WHERE account_id = ?
+WHERE account_id = $1
   AND is_admin = 0
 `
 
@@ -72,7 +72,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM accounts
-WHERE account_id = ?
+WHERE account_id = $1
 LIMIT 1
 `
 
@@ -103,7 +103,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM accounts
-WHERE username_key = ?
+WHERE username_key = $1
 LIMIT 1
 `
 
@@ -165,7 +165,7 @@ INSERT INTO accounts (
     is_admin,
     created_at_unix_ms,
     updated_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 `
 
 type InsertAccountParams struct {
@@ -193,6 +193,48 @@ func (q *Queries) InsertAccount(ctx context.Context, arg InsertAccountParams) er
 	return err
 }
 
+const insertAccountIfAbsent = `-- name: InsertAccountIfAbsent :execrows
+INSERT INTO accounts (
+    account_id,
+    username,
+    username_key,
+    password_hash,
+    hash_algo,
+    is_admin,
+    created_at_unix_ms,
+    updated_at_unix_ms
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT DO NOTHING
+`
+
+type InsertAccountIfAbsentParams struct {
+	AccountID       string `json:"account_id"`
+	Username        string `json:"username"`
+	UsernameKey     string `json:"username_key"`
+	PasswordHash    string `json:"password_hash"`
+	HashAlgo        string `json:"hash_algo"`
+	IsAdmin         int64  `json:"is_admin"`
+	CreatedAtUnixMs int64  `json:"created_at_unix_ms"`
+	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
+}
+
+func (q *Queries) InsertAccountIfAbsent(ctx context.Context, arg InsertAccountIfAbsentParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertAccountIfAbsent,
+		arg.AccountID,
+		arg.Username,
+		arg.UsernameKey,
+		arg.PasswordHash,
+		arg.HashAlgo,
+		arg.IsAdmin,
+		arg.CreatedAtUnixMs,
+		arg.UpdatedAtUnixMs,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const listAccountsPage = `-- name: ListAccountsPage :many
 SELECT
     account_id,
@@ -202,12 +244,12 @@ SELECT
     updated_at_unix_ms
 FROM accounts
 ORDER BY created_at_unix_ms DESC, account_id ASC
-LIMIT ? OFFSET ?
+LIMIT $2::bigint OFFSET $1::bigint
 `
 
 type ListAccountsPageParams struct {
-	Limit  int64 `json:"limit"`
 	Offset int64 `json:"offset"`
+	Limit  int64 `json:"limit"`
 }
 
 type ListAccountsPageRow struct {
@@ -219,7 +261,7 @@ type ListAccountsPageRow struct {
 }
 
 func (q *Queries) ListAccountsPage(ctx context.Context, arg ListAccountsPageParams) ([]ListAccountsPageRow, error) {
-	rows, err := q.db.QueryContext(ctx, listAccountsPage, arg.Limit, arg.Offset)
+	rows, err := q.db.QueryContext(ctx, listAccountsPage, arg.Offset, arg.Limit)
 	if err != nil {
 		return nil, err
 	}
@@ -249,10 +291,10 @@ func (q *Queries) ListAccountsPage(ctx context.Context, arg ListAccountsPagePara
 
 const updateAccountPasswordByID = `-- name: UpdateAccountPasswordByID :execrows
 UPDATE accounts
-SET password_hash = ?,
-    hash_algo = ?,
-    updated_at_unix_ms = ?
-WHERE account_id = ?
+SET password_hash = $1,
+    hash_algo = $2,
+    updated_at_unix_ms = $3
+WHERE account_id = $4
 `
 
 type UpdateAccountPasswordByIDParams struct {

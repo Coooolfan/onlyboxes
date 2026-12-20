@@ -1,4 +1,4 @@
-package persistence
+package persistence_test
 
 import (
 	"context"
@@ -8,22 +8,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
-	"github.com/pressly/goose/v3"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 )
 
 func TestOpenRunsMigrationAndStartupRecovery(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "console.db")
+	opts := dbtest.Options(t, true)
 	now := time.Now()
 	nowMS := now.UnixMilli()
 
-	first, err := Open(ctx, Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
+	first, err := persistence.Open(ctx, opts)
 	if err != nil {
 		t.Fatalf("open first db: %v", err)
 	}
@@ -65,12 +61,7 @@ func TestOpenRunsMigrationAndStartupRecovery(t *testing.T) {
 		t.Fatalf("close first db: %v", err)
 	}
 
-	second, err := Open(ctx, Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
+	second, err := persistence.Open(ctx, opts)
 	if err != nil {
 		t.Fatalf("open second db: %v", err)
 	}
@@ -106,28 +97,16 @@ func TestOpenRunsMigrationAndStartupRecovery(t *testing.T) {
 
 func TestAccountsTableSupportsInsertAndLookup(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "console-accounts.db")
 	nowMS := time.Now().UnixMilli()
 
-	db, err := Open(ctx, Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open db: %v", err)
-	}
-	defer func() {
-		_ = db.Close()
-	}()
+	db := dbtest.Open(t)
 
-	err = db.Queries.InsertAccount(ctx, sqlc.InsertAccountParams{
+	err := db.Queries.InsertAccount(ctx, sqlc.InsertAccountParams{
 		AccountID:       "acc-test-admin",
 		Username:        "admin-test",
 		UsernameKey:     "admin-test",
 		PasswordHash:    db.Hasher.Hash("secret"),
-		HashAlgo:        HashAlgorithmHMACSHA256,
+		HashAlgo:        persistence.HashAlgorithmHMACSHA256,
 		IsAdmin:         1,
 		CreatedAtUnixMs: nowMS,
 		UpdatedAtUnixMs: nowMS,
@@ -156,6 +135,51 @@ func TestAccountsTableSupportsInsertAndLookup(t *testing.T) {
 	}
 }
 
+func TestNormalizeDriverAndValidation(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    persistence.Driver
+		wantErr bool
+	}{
+		{"", persistence.DriverSQLite, false},
+		{"sqlite", persistence.DriverSQLite, false},
+		{"SQLITE3", persistence.DriverSQLite, false},
+		{"postgres", persistence.DriverPostgres, false},
+		{"PostgreSQL", persistence.DriverPostgres, false},
+		{"mysql", "", true},
+	}
+	for _, tc := range cases {
+		got, err := persistence.NormalizeDriver(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("NormalizeDriver(%q): expected error, got %q", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("NormalizeDriver(%q): unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("NormalizeDriver(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	if _, err := persistence.Open(context.Background(), persistence.Options{
+		Driver:  "postgres",
+		DSN:     "",
+		HashKey: "test-hash-key",
+	}); err == nil {
+		t.Fatal("expected error when opening postgres without DSN")
+	}
+
+	if _, err := persistence.Open(context.Background(), persistence.Options{
+		Driver:  "invalid",
+		HashKey: "test-hash-key",
+	}); err == nil {
+		t.Fatal("expected error when opening invalid driver")
+	}
+}
+
 func TestOpenCreatesParentDirectoryWhenMissing(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "nested", "db", "console.db")
@@ -165,7 +189,8 @@ func TestOpenCreatesParentDirectoryWhenMissing(t *testing.T) {
 		t.Fatalf("expected parent directory to not exist before open")
 	}
 
-	db, err := Open(ctx, Options{
+	db, err := persistence.Open(ctx, persistence.Options{
+		Driver:           string(persistence.DriverSQLite),
 		Path:             dbPath,
 		BusyTimeoutMS:    5000,
 		HashKey:          "test-hash-key",
@@ -189,7 +214,8 @@ func TestOpenCreatesParentDirectoryWhenMissing(t *testing.T) {
 
 func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(ctx, Options{
+	db, err := persistence.Open(ctx, persistence.Options{
+		Driver:           string(persistence.DriverSQLite),
 		Path:             filepath.Join(t.TempDir(), "console-rollback.db"),
 		BusyTimeoutMS:    5000,
 		HashKey:          "test-hash-key",
@@ -223,7 +249,12 @@ func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.
 		}
 	}
 
-	rollbackErr := goose.DownToContext(ctx, db.SQL, ".", 8)
+	provider, err := persistence.NewMigrationProvider(persistence.DriverSQLite, db.SQL)
+	if err != nil {
+		t.Fatalf("new migration provider: %v", err)
+	}
+
+	_, rollbackErr := provider.DownTo(ctx, 8)
 	if rollbackErr == nil {
 		t.Fatal("expected migration rollback to reject duplicate worker-sys owner")
 	}
@@ -231,7 +262,7 @@ func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.
 		t.Fatalf("expected actionable rollback error, got %v", rollbackErr)
 	}
 
-	version, err := goose.GetDBVersionContext(ctx, db.SQL)
+	version, err := provider.GetDBVersion(ctx)
 	if err != nil {
 		t.Fatalf("get migration version: %v", err)
 	}
@@ -249,5 +280,40 @@ func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.
 	}
 	if claimTableCount != 0 {
 		t.Fatal("failed rollback must not recreate worker_sys_owner_claims")
+	}
+}
+
+func TestPostgresMigrationDownAndUp(t *testing.T) {
+	if dbtest.Driver(t) != persistence.DriverPostgres {
+		t.Skip("postgres-only migration round-trip test")
+	}
+	ctx := context.Background()
+	db := dbtest.Open(t)
+
+	provider, err := persistence.NewMigrationProvider(persistence.DriverPostgres, db.SQL)
+	if err != nil {
+		t.Fatalf("new postgres migration provider: %v", err)
+	}
+
+	version, err := provider.GetDBVersion(ctx)
+	if err != nil {
+		t.Fatalf("get version before down: %v", err)
+	}
+	if version != 1 {
+		t.Fatalf("expected postgres baseline version 1, got %d", version)
+	}
+
+	if _, err := provider.DownTo(ctx, 0); err != nil {
+		t.Fatalf("postgres down to 0: %v", err)
+	}
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("postgres re-apply up: %v", err)
+	}
+	version, err = provider.GetDBVersion(ctx)
+	if err != nil {
+		t.Fatalf("get version after re-up: %v", err)
+	}
+	if version != 1 {
+		t.Fatalf("expected postgres version 1 after re-up, got %d", version)
 	}
 }

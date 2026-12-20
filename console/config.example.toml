@@ -7,9 +7,19 @@
 http_addr = ":8089"
 grpc_addr = ":50051"
 
-# Persistence.
+# Persistence (single Console instance per database).
+# sqlite | postgres
+db_driver = "sqlite"
+# SQLite settings (used when db_driver = "sqlite").
 db_path = "./db/onlyboxes-console.db"
 db_busy_timeout_ms = 5000
+# PostgreSQL settings (used when db_driver = "postgres").
+# Prefer CONSOLE_DB_DSN instead of storing database credentials here.
+db_dsn = ""
+db_max_open_conns = 25
+db_max_idle_conns = 5
+db_conn_max_lifetime_sec = 300
+db_conn_max_idle_time_sec = 60
 task_retention_days = 30
 
 # Secrets (leave empty to keep them out of the file and use env vars instead).

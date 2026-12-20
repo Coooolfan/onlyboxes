@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/buildinfo"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
@@ -896,15 +896,5 @@ func loginSessionCookieFor(t *testing.T, router http.Handler, username string, p
 
 func openTestAuthDB(t *testing.T) *persistence.DB {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "dashboard-auth.db")
-	db, err := persistence.Open(context.Background(), persistence.Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	return db
+	return dbtest.Open(t)
 }

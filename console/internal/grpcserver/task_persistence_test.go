@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
@@ -47,17 +48,7 @@ func TestExecuteTaskMarksPersistenceErrorWhenMarkDispatchedFails(t *testing.T) {
 	const ownerID = "owner-a"
 	insertQueuedTaskForTest(t, svc, taskID, ownerID, "echo", now)
 
-	if _, err := svc.store.Persistence().SQL.ExecContext(
-		context.Background(),
-		`CREATE TRIGGER fail_mark_dispatched
-BEFORE UPDATE OF status ON tasks
-WHEN NEW.status = 'dispatched'
-BEGIN
-  SELECT RAISE(FAIL, 'forced mark dispatched failure');
-END`,
-	); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, svc.store.Persistence(), "fail_mark_dispatched", "UPDATE OF status", "tasks", "NEW.status = 'dispatched'", "forced mark dispatched failure")
 
 	runtime := &taskRecord{
 		id:     taskID,
@@ -121,17 +112,7 @@ func TestCancelTaskReturnsErrorWhenTerminalWriteFails(t *testing.T) {
 	const ownerID = "owner-a"
 	insertQueuedTaskForTest(t, svc, taskID, ownerID, "echo", now)
 
-	if _, err := svc.store.Persistence().SQL.ExecContext(
-		context.Background(),
-		`CREATE TRIGGER fail_mark_canceled
-BEFORE UPDATE OF status ON tasks
-WHEN NEW.status = 'canceled'
-BEGIN
-  SELECT RAISE(FAIL, 'forced cancel terminal failure');
-END`,
-	); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, svc.store.Persistence(), "fail_mark_canceled", "UPDATE OF status", "tasks", "NEW.status = 'canceled'", "forced cancel terminal failure")
 
 	if _, err := svc.CancelTask(taskID, ownerID); err == nil {
 		t.Fatalf("expected CancelTask to return error when terminal write fails")

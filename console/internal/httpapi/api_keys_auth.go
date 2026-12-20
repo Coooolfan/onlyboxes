@@ -252,7 +252,7 @@ func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name st
 			UpdatedAt: now,
 		}
 
-		err = a.queries.InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{
+		rows, err := a.queries.InsertAPIKeyIfAbsent(ctx, sqlc.InsertAPIKeyIfAbsentParams{
 			ApiKeyID:        record.ID,
 			AccountID:       record.AccountID,
 			Name:            record.Name,
@@ -262,31 +262,31 @@ func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name st
 			CreatedAtUnixMs: record.CreatedAt.UnixMilli(),
 			UpdatedAtUnixMs: record.UpdatedAt.UnixMilli(),
 		})
-		if err == nil {
+		if err != nil {
+			return apiKeyRecord{}, err
+		}
+		if rows > 0 {
 			return record, nil
 		}
 
-		if isSQLiteConstraintError(err) {
-			conflict, classifyErr := a.classifyAPIKeyInsertConflict(
-				ctx,
-				record.AccountID,
-				record.NameKey,
-				record.KeyHash,
-				record.ID,
-			)
-			if classifyErr != nil {
-				return apiKeyRecord{}, classifyErr
-			}
-			switch conflict {
-			case apiKeyInsertConflictName:
-				return apiKeyRecord{}, errAPIKeyNameConflict
-			case apiKeyInsertConflictKeyHash, apiKeyInsertConflictKeyID:
-				continue
-			default:
-				return apiKeyRecord{}, err
-			}
+		conflict, classifyErr := a.classifyAPIKeyInsertConflict(
+			ctx,
+			record.AccountID,
+			record.NameKey,
+			record.KeyHash,
+			record.ID,
+		)
+		if classifyErr != nil {
+			return apiKeyRecord{}, classifyErr
 		}
-		return apiKeyRecord{}, err
+		switch conflict {
+		case apiKeyInsertConflictName:
+			return apiKeyRecord{}, errAPIKeyNameConflict
+		case apiKeyInsertConflictKeyHash, apiKeyInsertConflictKeyID:
+			continue
+		default:
+			continue
+		}
 	}
 
 	return apiKeyRecord{}, errAPIKeyGenerateFailed

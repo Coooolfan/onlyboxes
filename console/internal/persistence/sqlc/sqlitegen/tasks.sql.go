@@ -3,7 +3,7 @@
 //   sqlc v1.30.0
 // source: tasks.sql
 
-package sqlc
+package sqlitegen
 
 import (
 	"context"

@@ -31,7 +31,7 @@ Validation follows the environment variable path. Settings with defaults fall ba
 
 The loaded config file path is reported once at startup via the `config file loaded` log line.
 
-Secrets such as `dashboard_password`, `hash_key`, `jit_signing_key`, `export_file_sk` and `volume_sk` are better supplied through environment variables; keep the config file out of version control when they are inlined.
+Secrets such as `dashboard_password`, `hash_key`, `jit_signing_key`, `db_dsn`, `export_file_sk` and `volume_sk` are better supplied through environment variables; keep the config file out of version control when they are inlined.
 
 Public preview proxy configuration:
 
@@ -54,12 +54,19 @@ See `config.example.toml` in the console root for a full annotated template.
 ```toml
 http_addr = ":8089"
 grpc_addr = ":50051"
+db_driver = "sqlite"
 db_path = "./db/onlyboxes-console.db"
 log_level = "info"
 
 [mcp_tool.python_exec]
 description = "Execute python code in a sandbox."
 ```
+
+Database configuration:
+
+- `CONSOLE_DB_DRIVER` / `db_driver`: database backend, `sqlite` (default) or `postgres`. Both backends assume a single Console instance per database.
+- SQLite options: `CONSOLE_DB_PATH` (`db_path`, default `./db/onlyboxes-console.db`), `CONSOLE_DB_BUSY_TIMEOUT_MS` (`db_busy_timeout_ms`, default `5000`).
+- PostgreSQL options: `CONSOLE_DB_DSN` (`db_dsn`, required when `db_driver = "postgres"`), `CONSOLE_DB_MAX_OPEN_CONNS` (default `25`), `CONSOLE_DB_MAX_IDLE_CONNS` (default `5`), `CONSOLE_DB_CONN_MAX_LIFETIME_SEC` (default `300`), `CONSOLE_DB_CONN_MAX_IDLE_TIME_SEC` (default `60`).
 
 
 Persistent volumes use `CONSOLE_VOLUME_ENDPOINT`, `CONSOLE_VOLUME_BUCKET_NAME`, `CONSOLE_VOLUME_AK`, `CONSOLE_VOLUME_SK`, and `CONSOLE_VOLUME_SIZE` (for example `1G`). `CONSOLE_VOLUME_PREFIX` sets the object key prefix and defaults to `onlyboxes`. Nested prefixes such as `sandbox/prod` are supported. Set the prefix before creating volumes. Changing it leaves existing data at the original prefix. `CONSOLE_VOLUME_REGION` is optional. Workers use virtual-host addressing when a region is set and path-style addressing when it is omitted. Console sends these settings during the authenticated Worker handshake. Use a TLS-protected gRPC connection when Workers connect across an untrusted network.

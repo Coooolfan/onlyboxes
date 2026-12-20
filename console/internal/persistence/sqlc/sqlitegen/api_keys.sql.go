@@ -3,7 +3,7 @@
 //   sqlc v1.30.0
 // source: api_keys.sql
 
-package sqlc
+package sqlitegen
 
 import (
 	"context"
@@ -161,6 +161,48 @@ func (q *Queries) InsertAPIKey(ctx context.Context, arg InsertAPIKeyParams) erro
 		arg.UpdatedAtUnixMs,
 	)
 	return err
+}
+
+const insertAPIKeyIfAbsent = `-- name: InsertAPIKeyIfAbsent :execrows
+INSERT INTO api_keys (
+    api_key_id,
+    account_id,
+    name,
+    name_key,
+    key_hash,
+    key_masked,
+    created_at_unix_ms,
+    updated_at_unix_ms
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT DO NOTHING
+`
+
+type InsertAPIKeyIfAbsentParams struct {
+	ApiKeyID        string `json:"api_key_id"`
+	AccountID       string `json:"account_id"`
+	Name            string `json:"name"`
+	NameKey         string `json:"name_key"`
+	KeyHash         string `json:"key_hash"`
+	KeyMasked       string `json:"key_masked"`
+	CreatedAtUnixMs int64  `json:"created_at_unix_ms"`
+	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
+}
+
+func (q *Queries) InsertAPIKeyIfAbsent(ctx context.Context, arg InsertAPIKeyIfAbsentParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertAPIKeyIfAbsent,
+		arg.ApiKeyID,
+		arg.AccountID,
+		arg.Name,
+		arg.NameKey,
+		arg.KeyHash,
+		arg.KeyMasked,
+		arg.CreatedAtUnixMs,
+		arg.UpdatedAtUnixMs,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const listAPIKeysByAccount = `-- name: ListAPIKeysByAccount :many

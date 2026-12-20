@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 )
 
 const (
@@ -44,18 +44,7 @@ func newTestConsoleAuth(t *testing.T) *ConsoleAuth {
 func newTestConsoleAuthWithRegistration(t *testing.T, registrationEnabled bool) *ConsoleAuth {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	path := fmt.Sprintf("file:onlyboxes-consoleauth-test-%d?mode=memory&cache=shared", time.Now().UnixNano())
-	db, err := persistence.Open(ctx, persistence.Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open test console auth db: %v", err)
-	}
+	db := dbtest.Open(t)
 	seedTestAccount(t, db.Queries, testDashboardAccountID, testDashboardUsername, testDashboardPassword, true)
 	auth, err := NewConsoleAuth(db.Queries, registrationEnabled)
 	if err != nil {
@@ -82,19 +71,7 @@ func newTestMCPAuth(t testing.TB) *MCPAuth {
 func newBareTestMCPAuth(t testing.TB) *MCPAuth {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	path := fmt.Sprintf("file:onlyboxes-mcpauth-test-%d?mode=memory&cache=shared", time.Now().UnixNano())
-	db, err := persistence.Open(ctx, persistence.Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open test mcp auth db: %v", err)
-	}
+	db := dbtest.Open(t)
 	seedTestAccount(t, db.Queries, testDashboardAccountID, testDashboardUsername, testDashboardPassword, true)
 	auth, err := NewMCPAuthWithPersistence(db)
 	if err != nil {
@@ -107,19 +84,7 @@ func newBareTestMCPAuth(t testing.TB) *MCPAuth {
 func newTestAuthBundle(t testing.TB, registrationEnabled bool) *testAuthBundle {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	path := fmt.Sprintf("file:onlyboxes-authbundle-test-%d?mode=memory&cache=shared", time.Now().UnixNano())
-	db, err := persistence.Open(ctx, persistence.Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open test auth bundle db: %v", err)
-	}
+	db := dbtest.Open(t)
 	seedTestAccount(t, db.Queries, testDashboardAccountID, testDashboardUsername, testDashboardPassword, true)
 
 	consoleAuth, err := NewConsoleAuth(db.Queries, registrationEnabled)

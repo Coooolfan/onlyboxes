@@ -118,6 +118,29 @@ hidden_tools = ["echo"]
 	}
 }
 
+func TestLoadReadsPostgresConfigFile(t *testing.T) {
+	writeConfigFile(t, `
+db_driver = "postgres"
+db_dsn = "postgres://user:pass@127.0.0.1:5432/onlyboxes?sslmode=disable"
+db_max_open_conns = 32
+db_max_idle_conns = 8
+db_conn_max_lifetime_sec = 600
+db_conn_max_idle_time_sec = 90
+`)
+
+	cfg := Load()
+	if cfg.DBDriver != "postgres" {
+		t.Fatalf("expected db_driver=postgres, got %q", cfg.DBDriver)
+	}
+	if cfg.DBDSN != "postgres://user:pass@127.0.0.1:5432/onlyboxes?sslmode=disable" {
+		t.Fatalf("unexpected db_dsn: %q", cfg.DBDSN)
+	}
+	if cfg.DBMaxOpenConns != 32 || cfg.DBMaxIdleConns != 8 ||
+		cfg.DBConnMaxLifetimeSec != 600 || cfg.DBConnMaxIdleTimeSec != 90 {
+		t.Fatalf("unexpected db pool settings: %+v", cfg)
+	}
+}
+
 func TestLoadKeepsDefaultsWithoutConfigFile(t *testing.T) {
 	t.Setenv(configFileEnvKey, filepath.Join(t.TempDir(), "empty.toml"))
 	if err := os.WriteFile(os.Getenv(configFileEnvKey), []byte(""), 0o600); err != nil {

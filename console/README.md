@@ -37,7 +37,7 @@ The console service hosts:
   - `POST /api/v1/proxy-routes` creates an anonymous preview URL for an owned terminal session and port.
   - `GET /api/v1/proxy-routes` lists active routes with pagination (admin: all accounts, optional `account_id`; non-admin: own account).
   - `DELETE /api/v1/proxy-routes/:route_key` deletes only the current account's route; cross-account access returns `404`.
-  - routes default to 24 hours, are capped at 7 days, and are restored from SQLite after Console restart. Route keys use lowercase Base32 and default to 26 characters, preserving 128 bits of randomness; shorter configured lengths preserve only the corresponding prefix and therefore provide less resistance to URL guessing (for example, 8 characters carry 40 bits).
+  - routes default to 24 hours, are capped at 7 days, and are restored from the database after Console restart. Route keys use lowercase Base32 and default to 26 characters, preserving 128 bits of randomness; shorter configured lengths preserve only the corresponding prefix and therefore provide less resistance to URL guessing (for example, 8 characters carry 40 bits).
   - route creation and resolution enforce the terminal session's exact lease. Expired terminal session routes and their public preview routes are also pruned independently every minute, even when there is no proxy traffic.
   - `GET /internal/v1/proxy/resolve` is Nginx-only and protected by `CONSOLE_PROXY_INTERNAL_AUTH_TOKEN`. Docker/Boxlite return a Worker URL plus a 15-second Route Token; E2B is resolved through its internal Worker capability and returns the current sandbox origin plus traffic token.
   - proxy traffic is anonymous and never carries Dashboard credentials; anyone holding the preview URL can access it.
@@ -73,7 +73,7 @@ The console service hosts:
     - confirmed routes retain their worker binding and absolute lease while the worker is disconnected; requests return retryable `session_unavailable` instead of being reassigned.
     - a terminal-capable worker must reconcile every Console candidate and receive a recovery acknowledgement before it becomes dispatchable.
     - recovered routes keep their original lease; missing, invalid, or expired resources delete the route so later calls follow normal `session_not_found`/creation semantics.
-    - confirmed route bindings and absolute leases are persisted in SQLite and survive a Console restart; restored routes remain unavailable until the owning worker reconnects and completes recovery.
+    - confirmed route bindings and absolute leases are persisted in the database and survive a Console restart; restored routes remain unavailable until the owning worker reconnects and completes recovery.
 - MCP Streamable HTTP API (bearer token required):
   - `POST /mcp` for JSON-RPC requests over Streamable HTTP transport.
   - recommended request header: `Authorization: Bearer <access-token>`.
@@ -227,7 +227,7 @@ Security warning (high risk):
 Credential behavior:
 - `console` starts with `0` workers.
 - worker credentials are generated on demand by dashboard/API `POST /api/v1/workers` with explicit `type`.
-- credentials are persisted in SQLite as HMAC-SHA256 hashes only (no plaintext storage).
+- credentials are persisted in the database as HMAC-SHA256 hashes only (no plaintext storage).
 - deleting a provisioned worker revokes the credential immediately; if the worker is online, its current session is closed.
 - worker secret is returned only once when creating worker; recovery path is delete + recreate.
 - each account can own multiple `worker-sys` workers.
@@ -237,15 +237,17 @@ Defaults:
 - gRPC: `:50051`
 - Heartbeat interval: `5s`
 - Worker connection conflict policy: `REPLACE` (`CONSOLE_WORKER_CONNECTION_CONFLICT_POLICY`); set `REJECT` to keep the existing connection and reject a duplicate connection. Once the existing connection has received no heartbeat for longer than `CONSOLE_OFFLINE_TTL_SEC` (default `15s`), a new connection can take over, allowing reconnection after a network change.
+- Database driver: `sqlite` (`CONSOLE_DB_DRIVER`, supports `sqlite` and `postgres`; single Console instance per database)
 - SQLite DB path: `./db/onlyboxes-console.db`
 - SQLite busy timeout: `5000ms`
+- PostgreSQL pool defaults: `max_open_conns=25`, `max_idle_conns=5`, `conn_max_lifetime_sec=300`, `conn_max_idle_time_sec=60`
 - Task retention: `30 days`
 - Registration enabled: `false` (`CONSOLE_ENABLE_REGISTRATION`)
 - Public preview proxy enabled: `false` (`CONSOLE_PROXY_ENABLED`)
 - Public preview route TTL: `86400s`
 
 Dashboard account behavior:
-- dashboard accounts are persisted in SQLite table `accounts`.
+- dashboard accounts are persisted in table `accounts`.
 - account password is hashed with `bcrypt` before persistence (no plaintext storage).
 - initial admin username env: `CONSOLE_DASHBOARD_USERNAME`
 - initial admin password env: `CONSOLE_DASHBOARD_PASSWORD`
@@ -261,13 +263,13 @@ Dashboard account behavior:
 - changing account password rotates (invalidates + recreates) current account sessions.
 - admin can create non-admin accounts via `POST /api/v1/accounts` when `CONSOLE_ENABLE_REGISTRATION=true`.
 - admin can list all accounts and delete non-admin accounts; deleting self/admin accounts is blocked.
-- dashboard API keys are persisted in SQLite table `api_keys`.
+- dashboard API keys are persisted in table `api_keys`.
 - API key value is stored as HMAC-SHA256 hash only; plaintext is returned once at creation time.
 - API keys are bound to `account_id`.
 - API key metadata includes `name` (case-insensitive unique within the same account) and masked key (`key_masked`).
 
 Trusted token behavior:
-- tokens are persisted in SQLite and managed by management APIs.
+- tokens are persisted in the database and managed by management APIs.
 - token value is stored as HMAC-SHA256 hash only; plaintext is returned once at creation time.
 - tokens are bound to `account_id`.
 - token metadata includes `name` (case-insensitive unique within the same account) and masked token (`token_masked`).
@@ -291,18 +293,24 @@ JIT token behavior:
 - Dashboard JIT tokens are for management automation such as worker-sys provisioning; they are rejected by `/mcp` and cannot access cookie-only token management endpoints.
 
 Task and terminal-session persistence behavior:
-- task input/result/status lifecycle is persisted in SQLite.
+- task input/result/status lifecycle is persisted in the database.
 - startup recovery marks all non-terminal tasks as `failed` with `error_code=console_restarted`.
 - non-expired terminal tasks are retained for `CONSOLE_TASK_RETENTION_DAYS` (default `30`) and cleaned by periodic pruner.
 - internal terminal capacity retries keep one task/request identity; `command_id` is updated to the current or last worker attempt.
-- confirmed terminal session route bindings and absolute leases are persisted in SQLite; startup deletes expired routes and loads active routes as unavailable until worker reconciliation succeeds.
-- public preview routes are persisted in SQLite; startup deletes expired routes and restores active URLs. A restored URL remains unavailable until its terminal session and Worker finish recovery, and is revoked when the terminal session lease expires or its route is otherwise deleted.
+- confirmed terminal session route bindings and absolute leases are persisted in the database; startup deletes expired routes and loads active routes as unavailable until worker reconciliation succeeds.
+- public preview routes are persisted in the database; startup deletes expired routes and restores active URLs. A restored URL remains unavailable until its terminal session and Worker finish recovery, and is revoked when the terminal session lease expires or its route is otherwise deleted.
 - provisional terminal routes, reservation IDs, provisional-use counters, and recovery connection state are process-local and are not restored.
-- terminal session capacity snapshots are connection-local and are not persisted to SQLite; reconnect Hello initializes a fresh snapshot.
+- terminal session capacity snapshots are connection-local and are not persisted to the database; reconnect Hello initializes a fresh snapshot.
 
 Persistence config:
+- `CONSOLE_DB_DRIVER`: database backend, `sqlite` (default) or `postgres`. Both SQLite and PostgreSQL assume a single Console instance per database.
 - `CONSOLE_DB_PATH`: SQLite file path (default `./db/onlyboxes-console.db`)
 - `CONSOLE_DB_BUSY_TIMEOUT_MS`: SQLite busy timeout in milliseconds (default `5000`)
+- `CONSOLE_DB_DSN`: PostgreSQL connection string (required when `CONSOLE_DB_DRIVER=postgres`, e.g. `postgres://user:pass@host:5432/onlyboxes?sslmode=disable`)
+- `CONSOLE_DB_MAX_OPEN_CONNS`: PostgreSQL max open connections (default `25`)
+- `CONSOLE_DB_MAX_IDLE_CONNS`: PostgreSQL max idle connections (default `5`)
+- `CONSOLE_DB_CONN_MAX_LIFETIME_SEC`: PostgreSQL max connection lifetime in seconds (default `300`)
+- `CONSOLE_DB_CONN_MAX_IDLE_TIME_SEC`: PostgreSQL max connection idle time in seconds (default `60`)
 - `CONSOLE_TASK_RETENTION_DAYS`: terminal task retention days (default `30`)
 - `CONSOLE_HASH_KEY`: required HMAC key for hashing worker secret and trusted token; missing value fails startup
 - `CONSOLE_JIT_SIGNING_KEY`: optional HMAC key for JIT bearer tokens; when configured, valid JIT tokens can authenticate MCP and execution APIs without a `trusted_tokens` entry

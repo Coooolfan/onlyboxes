@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/onlyboxes/onlyboxes/api/volumeproto"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -834,9 +835,5 @@ func isTaskTerminal(statusValue TaskStatus) bool {
 }
 
 func isTaskOwnerRequestConflict(err error) bool {
-	if err == nil {
-		return false
-	}
-	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "idx_tasks_owner_request_unique") || strings.Contains(lower, "tasks.owner_id")
+	return persistence.IsUniqueConstraintViolation(err, "idx_tasks_owner_request_unique", "tasks.owner_id")
 }

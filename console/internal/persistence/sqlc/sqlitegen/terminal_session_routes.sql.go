@@ -3,7 +3,7 @@
 //   sqlc v1.30.0
 // source: terminal_session_routes.sql
 
-package sqlc
+package sqlitegen
 
 import (
 	"context"

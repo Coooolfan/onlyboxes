@@ -466,7 +466,20 @@ cmd_creds() {
         exit 1
     fi
 
-    cat >&2 <<EOF
+    local db_driver
+    db_driver="$(env_value CONSOLE_DB_DRIVER)"
+    if [ "$db_driver" = "postgres" ] || [ "$db_driver" = "postgresql" ]; then
+        cat >&2 <<EOF
+未找到控制台管理员凭据。
+
+凭据只在 console 首次初始化数据库时打印一次，本次启动读取的是已存在的账号。
+当前配置使用 PostgreSQL（CONSOLE_DB_DRIVER=$db_driver），如需重置请先停止 console，清空目标数据库后再启动：
+  scripts/dev.sh stop console
+  # 清空或重建 PostgreSQL 数据库后：
+  scripts/dev.sh start console && scripts/dev.sh creds
+EOF
+    else
+        cat >&2 <<EOF
 未找到控制台管理员凭据。
 
 凭据只在 console 首次初始化数据库时打印一次，本次启动读取的是已存在的账号。
@@ -475,6 +488,7 @@ cmd_creds() {
   rm console/db/onlyboxes-console.db
   scripts/dev.sh start console && scripts/dev.sh creds
 EOF
+    fi
     exit 1
 }
 

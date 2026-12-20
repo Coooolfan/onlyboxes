@@ -23,8 +23,13 @@ const (
 	defaultOfflineTTLSec              = 15
 	defaultReplayWindowSec            = 60
 	defaultHeartbeatIntervalSec       = 5
+	defaultDBDriver                   = "sqlite"
 	defaultDBPath                     = "./db/onlyboxes-console.db"
 	defaultDBBusyTimeoutMS            = 5000
+	defaultDBMaxOpenConns             = 25
+	defaultDBMaxIdleConns             = 5
+	defaultDBConnMaxLifetimeSec       = 300
+	defaultDBConnMaxIdleTimeSec       = 60
 	defaultTaskRetentionDays          = 30
 	defaultExportUploadTTLSec         = 15 * 60
 	defaultExportDownloadTTLSec       = 60 * 60
@@ -58,8 +63,14 @@ type Config struct {
 	InitialAdminAPIKey         string
 	JITSigningKey              string
 	DashboardJITSigningKey     string
+	DBDriver                   string
 	DBPath                     string
+	DBDSN                      string
 	DBBusyTimeoutMS            int
+	DBMaxOpenConns             int
+	DBMaxIdleConns             int
+	DBConnMaxLifetimeSec       int
+	DBConnMaxIdleTimeSec       int
 	HashKey                    string
 	TaskRetentionDays          int
 	ExportFileEndpoint         string
@@ -118,6 +129,10 @@ func Load() Config {
 	replayWindowSec := src.positiveInt("CONSOLE_REPLAY_WINDOW_SEC", defaultReplayWindowSec)
 	heartbeatIntervalSec := src.positiveInt("CONSOLE_HEARTBEAT_INTERVAL_SEC", defaultHeartbeatIntervalSec)
 	dbBusyTimeoutMS := src.positiveInt("CONSOLE_DB_BUSY_TIMEOUT_MS", defaultDBBusyTimeoutMS)
+	dbMaxOpenConns := src.positiveInt("CONSOLE_DB_MAX_OPEN_CONNS", defaultDBMaxOpenConns)
+	dbMaxIdleConns := src.positiveInt("CONSOLE_DB_MAX_IDLE_CONNS", defaultDBMaxIdleConns)
+	dbConnMaxLifetimeSec := src.positiveInt("CONSOLE_DB_CONN_MAX_LIFETIME_SEC", defaultDBConnMaxLifetimeSec)
+	dbConnMaxIdleTimeSec := src.positiveInt("CONSOLE_DB_CONN_MAX_IDLE_TIME_SEC", defaultDBConnMaxIdleTimeSec)
 	taskRetentionDays := src.positiveInt("CONSOLE_TASK_RETENTION_DAYS", defaultTaskRetentionDays)
 	exportUploadTTLSec := src.positiveInt("CONSOLE_EXPORT_FILE_UPLOAD_PRESIGN_TTL_SEC", defaultExportUploadTTLSec)
 	exportDownloadTTLSec := src.positiveInt("CONSOLE_EXPORT_FILE_DOWNLOAD_PRESIGN_TTL_SEC", defaultExportDownloadTTLSec)
@@ -140,8 +155,14 @@ func Load() Config {
 		InitialAdminAPIKey:         src.get("CONSOLE_INITIAL_ADMIN_API_KEY"),
 		JITSigningKey:              src.get("CONSOLE_JIT_SIGNING_KEY"),
 		DashboardJITSigningKey:     src.get("CONSOLE_DASHBOARD_JIT_SIGNING_KEY"),
+		DBDriver:                   strings.ToLower(src.trimmedStringValue("CONSOLE_DB_DRIVER", defaultDBDriver)),
 		DBPath:                     src.stringValue("CONSOLE_DB_PATH", defaultDBPath),
+		DBDSN:                      strings.TrimSpace(src.get("CONSOLE_DB_DSN")),
 		DBBusyTimeoutMS:            dbBusyTimeoutMS,
+		DBMaxOpenConns:             dbMaxOpenConns,
+		DBMaxIdleConns:             dbMaxIdleConns,
+		DBConnMaxLifetimeSec:       dbConnMaxLifetimeSec,
+		DBConnMaxIdleTimeSec:       dbConnMaxIdleTimeSec,
 		HashKey:                    src.get("CONSOLE_HASH_KEY"),
 		TaskRetentionDays:          taskRetentionDays,
 		ExportFileEndpoint:         strings.TrimSpace(src.get("CONSOLE_EXPORT_FILE_ENDPOINT")),

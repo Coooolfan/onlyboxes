@@ -2,7 +2,7 @@
 // versions:
 //   sqlc v1.30.0
 
-package sqlc
+package pggen
 
 type Account struct {
 	AccountID       string `json:"account_id"`
