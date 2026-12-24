@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 type pythonExecRunner struct {
@@ -254,11 +254,11 @@ func cleanupPythonExecContainer(containerName string) {
 
 	result := runDockerCommand(cleanupCtx, pythonExecDockerRemoveArgs(containerName)...)
 	if result.Err != nil {
-		logging.Warnf("pythonExec cleanup failed: container=%s err=%v", containerName, result.Err)
+		workerbase.Warnf("pythonExec cleanup failed: container=%s err=%v", containerName, result.Err)
 		return
 	}
 	if result.ExitCode != 0 && !isNoSuchContainerMessage(result.Stderr) {
-		logging.Warnf(
+		workerbase.Warnf(
 			"pythonExec cleanup failed: container=%s %s",
 			containerName,
 			dockerCommandFailureMessage("exit code", result.ExitCode, result.Stderr),

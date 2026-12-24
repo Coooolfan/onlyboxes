@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 const (
@@ -26,60 +28,26 @@ const (
 	readImageDetectSniffByteLimit = 512
 )
 
-type readImagePayload struct {
+type readImageRequest struct {
 	SessionID string `json:"session_id"`
 	FilePath  string `json:"file_path"`
 	Action    string `json:"action,omitempty"`
 	SignedURL string `json:"signed_url,omitempty"`
 }
 
-type readImageRequest struct {
-	SessionID string
-	FilePath  string
-	Action    string
-	SignedURL string
-}
-
-type readImageRunResult struct {
-	SessionID string `json:"session_id"`
-	FilePath  string `json:"file_path"`
-	MIMEType  string `json:"mime_type"`
-	SizeBytes int64  `json:"size_bytes"`
-	Blob      []byte `json:"blob,omitempty"`
-}
-
-type readImageError struct {
-	code    string
-	message string
-}
+type readImageRunResult = workerbase.TerminalResourceResult
+type readImageError = workerbase.CodedError
 
 type readImagePathRule struct {
 	path  string
 	isDir bool
 }
 
-var httpPutFile = putFileToSignedURL
-
-func (e *readImageError) Error() string {
-	if e == nil {
-		return "readImage execution failed"
-	}
-	return e.message
+var httpPutFile = func(ctx context.Context, signedURL, filePath string) error {
+	return workerbase.PutFileToSignedURL(ctx, signedURL, filePath, nil)
 }
 
-func (e *readImageError) Code() string {
-	if e == nil {
-		return ""
-	}
-	return e.code
-}
-
-func newReadImageError(code string, message string) *readImageError {
-	return &readImageError{
-		code:    strings.TrimSpace(code),
-		message: strings.TrimSpace(message),
-	}
-}
+var newReadImageError = workerbase.NewCodedError
 
 type readImageExecutor struct {
 	pathRules []readImagePathRule
@@ -105,7 +73,7 @@ func (e *readImageExecutor) Execute(ctx context.Context, req readImageRequest) (
 	if filePath == "" {
 		return readImageRunResult{}, newReadImageError(readImageCodeInvalidPayload, "session_id and file_path are required")
 	}
-	action := normalizeReadImageAction(req.Action)
+	action := workerbase.NormalizeResourceAction(req.Action)
 	if action == "" {
 		return readImageRunResult{}, newReadImageError(readImageCodeInvalidPayload, "action must be validate or read")
 	}
@@ -189,56 +157,6 @@ func openReadImageFile(filePath string) (*os.File, os.FileInfo, error) {
 		return nil, nil, newReadImageError(readImageCodePathIsDirectory, "path is directory")
 	}
 	return file, info, nil
-}
-
-func normalizeReadImageAction(action string) string {
-	switch strings.TrimSpace(strings.ToLower(action)) {
-	case "":
-		return readImageActionValidate
-	case readImageActionValidate:
-		return readImageActionValidate
-	case readImageActionRead:
-		return readImageActionRead
-	case readImageActionExport:
-		return readImageActionExport
-	default:
-		return ""
-	}
-}
-
-func putFileToSignedURL(ctx context.Context, signedURL string, filePath string) error {
-	file, err := os.Open(filePath)
-	if err != nil {
-		return fmt.Errorf("open export file: %w", err)
-	}
-	defer file.Close()
-
-	stat, err := file.Stat()
-	if err != nil {
-		return fmt.Errorf("stat export file: %w", err)
-	}
-
-	request, err := http.NewRequestWithContext(ctx, http.MethodPut, signedURL, file)
-	if err != nil {
-		return fmt.Errorf("build upload request: %w", err)
-	}
-	request.ContentLength = stat.Size()
-
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return fmt.Errorf("upload export file: %w", err)
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
-		message := strings.TrimSpace(string(body))
-		if message == "" {
-			message = response.Status
-		}
-		return fmt.Errorf("upload export file failed: %s", message)
-	}
-	return nil
 }
 
 func normalizeReadImagePath(rawPath string) (string, error) {

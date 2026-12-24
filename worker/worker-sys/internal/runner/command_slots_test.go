@@ -6,6 +6,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 	"github.com/onlyboxes/onlyboxes/worker/worker-sys/internal/config"
 )
 
@@ -87,7 +88,7 @@ func TestHandleCommandDispatchConcurrentComputerUse(t *testing.T) {
 	execute := func(context.Context, *registryv1.CommandDispatch) *registryv1.ConnectRequest {
 		started <- struct{}{}
 		<-release
-		return commandErrorResult("cmd", "execution_failed", "done")
+		return workerbase.CommandErrorResult("cmd", "execution_failed", "done")
 	}
 
 	for i := 0; i < 2; i++ {

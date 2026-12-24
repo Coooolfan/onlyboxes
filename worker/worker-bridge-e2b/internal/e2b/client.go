@@ -7,18 +7,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/google/uuid"
+	"github.com/onlyboxes/onlyboxes/api/uuidv4"
 	processv1 "github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b/process/v1"
 	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b/process/v1/processv1connect"
 )
@@ -144,6 +145,35 @@ func (c *Client) Create(ctx context.Context, template string, timeoutSec int) (*
 	return c.CreateWithMetadata(ctx, template, timeoutSec, map[string]string{"onlyboxes.worker": "worker-bridge-e2b"})
 }
 
+type sandboxResponse struct {
+	SandboxID          string  `json:"sandboxID"`
+	EnvdVersion        string  `json:"envdVersion"`
+	EnvdAccessToken    string  `json:"envdAccessToken"`
+	TrafficAccessToken string  `json:"trafficAccessToken"`
+	Domain             *string `json:"domain"`
+}
+
+func (c *Client) toSandbox(resp sandboxResponse, fallbackID string) (*Sandbox, error) {
+	id := strings.TrimSpace(resp.SandboxID)
+	if id == "" {
+		id = strings.TrimSpace(fallbackID)
+	}
+	if id == "" {
+		return nil, errors.New("E2B create response did not include sandboxID")
+	}
+	domain := c.domain
+	if resp.Domain != nil && strings.TrimSpace(*resp.Domain) != "" {
+		domain = strings.TrimSpace(*resp.Domain)
+	}
+	return &Sandbox{
+		ID:                 id,
+		Domain:             domain,
+		EnvdVersion:        resp.EnvdVersion,
+		AccessToken:        resp.EnvdAccessToken,
+		TrafficAccessToken: resp.TrafficAccessToken,
+	}, nil
+}
+
 func (c *Client) CreateWithMetadata(ctx context.Context, template string, timeoutSec int, metadata map[string]string) (*Sandbox, error) {
 	template = strings.TrimSpace(template)
 	if template == "" {
@@ -151,6 +181,10 @@ func (c *Client) CreateWithMetadata(ctx context.Context, template string, timeou
 	}
 	if timeoutSec <= 0 {
 		return nil, errors.New("E2B sandbox timeout must be positive")
+	}
+	meta := maps.Clone(metadata)
+	if meta == nil {
+		meta = map[string]string{}
 	}
 	body := struct {
 		TemplateID          string            `json:"templateID"`
@@ -167,46 +201,23 @@ func (c *Client) CreateWithMetadata(ctx context.Context, template string, timeou
 		AutoPause:           false,
 		Secure:              true,
 		AllowInternetAccess: true,
-		Metadata:            cloneMetadata(metadata),
+		Metadata:            meta,
 		EnvVars:             map[string]string{},
 	}
 	if c.restrictPublicTraffic {
 		body.Network = map[string]bool{"allowPublicTraffic": false}
 	}
-	var response struct {
-		SandboxID          string  `json:"sandboxID"`
-		EnvdVersion        string  `json:"envdVersion"`
-		EnvdAccessToken    string  `json:"envdAccessToken"`
-		TrafficAccessToken string  `json:"trafficAccessToken"`
-		Domain             *string `json:"domain"`
-	}
+	var response sandboxResponse
 	if err := c.controlJSON(ctx, http.MethodPost, "/sandboxes", body, &response); err != nil {
 		return nil, err
 	}
-	domain := c.domain
-	if response.Domain != nil && strings.TrimSpace(*response.Domain) != "" {
-		domain = strings.TrimSpace(*response.Domain)
-	}
-	if strings.TrimSpace(response.SandboxID) == "" {
-		return nil, errors.New("E2B create response did not include sandboxID")
-	}
-	return &Sandbox{
-		ID:                 response.SandboxID,
-		Domain:             domain,
-		EnvdVersion:        response.EnvdVersion,
-		AccessToken:        response.EnvdAccessToken,
-		TrafficAccessToken: response.TrafficAccessToken,
-	}, nil
+	return c.toSandbox(response, "")
 }
 
 func (c *Client) List(ctx context.Context, metadata map[string]string) ([]SandboxInfo, error) {
 	query := url.Values{}
 	if len(metadata) > 0 {
-		keys := make([]string, 0, len(metadata))
-		for key := range metadata {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
+		keys := slices.Sorted(maps.Keys(metadata))
 		parts := make([]string, 0, len(keys))
 		for _, key := range keys {
 			parts = append(parts, url.QueryEscape(key)+"="+url.QueryEscape(metadata[key]))
@@ -228,13 +239,7 @@ func (c *Client) Connect(ctx context.Context, sandboxID string, timeoutSec int) 
 	if timeoutSec <= 0 {
 		return nil, errors.New("E2B sandbox timeout must be positive")
 	}
-	var response struct {
-		SandboxID          string  `json:"sandboxID"`
-		EnvdVersion        string  `json:"envdVersion"`
-		EnvdAccessToken    string  `json:"envdAccessToken"`
-		TrafficAccessToken string  `json:"trafficAccessToken"`
-		Domain             *string `json:"domain"`
-	}
+	var response sandboxResponse
 	path := "/sandboxes/" + url.PathEscape(strings.TrimSpace(sandboxID)) + "/connect"
 	err := c.controlJSON(ctx, http.MethodPost, path, struct {
 		Timeout int `json:"timeout"`
@@ -245,29 +250,7 @@ func (c *Client) Connect(ctx context.Context, sandboxID string, timeoutSec int) 
 	if err != nil {
 		return nil, err
 	}
-	domain := c.domain
-	if response.Domain != nil && strings.TrimSpace(*response.Domain) != "" {
-		domain = strings.TrimSpace(*response.Domain)
-	}
-	id := strings.TrimSpace(response.SandboxID)
-	if id == "" {
-		id = strings.TrimSpace(sandboxID)
-	}
-	return &Sandbox{
-		ID:                 id,
-		Domain:             domain,
-		EnvdVersion:        response.EnvdVersion,
-		AccessToken:        response.EnvdAccessToken,
-		TrafficAccessToken: response.TrafficAccessToken,
-	}, nil
-}
-
-func cloneMetadata(metadata map[string]string) map[string]string {
-	out := make(map[string]string, len(metadata))
-	for key, value := range metadata {
-		out[key] = value
-	}
-	return out
+	return c.toSandbox(response, sandboxID)
 }
 
 func (sandbox *Sandbox) ProxyURL(port int) (string, string, error) {
@@ -322,7 +305,7 @@ func (c *Client) Run(
 	baseURL := c.sandboxBaseURL(sandbox)
 	rpc := processv1connect.NewProcessClient(c.sandboxHTTP, baseURL, connect.WithProtoJSON())
 	stdin := false
-	tag := "onlyboxes-" + uuid.NewString()
+	tag := "onlyboxes-" + uuidv4.NewString()
 	req := connect.NewRequest(&processv1.StartRequest{
 		Process: &processv1.ProcessConfig{
 			Cmd:  "/bin/bash",

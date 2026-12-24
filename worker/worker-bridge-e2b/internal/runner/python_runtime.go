@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/logging"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 const pythonExecCleanupTimeout = 10 * time.Second
@@ -64,6 +64,6 @@ func (r *pythonExecRunner) killSandbox(sandboxID string) {
 	ctx, cancel := context.WithTimeout(context.Background(), pythonExecCleanupTimeout)
 	defer cancel()
 	if err := r.backend.Kill(ctx, sandboxID); err != nil {
-		logging.Warnf("pythonExec cleanup failed: sandbox_id=%s err=%v", sandboxID, err)
+		workerbase.Warnf("pythonExec cleanup failed: sandbox_id=%s err=%v", sandboxID, err)
 	}
 }

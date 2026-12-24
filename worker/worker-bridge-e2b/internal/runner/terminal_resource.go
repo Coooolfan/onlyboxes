@@ -7,24 +7,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"strings"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b"
 )
 
 const (
-	terminalResourceCapabilityName     = "terminalresource"
-	terminalResourceCapabilityDeclared = "terminalResource"
-	terminalResourceActionValidate     = "validate"
-	terminalResourceActionRead         = "read"
-	terminalResourceActionExport       = "export"
+	terminalResourceCapabilityName     = workerbase.CapTerminalResource
+	terminalResourceCapabilityDeclared = workerbase.CapTerminalResourceDeclared
+	terminalResourceActionValidate     = workerbase.ActionValidate
+	terminalResourceActionRead         = workerbase.ActionRead
+	terminalResourceActionExport       = workerbase.ActionExport
 	terminalExportModeWorker           = "worker"
 	terminalExportModeSandbox          = "sandbox"
-	terminalResourceCodeFileNotFound   = "file_not_found"
-	terminalResourceCodePathIsDir      = "path_is_directory"
-	terminalResourceCodeFileTooLarge   = "file_too_large"
+	terminalResourceCodeFileNotFound   = workerbase.CodeFileNotFound
+	terminalResourceCodePathIsDir      = workerbase.CodePathIsDir
+	terminalResourceCodeFileTooLarge   = workerbase.CodeFileTooLarge
 	terminalExportLimitMarker          = "ONLYBOXES_EXPORT_FILE_TOO_LARGE"
 )
 
@@ -82,29 +82,8 @@ finally:
     connection.close()
 `
 
-type terminalResourcePayload struct {
-	SessionID string            `json:"session_id"`
-	FilePath  string            `json:"file_path"`
-	Action    string            `json:"action,omitempty"`
-	SignedURL string            `json:"signed_url,omitempty"`
-	Headers   map[string]string `json:"headers,omitempty"`
-}
-
-type terminalResourceRequest struct {
-	SessionID string
-	FilePath  string
-	Action    string
-	SignedURL string
-	Headers   map[string]string
-}
-
-type terminalResourceRunResult struct {
-	SessionID string `json:"session_id"`
-	FilePath  string `json:"file_path"`
-	MIMEType  string `json:"mime_type"`
-	SizeBytes int64  `json:"size_bytes"`
-	Blob      []byte `json:"blob,omitempty"`
-}
+type terminalResourceRequest = workerbase.TerminalResourcePayload
+type terminalResourceRunResult = workerbase.TerminalResourceResult
 
 type terminalResourceProbeResult struct {
 	Error    string `json:"error,omitempty"`
@@ -122,7 +101,7 @@ func (m *terminalSessionManager) ResolveResource(ctx context.Context, req termin
 	if sessionID == "" || filePath == "" {
 		return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "session_id and file_path are required")
 	}
-	action := normalizeTerminalResourceAction(req.Action)
+	action := workerbase.NormalizeResourceAction(req.Action)
 	if action == "" {
 		return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "action must be validate, read, or export")
 	}
@@ -130,7 +109,7 @@ func (m *terminalSessionManager) ResolveResource(ctx context.Context, req termin
 		return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "signed_url is required for export")
 	}
 
-	session, _, err := m.claimSession(sessionID, timeZero, false)
+	session, _, err := m.claimSession(sessionID, time.Time{}, false)
 	if err != nil {
 		return terminalResourceRunResult{}, err
 	}
@@ -138,37 +117,17 @@ func (m *terminalSessionManager) ResolveResource(ctx context.Context, req termin
 		return terminalResourceRunResult{}, err
 	}
 	if err := m.syncSandboxTimeout(ctx, session); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			m.releaseAndDestroySession(sessionID)
-			return terminalResourceRunResult{}, err
-		}
-		if errors.Is(err, e2b.ErrSandboxNotFound) {
-			m.releaseAndDestroySession(sessionID)
-			return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
-		}
-		m.releaseSession(sessionID)
-		return terminalResourceRunResult{}, fmt.Errorf("extend E2B sandbox timeout: %w", err)
+		return terminalResourceRunResult{}, m.handleSessionOpError(sessionID, err, "extend E2B sandbox timeout")
 	}
 	result, err := m.resolveResource(ctx, session, filePath, action, req.SignedURL, req.Headers)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			m.releaseAndDestroySession(sessionID)
-			return terminalResourceRunResult{}, err
-		}
-		if errors.Is(err, e2b.ErrSandboxNotFound) {
-			m.releaseAndDestroySession(sessionID)
-			return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
-		}
-		m.releaseSession(sessionID)
-		return terminalResourceRunResult{}, err
+		return terminalResourceRunResult{}, m.handleSessionOpError(sessionID, err, "")
 	}
 	if _, ok := m.releaseSession(sessionID); !ok {
 		return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
 	}
 	return result, nil
 }
-
-var timeZero = time.Time{}
 
 func (m *terminalSessionManager) resolveResource(
 	ctx context.Context,
@@ -236,7 +195,7 @@ func (m *terminalSessionManager) probeResource(ctx context.Context, session *ter
 		return terminalResourceProbeResult{}, fmt.Errorf("decode resource metadata: %w", err)
 	}
 	if probe.Error != "" {
-		return terminalResourceProbeResult{}, newTerminalExecError(probe.Error, terminalResourceErrorMessage(probe.Error, probe.Message))
+		return terminalResourceProbeResult{}, newTerminalExecError(probe.Error, workerbase.ResourceErrorMessage(probe.Error, probe.Message))
 	}
 	if probe.MIMEType == "" {
 		probe.MIMEType = "application/octet-stream"
@@ -280,33 +239,11 @@ func (m *terminalSessionManager) exportResourceThroughWorker(
 			remaining: int64(m.exportMaxBytes),
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, signedURL, uploadBody)
-	if err != nil {
-		return fmt.Errorf("build export request: %w", err)
-	}
-	if source.Size >= 0 {
-		req.ContentLength = source.Size
-	}
-	for key, value := range headers {
-		if key = strings.TrimSpace(key); key != "" {
-			req.Header.Set(key, value)
-		}
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
+	if err := workerbase.PutReaderToSignedURL(ctx, signedURL, uploadBody, source.Size, headers); err != nil {
 		if errors.Is(err, errTerminalExportTooLarge) {
 			return newTerminalExecError(terminalResourceCodeFileTooLarge, "file exceeds export limit")
 		}
-		return fmt.Errorf("upload export file: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		message := strings.TrimSpace(string(body))
-		if message == "" {
-			message = resp.Status
-		}
-		return fmt.Errorf("upload export file failed: %s", message)
+		return err
 	}
 	return nil
 }
@@ -393,33 +330,4 @@ func normalizeTerminalExportMode(mode string) string {
 		return terminalExportModeWorker
 	}
 	return terminalExportModeSandbox
-}
-
-func normalizeTerminalResourceAction(action string) string {
-	switch strings.ToLower(strings.TrimSpace(action)) {
-	case "", terminalResourceActionValidate:
-		return terminalResourceActionValidate
-	case terminalResourceActionRead:
-		return terminalResourceActionRead
-	case terminalResourceActionExport:
-		return terminalResourceActionExport
-	default:
-		return ""
-	}
-}
-
-func terminalResourceErrorMessage(code, fallback string) string {
-	if fallback = strings.TrimSpace(fallback); fallback != "" {
-		return fallback
-	}
-	switch code {
-	case terminalResourceCodeFileNotFound:
-		return "file not found"
-	case terminalResourceCodePathIsDir:
-		return "path is directory"
-	case terminalResourceCodeFileTooLarge:
-		return "file exceeds limit"
-	default:
-		return "terminal resource operation failed"
-	}
 }

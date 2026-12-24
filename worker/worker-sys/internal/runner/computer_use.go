@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 const (
@@ -27,12 +29,8 @@ const (
 	computerUseShellWaitDelay = 5 * time.Second
 )
 
-type computerUsePayload struct {
-	Command string `json:"command"`
-}
-
 type computerUseRequest struct {
-	Command string
+	Command string `json:"command"`
 }
 
 type computerUseRunResult struct {
@@ -43,31 +41,9 @@ type computerUseRunResult struct {
 	StderrTruncated bool   `json:"stderr_truncated"`
 }
 
-type computerUseError struct {
-	code    string
-	message string
-}
+type computerUseError = workerbase.CodedError
 
-func (e *computerUseError) Error() string {
-	if e == nil {
-		return "computerUse execution failed"
-	}
-	return e.message
-}
-
-func (e *computerUseError) Code() string {
-	if e == nil {
-		return ""
-	}
-	return e.code
-}
-
-func newComputerUseError(code string, message string) *computerUseError {
-	return &computerUseError{
-		code:    strings.TrimSpace(code),
-		message: strings.TrimSpace(message),
-	}
-}
+var newComputerUseError = workerbase.NewCodedError
 
 type computerUseExecutorConfig struct {
 	OutputLimitBytes int
@@ -137,8 +113,8 @@ func (e *computerUseExecutor) Execute(ctx context.Context, req computerUseReques
 		exitCode = execCmd.ProcessState.ExitCode()
 	}
 
-	stdout, stdoutTruncated := truncateByBytes(stdoutBuf.String(), e.outputLimitBytes)
-	stderr, stderrTruncated := truncateByBytes(stderrBuf.String(), e.outputLimitBytes)
+	stdout, stdoutTruncated := workerbase.TruncateByBytes(stdoutBuf.String(), e.outputLimitBytes)
+	stderr, stderrTruncated := workerbase.TruncateByBytes(stderrBuf.String(), e.outputLimitBytes)
 
 	return computerUseRunResult{
 		Stdout:          stdout,
@@ -160,16 +136,6 @@ func buildShellCommand(ctx context.Context, command string) *exec.Cmd {
 	cmd.WaitDelay = computerUseShellWaitDelay
 	configureProcessIsolation(cmd)
 	return cmd
-}
-
-func truncateByBytes(value string, maxBytes int) (string, bool) {
-	if maxBytes <= 0 {
-		return value, false
-	}
-	if len(value) <= maxBytes {
-		return value, false
-	}
-	return value[:maxBytes], true
 }
 
 func (e *computerUseExecutor) isCommandAllowed(command string) bool {

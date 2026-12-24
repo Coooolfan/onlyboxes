@@ -22,8 +22,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/google/uuid"
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/api/uuidv4"
 	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 )
 
@@ -233,7 +233,7 @@ func start(ctx context.Context, key, configDir, worker, session, operation strin
 			return empty, reply, err
 		}
 	}
-	l := Lease{Key: key, ID: uuid.NewString(), Worker: worker, Session: session, Config: configDir}
+	l := Lease{Key: key, ID: uuidv4.NewString(), Worker: worker, Session: session, Config: configDir}
 	l.Mount = l.mountPath()
 	if err := os.Mkdir(l.dir(), 0700); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -302,8 +302,8 @@ func start(ctx context.Context, key, configDir, worker, session, operation strin
 
 func request(ctx context.Context, id, op string) (controlReply, error) {
 	var reply controlReply
-	if _, err := uuid.Parse(id); err != nil {
-		return reply, err
+	if !uuidv4.Valid(id) {
+		return reply, errors.New("invalid volume lease id")
 	}
 	c, err := (&net.Dialer{}).DialContext(ctx, "unix", controlSocket(id))
 	if err != nil {

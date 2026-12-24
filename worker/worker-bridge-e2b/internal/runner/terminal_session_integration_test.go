@@ -40,15 +40,7 @@ func (b *recordingE2BBackend) CreateWithMetadata(
 	b.mu.Lock()
 	b.createCalls++
 	b.mu.Unlock()
-	return b.e2bBackend.(e2bRecoveryBackend).CreateWithMetadata(ctx, template, timeoutSec, metadata)
-}
-
-func (b *recordingE2BBackend) List(ctx context.Context, metadata map[string]string) ([]e2b.SandboxInfo, error) {
-	return b.e2bBackend.(e2bRecoveryBackend).List(ctx, metadata)
-}
-
-func (b *recordingE2BBackend) Connect(ctx context.Context, sandboxID string, timeoutSec int) (*e2b.Sandbox, error) {
-	return b.e2bBackend.(e2bRecoveryBackend).Connect(ctx, sandboxID, timeoutSec)
+	return b.e2bBackend.CreateWithMetadata(ctx, template, timeoutSec, metadata)
 }
 
 func (b *recordingE2BBackend) createCount() int {

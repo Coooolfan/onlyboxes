@@ -5,11 +5,12 @@ import (
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/api/volumeproto"
+	"github.com/onlyboxes/onlyboxes/pkg/configsource"
 	"google.golang.org/protobuf/proto"
 )
 
-func loadVolumeConfig(src source) *registryv1.PersistentVolumeConfig {
-	get := func(name string) string { return strings.TrimSpace(src.get("CONSOLE_VOLUME_" + name)) }
+func loadVolumeConfig(src configsource.Source) *registryv1.PersistentVolumeConfig {
+	get := func(name string) string { return strings.TrimSpace(src.Get("CONSOLE_VOLUME_" + name)) }
 	cfg := &registryv1.PersistentVolumeConfig{
 		Endpoint:        get("ENDPOINT"),
 		Bucket:          get("BUCKET_NAME"),

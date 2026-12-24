@@ -8,7 +8,7 @@ import (
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/pkg/volume"
-	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 const (
@@ -20,17 +20,7 @@ var recoverTerminalSessionsFn = func(
 	_ context.Context,
 	candidates []*registryv1.TerminalSessionRecoveryCandidate,
 ) []*registryv1.TerminalSessionRecoveryResult {
-	results := make([]*registryv1.TerminalSessionRecoveryResult, 0, len(candidates))
-	for _, candidate := range candidates {
-		if candidate == nil {
-			continue
-		}
-		results = append(results, &registryv1.TerminalSessionRecoveryResult{
-			SessionId: candidate.GetSessionId(),
-			Status:    registryv1.TerminalSessionRecoveryResult_MISSING,
-		})
-	}
-	return results
+	return workerbase.MissingRecoveryResults(candidates)
 }
 
 func (m *terminalSessionManager) Recover(
@@ -74,7 +64,7 @@ func (m *terminalSessionManager) Recover(
 	}
 
 	discovered, orphanCleaned := m.cleanupOrphanContainers(ctx, expectedNames)
-	logging.Infof(
+	workerbase.Infof(
 		"terminal recovery completed: executor_kind=docker discovered=%d candidate=%d recovered=%d missing=%d invalid=%d orphan_cleaned=%d duration_ms=%d recovery_failures=%d",
 		discovered, len(results), recoveredCount, missingCount, invalidCount, orphanCleaned,
 		time.Since(startedAt).Milliseconds(), invalidCount,
@@ -93,7 +83,7 @@ func (m *terminalSessionManager) recoverOne(
 		if !retryable || attempt == terminalRecoveryDockerMaxAttempts {
 			return status
 		}
-		logging.Warnf(
+		workerbase.Warnf(
 			"terminal recovery Docker check failed; retrying: session_id_hash=%s attempt=%d max_attempts=%d",
 			terminalSessionIDHash(sessionID),
 			attempt,
@@ -263,7 +253,7 @@ func (m *terminalSessionManager) cleanupOrphanContainers(ctx context.Context, ex
 		"--format", "{{.Names}}",
 	)
 	if listed.Err != nil || listed.ExitCode != 0 {
-		logging.Warnf("terminal recovery orphan discovery failed")
+		workerbase.Warnf("terminal recovery orphan discovery failed")
 		return 0, 0
 	}
 	discovered := 0

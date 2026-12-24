@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/onlyboxes/onlyboxes/api/proxytoken"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
-	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
 )
 
 const (
@@ -68,10 +68,7 @@ func newSandboxProxyHandler(workerID string, workerSecret string, manager *termi
 			http.Error(w, "sandbox upstream unavailable", http.StatusBadGateway)
 		},
 		ModifyResponse: func(response *http.Response) error {
-			response.Header.Del(proxytoken.HeaderName)
-			response.Header.Del(proxyInternalAuthHeader)
-			response.Header.Del(proxyOriginalHostHeader)
-			response.Header.Del(proxyUpstreamHeader)
+			stripInternalProxyHeaders(response.Header)
 			return nil
 		},
 	}
@@ -119,11 +116,15 @@ func (h *sandboxProxyHandler) ServeHTTP(w http.ResponseWriter, request *http.Req
 	}()
 	proxyCtx = context.WithValue(proxyCtx, proxyTargetContextKey{}, targetURL)
 	request = request.WithContext(proxyCtx)
-	request.Header.Del(proxytoken.HeaderName)
-	request.Header.Del(proxyInternalAuthHeader)
-	request.Header.Del(proxyOriginalHostHeader)
-	request.Header.Del(proxyUpstreamHeader)
+	stripInternalProxyHeaders(request.Header)
 	h.proxy.ServeHTTP(w, request)
+}
+
+func stripInternalProxyHeaders(header http.Header) {
+	header.Del(proxytoken.HeaderName)
+	header.Del(proxyInternalAuthHeader)
+	header.Del(proxyOriginalHostHeader)
+	header.Del(proxyUpstreamHeader)
 }
 
 func rewriteSandboxProxyRequest(request *httputil.ProxyRequest) {
@@ -133,10 +134,7 @@ func rewriteSandboxProxyRequest(request *httputil.ProxyRequest) {
 	}
 	request.SetURL(target)
 	request.Out.Host = request.In.Host
-	request.Out.Header.Del(proxytoken.HeaderName)
-	request.Out.Header.Del(proxyInternalAuthHeader)
-	request.Out.Header.Del(proxyOriginalHostHeader)
-	request.Out.Header.Del(proxyUpstreamHeader)
+	stripInternalProxyHeaders(request.Out.Header)
 	copyTrustedForwardingHeader(request.Out.Header, request.In.Header, "X-Forwarded-For")
 	copyTrustedForwardingHeader(request.Out.Header, request.In.Header, "X-Forwarded-Host")
 	copyTrustedForwardingHeader(request.Out.Header, request.In.Header, "X-Forwarded-Proto")
@@ -244,9 +242,9 @@ func runSandboxProxyServer(ctx context.Context, cfg config.Config, handler http.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), sandboxProxyShutdownTimeout)
 		defer cancel()
 		if err := server.Shutdown(shutdownCtx); err != nil {
-			logging.Warnf("sandbox proxy shutdown failed: %v", err)
+			workerbase.Warnf("sandbox proxy shutdown failed: %v", err)
 			if closeErr := server.Close(); closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) {
-				logging.Warnf("sandbox proxy force close failed: %v", closeErr)
+				workerbase.Warnf("sandbox proxy force close failed: %v", closeErr)
 			}
 		}
 	}()

@@ -1,10 +1,8 @@
 package runner
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +12,7 @@ import (
 )
 
 type fakePythonBackend struct {
+	e2bBackend
 	mu          sync.Mutex
 	template    string
 	timeoutSec  int
@@ -32,8 +31,6 @@ func (f *fakePythonBackend) Create(_ context.Context, template string, timeoutSe
 	return &e2b.Sandbox{ID: "python-sandbox"}, nil
 }
 
-func (f *fakePythonBackend) SetTimeout(context.Context, string, int) error { return nil }
-
 func (f *fakePythonBackend) Kill(_ context.Context, sandboxID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -47,14 +44,6 @@ func (f *fakePythonBackend) Run(_ context.Context, _ *e2b.Sandbox, command strin
 	f.command = command
 	f.outputLimit = outputLimit
 	return f.runResult, f.runErr
-}
-
-func (f *fakePythonBackend) ReadFile(context.Context, *e2b.Sandbox, string, int64) (e2b.File, error) {
-	return e2b.File{}, nil
-}
-
-func (f *fakePythonBackend) OpenFile(context.Context, *e2b.Sandbox, string) (e2b.FileReader, error) {
-	return e2b.FileReader{Body: io.NopCloser(bytes.NewReader(nil))}, nil
 }
 
 func TestPythonExecUsesOneShotUVSandboxAndAlwaysCleansUp(t *testing.T) {

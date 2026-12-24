@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/onlyboxes/onlyboxes/api/uuidv4"
 )
 
 const (
@@ -18,9 +18,7 @@ const (
 	exportFileDownloadPresignTTL = 1 * time.Hour
 )
 
-var newExportObjectID = func() string {
-	return uuid.NewString()
-}
+var newExportObjectID = uuidv4.NewString
 
 type ExportStore interface {
 	PresignUpload(ctx context.Context, objectKey string, expiresIn time.Duration) (string, error)

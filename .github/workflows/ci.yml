@@ -47,13 +47,18 @@ jobs:
               - '.github/workflows/ci.yml'
             console:
               - *shared
+              - 'pkg/configsource/**'
               - 'console/**'
             worker-docker:
               - *shared
+              - 'pkg/configsource/**'
+              - 'pkg/workerbase/**'
               - 'pkg/volume/**'
               - 'worker/worker-docker/**'
             worker-sys:
               - *shared
+              - 'pkg/configsource/**'
+              - 'pkg/workerbase/**'
               - 'worker/worker-sys/**'
             worker-boxlite:
               - *shared
@@ -61,6 +66,8 @@ jobs:
               - 'worker/worker-boxlite/**'
             worker-bridge-e2b:
               - *shared
+              - 'pkg/configsource/**'
+              - 'pkg/workerbase/**'
               - 'worker/worker-bridge-e2b/**'
             web:
               - '.github/workflows/ci.yml'
@@ -87,10 +94,17 @@ jobs:
           go-version-file: console/go.mod
           cache-dependency-path: |
             api/go.sum
+            pkg/configsource/go.sum
             console/go.sum
 
       - name: Check api
         working-directory: ./api
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Check pkg/configsource
+        working-directory: ./pkg/configsource
         run: |
           go vet ./...
           go test ./...
@@ -118,8 +132,16 @@ jobs:
         with:
           go-version-file: worker/worker-docker/go.mod
           cache-dependency-path: |
+            pkg/configsource/go.sum
+            pkg/workerbase/go.sum
             pkg/volume/go.sum
             worker/worker-docker/go.sum
+
+      - name: Check pkg/workerbase
+        working-directory: ./pkg/workerbase
+        run: |
+          go vet ./...
+          go test ./...
 
       - name: Check pkg/volume
         working-directory: ./pkg/volume
@@ -149,7 +171,10 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: worker/worker-sys/go.mod
-          cache-dependency-path: worker/worker-sys/go.sum
+          cache-dependency-path: |
+            pkg/configsource/go.sum
+            pkg/workerbase/go.sum
+            worker/worker-sys/go.sum
 
       - name: Vet
         run: go vet ./...
@@ -218,7 +243,10 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: worker/worker-bridge-e2b/go.mod
-          cache-dependency-path: worker/worker-bridge-e2b/go.sum
+          cache-dependency-path: |
+            pkg/configsource/go.sum
+            pkg/workerbase/go.sum
+            worker/worker-bridge-e2b/go.sum
 
       - name: Vet
         run: go vet ./...

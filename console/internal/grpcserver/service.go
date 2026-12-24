@@ -11,6 +11,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/api/uuidv4"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 )
@@ -123,10 +124,10 @@ func NewRegistryService(
 		offlineTTLSec:                offlineTTLSec,
 		workerConnectionPolicy:       registry.WorkerConnectionConflictPolicyReplace,
 		nowFn:                        time.Now,
-		newSessionIDFn:               generateUUIDv4,
-		newCommandIDFn:               generateUUIDv4,
-		newTaskIDFn:                  generateUUIDv4,
-		newTerminalSessionIDFn:       generateUUIDv4,
+		newSessionIDFn:               uuidv4.New,
+		newCommandIDFn:               uuidv4.New,
+		newTaskIDFn:                  uuidv4.New,
+		newTerminalSessionIDFn:       uuidv4.New,
 		taskRetention:                defaultTaskRetentionWindow,
 		computerUseSessionIDPrefix:   defaultComputerUseSessionIDPrefix,
 		sessions:                     make(map[string]*activeSession),

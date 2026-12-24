@@ -14,6 +14,7 @@ import (
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/api/proxytoken"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -37,7 +38,7 @@ func TestTerminalRecoveryTimesOutBeforeWorkerBecomesReady(t *testing.T) {
 		<-ctx.Done()
 		return nil
 	}
-	_, err := recoverTerminalSessionsWithTimeout(context.Background(), 10*time.Millisecond, nil)
+	_, err := workerbase.RecoverTerminalSessionsWithTimeout(context.Background(), 10*time.Millisecond, nil, recoverTerminalSessionsFn)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected recovery deadline, got %v", err)
 	}
@@ -230,10 +231,10 @@ func TestValidateProxyConfig(t *testing.T) {
 }
 
 func TestValidateTerminalMaxActiveSessionsRejectsProtocolOverflow(t *testing.T) {
-	if err := validateTerminalMaxActiveSessions(int(maxProtocolInt32)); err != nil {
+	if err := workerbase.ValidateTerminalMaxActiveSessions(int(workerbase.MaxProtocolInt32)); err != nil {
 		t.Fatalf("expected max protocol value to be valid: %v", err)
 	}
-	if err := validateTerminalMaxActiveSessions(int(maxProtocolInt32 + 1)); err == nil {
+	if err := workerbase.ValidateTerminalMaxActiveSessions(int(workerbase.MaxProtocolInt32 + 1)); err == nil {
 		t.Fatal("expected protocol overflow to be rejected")
 	}
 }
@@ -255,8 +256,8 @@ func TestResolveDockerNetworksPreservesDefaults(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			terminal, python := resolveDockerNetworks(config.Config{
-				DockerNetwork: tc.configured,
-				ProxyEnabled:  tc.proxyEnabled,
+				DockerNetwork:  tc.configured,
+				TerminalConfig: workerbase.TerminalConfig{ProxyEnabled: tc.proxyEnabled},
 			})
 			if terminal != tc.terminal || python != tc.python {
 				t.Fatalf("unexpected networks: terminal=%q python=%q", terminal, python)
@@ -340,7 +341,7 @@ func TestHeartbeatLoopToleratesSingleAckTimeout(t *testing.T) {
 
 	doneCh := make(chan error, 1)
 	go func() {
-		doneCh <- heartbeatLoop(ctx, outbound, heartbeatAckCh, sessionErrCh, cfg, "session-1", 10*time.Millisecond)
+		doneCh <- workerbase.HeartbeatLoop(ctx, outbound, heartbeatAckCh, sessionErrCh, cfg.WorkerID, "session-1", cfg.CallTimeout, cfg.HeartbeatJitter, 10*time.Millisecond, activeSessionCountFn, applyJitter)
 	}()
 
 	receivedHeartbeats := 0
@@ -379,7 +380,7 @@ func TestHeartbeatLoopFailsAfterTwoConsecutiveAckTimeouts(t *testing.T) {
 	heartbeatAckCh := make(chan *registryv1.HeartbeatAck, 1)
 	sessionErrCh := make(chan error, 1)
 
-	err := heartbeatLoop(context.Background(), outbound, heartbeatAckCh, sessionErrCh, cfg, "session-1", 10*time.Millisecond)
+	err := workerbase.HeartbeatLoop(context.Background(), outbound, heartbeatAckCh, sessionErrCh, cfg.WorkerID, "session-1", cfg.CallTimeout, cfg.HeartbeatJitter, 10*time.Millisecond, activeSessionCountFn, applyJitter)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded after two consecutive ack timeouts, got %v", err)
 	}
@@ -412,7 +413,7 @@ func TestRunRejectsMissingWorkerIdentity(t *testing.T) {
 
 func TestRunRejectsTerminalCapacityOutsideProtocolRange(t *testing.T) {
 	cfg := testConfig()
-	cfg.TerminalMaxActiveSessions = int(maxProtocolInt32 + 1)
+	cfg.TerminalMaxActiveSessions = int(workerbase.MaxProtocolInt32 + 1)
 
 	err := Run(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "WORKER_TERMINAL_MAX_ACTIVE_SESSIONS") {
@@ -464,7 +465,7 @@ func TestBuildCommandResultPythonExecSuccess(t *testing.T) {
 	})
 
 	code := "print(\"123\")\nprint(\"234\")"
-	payloadJSON, err := json.Marshal(pythonExecPayload{Code: code})
+	payloadJSON, err := json.Marshal(workerbase.PythonExecPayload{Code: code})
 	if err != nil {
 		t.Fatalf("marshal payload failed: %v", err)
 	}
@@ -499,7 +500,7 @@ func TestBuildCommandResultPythonExecSuccess(t *testing.T) {
 		t.Fatalf("expected python executor to be called")
 	}
 
-	decoded := pythonExecResult{}
+	decoded := pythonExecRunResult{}
 	if err := json.Unmarshal(result.GetPayloadJson(), &decoded); err != nil {
 		t.Fatalf("expected valid pythonExec result payload, got %s", string(result.GetPayloadJson()))
 	}
@@ -536,7 +537,7 @@ func TestBuildCommandResultPythonExecNonZeroExit(t *testing.T) {
 		t.Fatalf("expected success result with non-zero exit, got error %#v", result.GetError())
 	}
 
-	decoded := pythonExecResult{}
+	decoded := pythonExecRunResult{}
 	if err := json.Unmarshal(result.GetPayloadJson(), &decoded); err != nil {
 		t.Fatalf("expected valid pythonExec result payload, got %s", string(result.GetPayloadJson()))
 	}
@@ -999,18 +1000,22 @@ func TestRunSessionRespondsToPythonExecCommandDispatch(t *testing.T) {
 
 func testConfig() config.Config {
 	return config.Config{
-		ConsoleGRPCTarget:           "127.0.0.1:65535",
-		WorkerID:                    "worker-1",
-		WorkerSecret:                "secret-1",
-		HeartbeatInterval:           100 * time.Millisecond,
-		HeartbeatJitter:             0,
-		CallTimeout:                 50 * time.Millisecond,
-		NodeName:                    "node-test",
-		ExecutorKind:                "docker",
-		EchoMaxInflight:             defaultMaxInflight,
-		PythonExecMaxInflight:       defaultMaxInflight,
-		TerminalExecMaxInflight:     defaultMaxInflight,
-		TerminalResourceMaxInflight: defaultMaxInflight,
+		BaseConfig: workerbase.BaseConfig{
+			ConsoleGRPCTarget: "127.0.0.1:65535",
+			WorkerID:          "worker-1",
+			WorkerSecret:      "secret-1",
+			HeartbeatInterval: 100 * time.Millisecond,
+			HeartbeatJitter:   0,
+			CallTimeout:       50 * time.Millisecond,
+			NodeName:          "node-test",
+			ExecutorKind:      "docker",
+		},
+		TerminalConfig: workerbase.TerminalConfig{
+			EchoMaxInflight:             defaultMaxInflight,
+			PythonExecMaxInflight:       defaultMaxInflight,
+			TerminalExecMaxInflight:     defaultMaxInflight,
+			TerminalResourceMaxInflight: defaultMaxInflight,
+		},
 	}
 }
 
@@ -1113,7 +1118,7 @@ func (s *fakeRegistryService) Connect(stream grpc.BidiStreamingServer[registryv1
 				}
 			}
 			if s.dispatchPython {
-				decoded := pythonExecResult{}
+				decoded := pythonExecRunResult{}
 				if err := json.Unmarshal(commandResult.GetPayloadJson(), &decoded); err != nil {
 					return status.Error(codes.InvalidArgument, "invalid pythonExec result payload")
 				}

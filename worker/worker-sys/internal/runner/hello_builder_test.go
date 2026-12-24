@@ -4,17 +4,20 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 	"github.com/onlyboxes/onlyboxes/worker/worker-sys/internal/config"
 )
 
 func TestBuildHelloAddsHostPlatformLabels(t *testing.T) {
 	cfg := config.Config{
-		WorkerID:     "worker-12345678",
-		WorkerSecret: "secret",
-		Labels: map[string]string{
-			"region":  "cn",
-			goosLabel: "configured-os",
-			archLabel: "configured-arch",
+		BaseConfig: workerbase.BaseConfig{
+			WorkerID:     "worker-12345678",
+			WorkerSecret: "secret",
+			Labels: map[string]string{
+				"region":  "cn",
+				goosLabel: "configured-os",
+				archLabel: "configured-arch",
+			},
 		},
 	}
 

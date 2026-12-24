@@ -3,7 +3,6 @@ package config
 import (
 	"encoding/json"
 	"log"
-	"math"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -11,11 +10,15 @@ import (
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
+	"github.com/onlyboxes/onlyboxes/pkg/configsource"
 )
 
 type WorkerConnectionConflictPolicy = registry.WorkerConnectionConflictPolicy
 
 const (
+	configFileEnvKey = "CONSOLE_CONFIG_FILE"
+	envPrefix        = "CONSOLE_"
+
 	WorkerConnectionConflictPolicyReplace = registry.WorkerConnectionConflictPolicyReplace
 	WorkerConnectionConflictPolicyReject  = registry.WorkerConnectionConflictPolicyReject
 
@@ -111,64 +114,64 @@ type MCPToolOverride struct {
 }
 
 func Load() Config {
-	src := newSource()
+	src := configsource.Load(envPrefix, configFileEnvKey)
 
-	offlineTTLSec := src.positiveInt("CONSOLE_OFFLINE_TTL_SEC", defaultOfflineTTLSec)
-	heartbeatIntervalSec := src.positiveInt("CONSOLE_HEARTBEAT_INTERVAL_SEC", defaultHeartbeatIntervalSec)
-	dbBusyTimeoutMS := src.positiveInt("CONSOLE_DB_BUSY_TIMEOUT_MS", defaultDBBusyTimeoutMS)
-	taskRetentionDays := src.positiveInt("CONSOLE_TASK_RETENTION_DAYS", defaultTaskRetentionDays)
-	exportUploadTTLSec := src.positiveInt("CONSOLE_EXPORT_FILE_UPLOAD_PRESIGN_TTL_SEC", defaultExportUploadTTLSec)
-	exportDownloadTTLSec := src.positiveInt("CONSOLE_EXPORT_FILE_DOWNLOAD_PRESIGN_TTL_SEC", defaultExportDownloadTTLSec)
-	proxyRouteTTLSec := src.positiveInt("CONSOLE_PROXY_ROUTE_TTL_SEC", defaultProxyRouteTTLSec)
-	proxyRouteKeyLength := src.boundedInt("CONSOLE_PROXY_ROUTE_KEY_LENGTH", defaultProxyRouteKeyLength, minProxyRouteKeyLength, maxProxyRouteKeyLength)
-	proxyRouteMaxPerAccount := src.positiveInt("CONSOLE_PROXY_ROUTE_MAX_PER_ACCOUNT", defaultProxyRouteMaxPerAccount)
-	proxyRouteMaxPerSession := src.positiveInt("CONSOLE_PROXY_ROUTE_MAX_PER_SESSION", defaultProxyRouteMaxPerSession)
+	offlineTTLSec := src.PositiveInt("CONSOLE_OFFLINE_TTL_SEC", defaultOfflineTTLSec)
+	heartbeatIntervalSec := src.PositiveInt("CONSOLE_HEARTBEAT_INTERVAL_SEC", defaultHeartbeatIntervalSec)
+	dbBusyTimeoutMS := src.PositiveInt("CONSOLE_DB_BUSY_TIMEOUT_MS", defaultDBBusyTimeoutMS)
+	taskRetentionDays := src.PositiveInt("CONSOLE_TASK_RETENTION_DAYS", defaultTaskRetentionDays)
+	exportUploadTTLSec := src.PositiveInt("CONSOLE_EXPORT_FILE_UPLOAD_PRESIGN_TTL_SEC", defaultExportUploadTTLSec)
+	exportDownloadTTLSec := src.PositiveInt("CONSOLE_EXPORT_FILE_DOWNLOAD_PRESIGN_TTL_SEC", defaultExportDownloadTTLSec)
+	proxyRouteTTLSec := src.PositiveInt("CONSOLE_PROXY_ROUTE_TTL_SEC", defaultProxyRouteTTLSec)
+	proxyRouteKeyLength := src.BoundedInt("CONSOLE_PROXY_ROUTE_KEY_LENGTH", defaultProxyRouteKeyLength, minProxyRouteKeyLength, maxProxyRouteKeyLength)
+	proxyRouteMaxPerAccount := src.PositiveInt("CONSOLE_PROXY_ROUTE_MAX_PER_ACCOUNT", defaultProxyRouteMaxPerAccount)
+	proxyRouteMaxPerSession := src.PositiveInt("CONSOLE_PROXY_ROUTE_MAX_PER_SESSION", defaultProxyRouteMaxPerSession)
 
 	return Config{
 		volume:                     loadVolumeConfig(src),
 		ConfigFile:                 src.Path(),
-		HTTPAddr:                   src.stringValue("CONSOLE_HTTP_ADDR", defaultHTTPAddr),
-		GRPCAddr:                   src.stringValue("CONSOLE_GRPC_ADDR", defaultGRPCAddr),
+		HTTPAddr:                   src.StringValue("CONSOLE_HTTP_ADDR", defaultHTTPAddr),
+		GRPCAddr:                   src.StringValue("CONSOLE_GRPC_ADDR", defaultGRPCAddr),
 		OfflineTTL:                 time.Duration(offlineTTLSec) * time.Second,
 		HeartbeatIntervalSec:       int32(heartbeatIntervalSec),
-		WorkerConnectionPolicy:     src.workerConnectionConflictPolicy("CONSOLE_WORKER_CONNECTION_CONFLICT_POLICY"),
-		DashboardUsername:          src.get("CONSOLE_DASHBOARD_USERNAME"),
-		DashboardPassword:          src.get("CONSOLE_DASHBOARD_PASSWORD"),
-		InitialAdminAPIKey:         src.get("CONSOLE_INITIAL_ADMIN_API_KEY"),
-		JITSigningKey:              src.get("CONSOLE_JIT_SIGNING_KEY"),
-		DashboardJITSigningKey:     src.get("CONSOLE_DASHBOARD_JIT_SIGNING_KEY"),
-		DBPath:                     src.stringValue("CONSOLE_DB_PATH", defaultDBPath),
+		WorkerConnectionPolicy:     workerConnectionConflictPolicy(src.Get("CONSOLE_WORKER_CONNECTION_CONFLICT_POLICY")),
+		DashboardUsername:          src.Get("CONSOLE_DASHBOARD_USERNAME"),
+		DashboardPassword:          src.Get("CONSOLE_DASHBOARD_PASSWORD"),
+		InitialAdminAPIKey:         src.Get("CONSOLE_INITIAL_ADMIN_API_KEY"),
+		JITSigningKey:              src.Get("CONSOLE_JIT_SIGNING_KEY"),
+		DashboardJITSigningKey:     src.Get("CONSOLE_DASHBOARD_JIT_SIGNING_KEY"),
+		DBPath:                     src.StringValue("CONSOLE_DB_PATH", defaultDBPath),
 		DBBusyTimeoutMS:            dbBusyTimeoutMS,
-		HashKey:                    src.get("CONSOLE_HASH_KEY"),
+		HashKey:                    src.Get("CONSOLE_HASH_KEY"),
 		TaskRetentionDays:          taskRetentionDays,
-		ExportFileEndpoint:         strings.TrimSpace(src.get("CONSOLE_EXPORT_FILE_ENDPOINT")),
-		ExportFileRegion:           strings.TrimSpace(src.get("CONSOLE_EXPORT_FILE_REGION")),
-		ExportFileBucketName:       strings.TrimSpace(src.get("CONSOLE_EXPORT_FILE_BUCKET_NAME")),
-		ExportFilePrefix:           strings.TrimSpace(src.get("CONSOLE_EXPORT_FILE_EXPORT_PREFIX")),
-		ExportFileAK:               strings.TrimSpace(src.get("CONSOLE_EXPORT_FILE_AK")),
-		ExportFileSK:               strings.TrimSpace(src.get("CONSOLE_EXPORT_FILE_SK")),
+		ExportFileEndpoint:         strings.TrimSpace(src.Get("CONSOLE_EXPORT_FILE_ENDPOINT")),
+		ExportFileRegion:           strings.TrimSpace(src.Get("CONSOLE_EXPORT_FILE_REGION")),
+		ExportFileBucketName:       strings.TrimSpace(src.Get("CONSOLE_EXPORT_FILE_BUCKET_NAME")),
+		ExportFilePrefix:           strings.TrimSpace(src.Get("CONSOLE_EXPORT_FILE_EXPORT_PREFIX")),
+		ExportFileAK:               strings.TrimSpace(src.Get("CONSOLE_EXPORT_FILE_AK")),
+		ExportFileSK:               strings.TrimSpace(src.Get("CONSOLE_EXPORT_FILE_SK")),
 		ExportFileUploadTTL:        time.Duration(exportUploadTTLSec) * time.Second,
 		ExportFileDownloadTTL:      time.Duration(exportDownloadTTLSec) * time.Second,
-		ExportReturnSchema:         src.exportReturnSchema("CONSOLE_EXPORT_RETURN_SCHEMA"),
-		EnableRegistration:         src.boolValue("CONSOLE_ENABLE_REGISTRATION", false),
-		HiddenTools:                src.stringSet("CONSOLE_HIDDEN_TOOLS"),
-		MCPTokenQueryParam:         src.trimmedStringValue("CONSOLE_MCP_TOKEN_QUERY_PARAM", defaultMCPTokenQueryParam),
-		ComputerUseSessionIDPrefix: src.computerUseSessionIDPrefix(),
-		MCPToolOverrides:           src.mcpToolOverrides(),
-		ProxyEnabled:               src.boolValue("CONSOLE_PROXY_ENABLED", false),
-		ProxyPublicBaseDomain:      strings.TrimSpace(strings.ToLower(src.get("CONSOLE_PROXY_PUBLIC_BASE_DOMAIN"))),
-		ProxyPublicScheme:          strings.ToLower(src.trimmedStringValue("CONSOLE_PROXY_PUBLIC_SCHEME", defaultProxyPublicScheme)),
-		ProxyInternalAuthToken:     strings.TrimSpace(src.get("CONSOLE_PROXY_INTERNAL_AUTH_TOKEN")),
-		ProxyAllowedWorkerCIDRs:    parseCIDRList(src.get("CONSOLE_PROXY_ALLOWED_WORKER_CIDRS")),
-		ProxyAllowedWorkerPorts:    parsePortList(src.get("CONSOLE_PROXY_ALLOWED_WORKER_PORTS")),
-		ProxyAllowedDirectDomains:  parseDomainList(src.trimmedStringValue("CONSOLE_PROXY_ALLOWED_DIRECT_DOMAINS", defaultProxyDirectDomain)),
+		ExportReturnSchema:         exportReturnSchema(src.Get("CONSOLE_EXPORT_RETURN_SCHEMA")),
+		EnableRegistration:         src.BoolValue("CONSOLE_ENABLE_REGISTRATION", false),
+		HiddenTools:                stringSet(src.Get("CONSOLE_HIDDEN_TOOLS")),
+		MCPTokenQueryParam:         src.TrimmedStringValue("CONSOLE_MCP_TOKEN_QUERY_PARAM", defaultMCPTokenQueryParam),
+		ComputerUseSessionIDPrefix: computerUseSessionIDPrefix(src),
+		MCPToolOverrides:           mcpToolOverrides(src),
+		ProxyEnabled:               src.BoolValue("CONSOLE_PROXY_ENABLED", false),
+		ProxyPublicBaseDomain:      strings.TrimSpace(strings.ToLower(src.Get("CONSOLE_PROXY_PUBLIC_BASE_DOMAIN"))),
+		ProxyPublicScheme:          strings.ToLower(src.TrimmedStringValue("CONSOLE_PROXY_PUBLIC_SCHEME", defaultProxyPublicScheme)),
+		ProxyInternalAuthToken:     strings.TrimSpace(src.Get("CONSOLE_PROXY_INTERNAL_AUTH_TOKEN")),
+		ProxyAllowedWorkerCIDRs:    parseCIDRList(src.Get("CONSOLE_PROXY_ALLOWED_WORKER_CIDRS")),
+		ProxyAllowedWorkerPorts:    parsePortList(src.Get("CONSOLE_PROXY_ALLOWED_WORKER_PORTS")),
+		ProxyAllowedDirectDomains:  parseDomainList(src.TrimmedStringValue("CONSOLE_PROXY_ALLOWED_DIRECT_DOMAINS", defaultProxyDirectDomain)),
 		ProxyRouteTTL:              time.Duration(proxyRouteTTLSec) * time.Second,
 		ProxyRouteKeyLength:        proxyRouteKeyLength,
 		ProxyRouteMaxPerAccount:    proxyRouteMaxPerAccount,
 		ProxyRouteMaxPerSession:    proxyRouteMaxPerSession,
-		LogLevel:                   src.logLevel("CONSOLE_LOG_LEVEL", defaultLogLevel),
-		LogFormat:                  src.logFormat("CONSOLE_LOG_FORMAT", defaultLogFormat),
-		LogAddSource:               src.boolValue("CONSOLE_LOG_ADD_SOURCE", defaultLogAddSource),
+		LogLevel:                   src.LogLevel("CONSOLE_LOG_LEVEL", defaultLogLevel),
+		LogFormat:                  src.LogFormat("CONSOLE_LOG_FORMAT", defaultLogFormat),
+		LogAddSource:               src.BoolValue("CONSOLE_LOG_ADD_SOURCE", defaultLogAddSource),
 	}
 }
 
@@ -181,25 +184,9 @@ func (c Config) ExportFileEnabled() bool {
 		c.ExportFileSK != ""
 }
 
-func (s source) stringValue(key string, defaultValue string) string {
-	value := s.get(key)
-	if value == "" {
-		return defaultValue
-	}
-	return value
-}
-
-func (s source) trimmedStringValue(key string, defaultValue string) string {
-	value := strings.TrimSpace(s.get(key))
-	if value == "" {
-		return defaultValue
-	}
-	return value
-}
-
-func (s source) computerUseSessionIDPrefix() string {
+func computerUseSessionIDPrefix(src configsource.Source) string {
 	const key = "CONSOLE_COMPUTER_USE_SESSION_ID_PREFIX"
-	value, configured := s.lookup(key)
+	value, configured := src.Lookup(key)
 	value = strings.TrimSpace(value)
 	if value != "" {
 		return value
@@ -210,52 +197,10 @@ func (s source) computerUseSessionIDPrefix() string {
 	return defaultComputerUseSessionIDPrefix
 }
 
-func (s source) positiveInt(key string, defaultValue int) int {
-	return s.boundedInt(key, defaultValue, 1, math.MaxInt)
-}
-
-func (s source) boundedInt(key string, defaultValue int, minValue int, maxValue int) int {
-	value := strings.TrimSpace(s.get(key))
-	if value == "" {
-		return defaultValue
-	}
-	parsed, err := strconv.Atoi(value)
-	if err != nil || parsed < minValue || parsed > maxValue {
-		return defaultValue
-	}
-	return parsed
-}
-
-func (s source) boolValue(key string, defaultValue bool) bool {
-	switch strings.TrimSpace(strings.ToLower(s.get(key))) {
-	case "1", "true", "yes", "on":
-		return true
-	case "0", "false", "no", "off":
-		return false
-	default:
-		return defaultValue
-	}
-}
-
-func splitStringList(raw string) ([]string, bool) {
-	value := strings.TrimSpace(raw)
-	if value == "" {
-		return nil, false
-	}
-	if strings.HasPrefix(value, "[") {
-		var items []string
-		if err := json.Unmarshal([]byte(value), &items); err != nil {
-			return nil, false
-		}
-		return items, true
-	}
-	return strings.Split(value, ","), true
-}
-
 // stringSet accepts either the comma separated form used by environment
 // variables or the JSON array produced by a TOML array.
-func (s source) stringSet(key string) map[string]bool {
-	items, ok := splitStringList(s.get(key))
+func stringSet(raw string) map[string]bool {
+	items, ok := configsource.SplitStringList(raw)
 	if !ok {
 		return nil
 	}
@@ -274,7 +219,7 @@ func (s source) stringSet(key string) map[string]bool {
 }
 
 func parseCIDRList(raw string) []netip.Prefix {
-	items, ok := splitStringList(raw)
+	items, ok := configsource.SplitStringList(raw)
 	if !ok {
 		return nil
 	}
@@ -338,7 +283,7 @@ func parsePortList(raw string) []uint16 {
 }
 
 func parseDomainList(raw string) []string {
-	items, ok := splitStringList(raw)
+	items, ok := configsource.SplitStringList(raw)
 	if !ok {
 		return nil
 	}
@@ -358,18 +303,8 @@ func parseDomainList(raw string) []string {
 	return result
 }
 
-func (s source) logLevel(key string, defaultValue string) string {
-	value := strings.TrimSpace(strings.ToLower(s.get(key)))
-	switch value {
-	case "debug", "info", "warn", "error":
-		return value
-	default:
-		return defaultValue
-	}
-}
-
-func (s source) exportReturnSchema(key string) string {
-	value := strings.TrimSpace(strings.ToUpper(s.get(key)))
+func exportReturnSchema(raw string) string {
+	value := strings.TrimSpace(strings.ToUpper(raw))
 	switch value {
 	case "ALL", "SIGNED_URL", "OBJECTKEY":
 		return value
@@ -378,22 +313,12 @@ func (s source) exportReturnSchema(key string) string {
 	}
 }
 
-func (s source) workerConnectionConflictPolicy(key string) WorkerConnectionConflictPolicy {
-	switch strings.TrimSpace(strings.ToUpper(s.get(key))) {
+func workerConnectionConflictPolicy(raw string) WorkerConnectionConflictPolicy {
+	switch strings.TrimSpace(strings.ToUpper(raw)) {
 	case string(WorkerConnectionConflictPolicyReject):
 		return WorkerConnectionConflictPolicyReject
 	default:
 		return WorkerConnectionConflictPolicyReplace
-	}
-}
-
-func (s source) logFormat(key string, defaultValue string) string {
-	value := strings.TrimSpace(strings.ToLower(s.get(key)))
-	switch value {
-	case "json", "text":
-		return value
-	default:
-		return defaultValue
 	}
 }
 
@@ -431,26 +356,26 @@ var mcpToolParamCatalog = []struct {
 // `[mcp_tool.python_exec] description = "..."` are supported as well.
 //
 // An explicitly empty string is distinguishable from an unset key.
-func (src source) mcpToolOverrides() map[string]MCPToolOverride {
+func mcpToolOverrides(src configsource.Source) map[string]MCPToolOverride {
 	result := make(map[string]MCPToolOverride)
 	for _, entry := range mcpToolParamCatalog {
 		toolEnv := toolNameToEnvSegment(entry.ToolName)
 		override := MCPToolOverride{}
-		if v, ok := src.lookup("CONSOLE_MCP_TOOL_" + toolEnv + "_NAME"); ok {
+		if v, ok := src.Lookup("CONSOLE_MCP_TOOL_" + toolEnv + "_NAME"); ok {
 			s := v
 			override.Name = &s
 		}
-		if v, ok := src.lookup("CONSOLE_MCP_TOOL_" + toolEnv + "_TITLE"); ok {
+		if v, ok := src.Lookup("CONSOLE_MCP_TOOL_" + toolEnv + "_TITLE"); ok {
 			s := v
 			override.Title = &s
 		}
-		if v, ok := src.lookup("CONSOLE_MCP_TOOL_" + toolEnv + "_DESCRIPTION"); ok {
+		if v, ok := src.Lookup("CONSOLE_MCP_TOOL_" + toolEnv + "_DESCRIPTION"); ok {
 			s := v
 			override.Description = &s
 		}
 		params := make(map[string]*string)
 		for _, param := range entry.Params {
-			if v, ok := src.lookup("CONSOLE_MCP_TOOL_" + toolEnv + "_PARAM_" + strings.ToUpper(param) + "_DESCRIPTION"); ok {
+			if v, ok := src.Lookup("CONSOLE_MCP_TOOL_" + toolEnv + "_PARAM_" + strings.ToUpper(param) + "_DESCRIPTION"); ok {
 				s := v
 				params[param] = &s
 			}

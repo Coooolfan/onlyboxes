@@ -582,7 +582,7 @@ func TestTerminalSessionExpiryDuringContainerCreationRemovesLateContainer(t *tes
 			t.Fatalf("%s unexpectedly succeeded after lease expiry", role)
 		} else {
 			var terminalErr *terminalExecError
-			if !errors.As(err, &terminalErr) || terminalErr.code != terminalExecCodeSessionNotFound {
+			if !errors.As(err, &terminalErr) || terminalErr.Code() != terminalExecCodeSessionNotFound {
 				t.Fatalf("%s expected session_not_found after late create, got %v", role, err)
 			}
 		}

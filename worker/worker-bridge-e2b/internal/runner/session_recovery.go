@@ -7,29 +7,15 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b"
-	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/logging"
 )
 
 var recoverTerminalSessionsFn = func(
 	_ context.Context,
 	candidates []*registryv1.TerminalSessionRecoveryCandidate,
 ) []*registryv1.TerminalSessionRecoveryResult {
-	return missingTerminalRecoveryResults(candidates)
-}
-
-func missingTerminalRecoveryResults(candidates []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult {
-	results := make([]*registryv1.TerminalSessionRecoveryResult, 0, len(candidates))
-	for _, candidate := range candidates {
-		if candidate == nil {
-			continue
-		}
-		results = append(results, &registryv1.TerminalSessionRecoveryResult{
-			SessionId: candidate.GetSessionId(),
-			Status:    registryv1.TerminalSessionRecoveryResult_MISSING,
-		})
-	}
-	return results
+	return workerbase.MissingRecoveryResults(candidates)
 }
 
 func (m *terminalSessionManager) Recover(
@@ -37,13 +23,13 @@ func (m *terminalSessionManager) Recover(
 	candidates []*registryv1.TerminalSessionRecoveryCandidate,
 ) []*registryv1.TerminalSessionRecoveryResult {
 	startedAt := time.Now()
-	recoveryBackend, ok := m.backend.(e2bRecoveryBackend)
-	if !ok {
-		return missingTerminalRecoveryResults(candidates)
+	if m.backend == nil {
+		return workerbase.MissingRecoveryResults(candidates)
 	}
 	results := make([]*registryv1.TerminalSessionRecoveryResult, 0, len(candidates))
 	discovered := 0
 	now := time.Now()
+	counts := map[registryv1.TerminalSessionRecoveryResult_Status]int{}
 	for _, candidate := range candidates {
 		if candidate == nil {
 			continue
@@ -53,16 +39,13 @@ func (m *terminalSessionManager) Recover(
 		status := registryv1.TerminalSessionRecoveryResult_INVALID
 		if sessionID != "" && candidate.GetLeaseExpiresUnixMs() > 0 && leaseExpiresAt.After(now) {
 			var found int
-			status, found = m.recoverOne(ctx, recoveryBackend, sessionID, leaseExpiresAt)
+			status, found = m.recoverOne(ctx, sessionID, leaseExpiresAt)
 			discovered += found
 		}
+		counts[status]++
 		results = append(results, &registryv1.TerminalSessionRecoveryResult{SessionId: sessionID, Status: status})
 	}
-	counts := map[registryv1.TerminalSessionRecoveryResult_Status]int{}
-	for _, result := range results {
-		counts[result.GetStatus()]++
-	}
-	logging.Infof(
+	workerbase.Infof(
 		"terminal recovery completed: executor_kind=e2b discovered=%d candidate=%d recovered=%d missing=%d invalid=%d orphan_cleaned=0 duration_ms=%d recovery_failures=%d",
 		discovered,
 		len(results),
@@ -77,7 +60,6 @@ func (m *terminalSessionManager) Recover(
 
 func (m *terminalSessionManager) recoverOne(
 	ctx context.Context,
-	backend e2bRecoveryBackend,
 	sessionID string,
 	leaseExpiresAt time.Time,
 ) (registryv1.TerminalSessionRecoveryResult_Status, int) {
@@ -95,7 +77,7 @@ func (m *terminalSessionManager) recoverOne(
 	}
 	m.mu.Unlock()
 
-	infos, err := backend.List(ctx, terminalSessionMetadata(sessionID))
+	infos, err := m.backend.List(ctx, terminalSessionMetadata(sessionID))
 	if err != nil {
 		return registryv1.TerminalSessionRecoveryResult_INVALID, 0
 	}
@@ -121,7 +103,7 @@ func (m *terminalSessionManager) recoverOne(
 		}
 		return registryv1.TerminalSessionRecoveryResult_INVALID, len(matches)
 	}
-	sandbox, err := backend.Connect(ctx, matches[0].ID, secondsUntil(leaseExpiresAt))
+	sandbox, err := m.backend.Connect(ctx, matches[0].ID, secondsUntil(leaseExpiresAt))
 	if errors.Is(err, e2b.ErrSandboxNotFound) {
 		return registryv1.TerminalSessionRecoveryResult_MISSING, 1
 	}

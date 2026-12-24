@@ -6,48 +6,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 const (
-	terminalResourceCapabilityName     = "terminalresource"
-	terminalResourceCapabilityDeclared = "terminalResource"
-	terminalResourceActionValidate     = "validate"
-	terminalResourceActionRead         = "read"
-	terminalResourceActionExport       = "export"
-	terminalResourceCodeFileNotFound   = "file_not_found"
-	terminalResourceCodePathIsDir      = "path_is_directory"
-	terminalResourceCodeFileTooLarge   = "file_too_large"
+	terminalResourceCapabilityName     = workerbase.CapTerminalResource
+	terminalResourceCapabilityDeclared = workerbase.CapTerminalResourceDeclared
+	terminalResourceActionValidate     = workerbase.ActionValidate
+	terminalResourceActionRead         = workerbase.ActionRead
+	terminalResourceActionExport       = workerbase.ActionExport
+	terminalResourceCodeFileNotFound   = workerbase.CodeFileNotFound
+	terminalResourceCodePathIsDir      = workerbase.CodePathIsDir
+	terminalResourceCodeFileTooLarge   = workerbase.CodeFileTooLarge
 )
 
-type terminalResourcePayload struct {
-	SessionID string            `json:"session_id"`
-	FilePath  string            `json:"file_path"`
-	Action    string            `json:"action,omitempty"`
-	SignedURL string            `json:"signed_url,omitempty"`
-	Headers   map[string]string `json:"headers,omitempty"`
-}
-
-type terminalResourceRequest struct {
-	SessionID string
-	FilePath  string
-	Action    string
-	SignedURL string
-	Headers   map[string]string
-}
-
-type terminalResourceRunResult struct {
-	SessionID string `json:"session_id"`
-	FilePath  string `json:"file_path"`
-	MIMEType  string `json:"mime_type"`
-	SizeBytes int64  `json:"size_bytes"`
-	Blob      []byte `json:"blob,omitempty"`
-}
+type terminalResourceRequest = workerbase.TerminalResourcePayload
+type terminalResourceRunResult = workerbase.TerminalResourceResult
 
 type terminalResourceProbeResult struct {
 	Error    string `json:"error,omitempty"`
@@ -56,8 +35,6 @@ type terminalResourceProbeResult struct {
 	Size     int64  `json:"size_bytes"`
 	Blob     string `json:"blob,omitempty"`
 }
-
-var httpPutFile = putFileToSignedURL
 
 const terminalResourceProbeScript = `
 import argparse
@@ -129,7 +106,7 @@ func (m *terminalSessionManager) ResolveResource(ctx context.Context, req termin
 		return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "session_id and file_path are required")
 	}
 
-	action := normalizeTerminalResourceAction(req.Action)
+	action := workerbase.NormalizeResourceAction(req.Action)
 	if action == "" {
 		return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "action must be validate, read, or export")
 	}
@@ -230,10 +207,9 @@ func probeTerminalResource(
 	}
 
 	if execResult.ExitCode != 0 {
-		if probe, ok := tryDecodeTerminalResourceProbeOutput(execResult.Stdout); ok {
+		if probe, err := decodeTerminalResourceProbeOutput(execResult.Stdout); err == nil {
 			if code := strings.TrimSpace(probe.Error); code != "" {
-				message := terminalResourceErrorMessage(code, probe.Message)
-				return terminalResourceProbeResult{}, newTerminalExecError(code, message)
+				return terminalResourceProbeResult{}, newTerminalExecError(code, workerbase.ResourceErrorMessage(code, probe.Message))
 			}
 		}
 		return terminalResourceProbeResult{}, fmt.Errorf(
@@ -247,8 +223,7 @@ func probeTerminalResource(
 		return terminalResourceProbeResult{}, fmt.Errorf("invalid terminalResource result: %w", err)
 	}
 	if code := strings.TrimSpace(probe.Error); code != "" {
-		message := terminalResourceErrorMessage(code, probe.Message)
-		return terminalResourceProbeResult{}, newTerminalExecError(code, message)
+		return terminalResourceProbeResult{}, newTerminalExecError(code, workerbase.ResourceErrorMessage(code, probe.Message))
 	}
 	return probe, nil
 }
@@ -278,50 +253,7 @@ func exportTerminalResource(ctx context.Context, containerName string, filePath 
 			dockerCommandFailureMessage("exit code", copyResult.ExitCode, copyResult.Stderr),
 		)
 	}
-	if err := putFileToSignedURL(ctx, signedURL, tempPath, headers); err != nil {
-		return err
-	}
-	return nil
-}
-
-func putFileToSignedURL(ctx context.Context, signedURL string, filePath string, headers map[string]string) error {
-	file, err := os.Open(filePath)
-	if err != nil {
-		return fmt.Errorf("open export file: %w", err)
-	}
-	defer file.Close()
-
-	stat, err := file.Stat()
-	if err != nil {
-		return fmt.Errorf("stat export file: %w", err)
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPut, signedURL, file)
-	if err != nil {
-		return fmt.Errorf("build upload request: %w", err)
-	}
-	request.ContentLength = stat.Size()
-	for key, value := range headers {
-		trimmedKey := strings.TrimSpace(key)
-		if trimmedKey == "" {
-			continue
-		}
-		request.Header.Set(trimmedKey, value)
-	}
-
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return fmt.Errorf("upload export file: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
-		message := strings.TrimSpace(string(body))
-		if message == "" {
-			message = response.Status
-		}
-		return fmt.Errorf("upload export file failed: %s", message)
-	}
-	return nil
+	return workerbase.PutFileToSignedURL(ctx, signedURL, tempPath, headers)
 }
 
 func buildTerminalResourceResult(sessionID string, filePath string, probe terminalResourceProbeResult) terminalResourceRunResult {
@@ -365,39 +297,16 @@ func terminalExecDockerCopyArgs(containerName string, filePath string, targetPat
 	}
 }
 
-func normalizeTerminalResourceAction(action string) string {
-	switch strings.TrimSpace(strings.ToLower(action)) {
-	case "":
-		return terminalResourceActionValidate
-	case terminalResourceActionValidate:
-		return terminalResourceActionValidate
-	case terminalResourceActionRead:
-		return terminalResourceActionRead
-	case terminalResourceActionExport:
-		return terminalResourceActionExport
-	default:
-		return ""
-	}
-}
-
 func decodeTerminalResourceProbeOutput(stdout string) (terminalResourceProbeResult, error) {
 	trimmed := strings.TrimSpace(stdout)
 	if trimmed == "" {
 		return terminalResourceProbeResult{}, errors.New("empty output")
 	}
-	decoded := terminalResourceProbeResult{}
+	var decoded terminalResourceProbeResult
 	if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
 		return terminalResourceProbeResult{}, err
 	}
 	return decoded, nil
-}
-
-func tryDecodeTerminalResourceProbeOutput(stdout string) (terminalResourceProbeResult, bool) {
-	decoded, err := decodeTerminalResourceProbeOutput(stdout)
-	if err != nil {
-		return terminalResourceProbeResult{}, false
-	}
-	return decoded, true
 }
 
 func terminalResourceDockerFailureMessage(prefix string, value int, stderr string, stdout string) string {
@@ -414,20 +323,4 @@ func terminalResourceDockerFailureMessage(prefix string, value int, stderr strin
 		trimmedStdout = trimmedStdout[:256] + "..."
 	}
 	return message + ", stdout=" + trimmedStdout
-}
-
-func terminalResourceErrorMessage(code string, fallback string) string {
-	if trimmed := strings.TrimSpace(fallback); trimmed != "" {
-		return trimmed
-	}
-	switch strings.TrimSpace(code) {
-	case terminalResourceCodeFileNotFound:
-		return "file not found"
-	case terminalResourceCodePathIsDir:
-		return "path is directory"
-	case terminalResourceCodeFileTooLarge:
-		return "file exceeds read limit"
-	default:
-		return "terminal resource operation failed"
-	}
 }

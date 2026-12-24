@@ -3,14 +3,13 @@ module github.com/onlyboxes/onlyboxes/console
 go 1.24.0
 
 require (
-	github.com/BurntSushi/toml v1.5.0
 	github.com/aws/aws-sdk-go-v2 v1.41.5
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.13
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.97.3
 	github.com/gin-gonic/gin v1.11.0
-	github.com/google/uuid v1.6.0
 	github.com/modelcontextprotocol/go-sdk v1.3.0
 	github.com/onlyboxes/onlyboxes/api v0.0.0
+	github.com/onlyboxes/onlyboxes/pkg/configsource v0.0.0
 	github.com/pressly/goose/v3 v3.24.3
 	golang.org/x/crypto v0.46.0
 	google.golang.org/grpc v1.79.1
@@ -19,6 +18,7 @@ require (
 )
 
 require (
+	github.com/BurntSushi/toml v1.5.0 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.8 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/configsources v1.4.21 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.7.21 // indirect
@@ -40,6 +40,7 @@ require (
 	github.com/goccy/go-json v0.10.2 // indirect
 	github.com/goccy/go-yaml v1.18.0 // indirect
 	github.com/google/jsonschema-go v0.4.2 // indirect
+	github.com/google/uuid v1.6.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect
 	github.com/leodido/go-urn v1.4.0 // indirect
@@ -73,4 +74,7 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 )
 
-replace github.com/onlyboxes/onlyboxes/api => ../api
+replace (
+	github.com/onlyboxes/onlyboxes/api => ../api
+	github.com/onlyboxes/onlyboxes/pkg/configsource => ../pkg/configsource
+)

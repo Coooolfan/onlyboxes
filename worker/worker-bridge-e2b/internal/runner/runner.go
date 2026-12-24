@@ -5,29 +5,22 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/config"
 	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b"
-	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/logging"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 const (
-	minHeartbeatInterval            = 1 * time.Second
-	initialReconnectDelay           = 1 * time.Second
-	maxReconnectDelay               = 15 * time.Second
-	maxProtocolInt32                = int64(1<<31 - 1)
-	echoCapabilityName              = "echo"
-	pythonExecCapabilityName        = "pythonexec"
-	pythonExecCapabilityDeclared    = "pythonExec"
+	echoCapabilityName              = workerbase.CapEcho
+	pythonExecCapabilityName        = workerbase.CapPythonExec
+	pythonExecCapabilityDeclared    = workerbase.CapPythonExecDeclared
 	terminalProxyCapabilityName     = "terminalproxy"
 	terminalProxyCapabilityDeclared = "terminalProxy"
 )
 
-var waitReconnect = waitReconnectDelay
-var applyJitter = jitterDuration
+var waitReconnect = workerbase.WaitReconnectDelay
+var applyJitter = workerbase.JitterDuration
 var runPythonExec = func(context.Context, string) (pythonExecRunResult, error) {
 	return pythonExecRunResult{}, errors.New("E2B python executor is unavailable")
 }
@@ -38,11 +31,8 @@ var runTerminalProxy = runTerminalProxyUnavailable
 var activeSessionCountFn = func() int32 { return 0 }
 
 func Run(ctx context.Context, cfg config.Config) error {
-	if strings.TrimSpace(cfg.WorkerID) == "" {
-		return errors.New("WORKER_ID is required")
-	}
-	if strings.TrimSpace(cfg.WorkerSecret) == "" {
-		return errors.New("WORKER_SECRET is required")
+	if err := workerbase.ValidateWorkerIdentity(cfg.BaseConfig); err != nil {
+		return err
 	}
 	if strings.TrimSpace(cfg.E2BAPIKey) == "" {
 		return errors.New("WORKER_E2B_API_KEY is required")
@@ -53,7 +43,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 	if strings.TrimSpace(cfg.E2BTerminalTemplate) == "" {
 		return errors.New("WORKER_E2B_TERMINAL_TEMPLATE is required")
 	}
-	if err := validateTerminalMaxActiveSessions(cfg.TerminalMaxActiveSessions); err != nil {
+	if err := workerbase.ValidateTerminalMaxActiveSessions(cfg.TerminalMaxActiveSessions); err != nil {
 		return err
 	}
 
@@ -82,11 +72,7 @@ func Run(ctx context.Context, cfg config.Config) error {
 		MaxActiveSessions:  cfg.TerminalMaxActiveSessions,
 		PreserveOnClose:    true,
 	})
-	pythonRunner := newPythonExecRunner(
-		backend,
-		cfg.E2BPythonTemplate,
-		cfg.E2BPythonTimeoutSec,
-	)
+	pythonRunner := newPythonExecRunner(backend, cfg.E2BPythonTemplate, cfg.E2BPythonTimeoutSec)
 	originalRunPythonExec := runPythonExec
 	runPythonExec = pythonRunner.Execute
 	originalRunTerminalExec := runTerminalExec
@@ -112,54 +98,18 @@ func Run(ctx context.Context, cfg config.Config) error {
 		terminalManager.Close()
 	}()
 
-	logging.Infof("pythonExec configured: backend=e2b template=%s", cfg.E2BPythonTemplate)
-	logging.Infof("terminalExec configured: backend=e2b template=%s", cfg.E2BTerminalTemplate)
-	logging.Infof(
+	workerbase.Infof("pythonExec configured: backend=e2b template=%s", cfg.E2BPythonTemplate)
+	workerbase.Infof("terminalExec configured: backend=e2b template=%s", cfg.E2BTerminalTemplate)
+	workerbase.Infof(
 		"terminalExec configured: lease_min_sec=%d lease_max_sec=%d lease_default_sec=%d output_limit_bytes=%d export_mode=%s session_max_inflight=%d max_active_sessions=%d",
-		terminalManager.leaseMinSec,
-		terminalManager.leaseMaxSec,
-		terminalManager.leaseDefaultSec,
+		terminalManager.lease.MinSec,
+		terminalManager.lease.MaxSec,
+		terminalManager.lease.DefaultSec,
 		terminalManager.outputLimitBytes,
 		terminalManager.exportMode,
 		terminalManager.sessionMaxInflight,
 		terminalManager.maxActiveSessions,
 	)
 
-	reconnectDelay := initialReconnectDelay
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		connected, err := runSessionWithStatus(ctx, cfg)
-		if err == nil {
-			return nil
-		}
-		if connected {
-			reconnectDelay = initialReconnectDelay
-		}
-
-		if errCtx := ctx.Err(); errCtx != nil {
-			return errCtx
-		}
-
-		if status.Code(err) == codes.FailedPrecondition {
-			logging.Warnf("registry session replaced for node_id=%s, reconnecting", cfg.WorkerID)
-			reconnectDelay = initialReconnectDelay
-		} else {
-			logging.Warnf("registry session interrupted: %v", err)
-		}
-
-		if err := waitReconnect(ctx, reconnectDelay); err != nil {
-			return err
-		}
-		reconnectDelay = nextReconnectDelay(reconnectDelay)
-	}
-}
-
-func validateTerminalMaxActiveSessions(maxActiveSessions int) error {
-	if maxActiveSessions < 0 || int64(maxActiveSessions) > maxProtocolInt32 {
-		return errors.New("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS must be between 0 and 2147483647")
-	}
-	return nil
+	return workerbase.RunReconnectLoop(ctx, cfg.BaseConfig, newSessionHooks(cfg))
 }

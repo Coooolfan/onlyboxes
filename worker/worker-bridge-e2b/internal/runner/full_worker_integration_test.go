@@ -166,7 +166,7 @@ func (s *liveAllCapabilityService) Connect(stream grpc.BidiStreamingServer[regis
 				return status.Error(codes.InvalidArgument, "invalid echo result")
 			}
 		case "live-python":
-			var decoded pythonExecResult
+			var decoded pythonExecRunResult
 			if json.Unmarshal(result.GetPayloadJson(), &decoded) != nil ||
 				strings.TrimSpace(decoded.Output) != "python-dispatch-live" ||
 				decoded.ExitCode != 0 {
@@ -188,7 +188,7 @@ func (s *liveAllCapabilityService) Connect(stream grpc.BidiStreamingServer[regis
 	if terminalSessionID == "" {
 		return status.Error(codes.InvalidArgument, "terminal session missing")
 	}
-	resourcePayload, _ := json.Marshal(terminalResourcePayload{
+	resourcePayload, _ := json.Marshal(terminalResourceRequest{
 		SessionID: terminalSessionID,
 		FilePath:  "/tmp/onlyboxes-dispatch-live.txt",
 		Action:    terminalResourceActionRead,

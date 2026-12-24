@@ -215,7 +215,10 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version: "1.24.x"
-          cache-dependency-path: console/go.sum
+          cache-dependency-path: |
+            api/go.sum
+            pkg/configsource/go.sum
+            console/go.sum
 
       - name: Build console binary
         run: |
@@ -314,8 +317,11 @@ jobs:
         with:
           go-version-file: worker/${{ matrix.worker }}/go.mod
           cache-dependency-path: |
-            worker/${{ matrix.worker }}/go.sum
+            api/go.sum
+            pkg/configsource/go.sum
+            pkg/workerbase/go.sum
             pkg/volume/go.sum
+            worker/${{ matrix.worker }}/go.sum
 
       - name: Build worker binary
         run: |

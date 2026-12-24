@@ -2,7 +2,6 @@ package grpcserver
 
 import (
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/api/uuidv4"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"google.golang.org/grpc/codes"
@@ -55,7 +55,7 @@ func (s *RegistryService) CreateProvisionedWorkerForOwner(
 		return "", "", ErrInvalidWorkerType
 	}
 	for attempt := 0; attempt < maxProvisioningCreateAttempts; attempt++ {
-		workerID, err := generateUUIDv4()
+		workerID, err := uuidv4.New()
 		if err != nil {
 			return "", "", fmt.Errorf("generate worker_id: %w", err)
 		}
@@ -224,24 +224,6 @@ func (s *RegistryService) disconnectWorker(nodeID string, reason string) {
 	if session != nil {
 		session.close(status.Error(codes.PermissionDenied, reason))
 	}
-}
-
-func generateUUIDv4() (string, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	// RFC 4122 variant and version bits.
-	raw[6] = (raw[6] & 0x0f) | 0x40
-	raw[8] = (raw[8] & 0x3f) | 0x80
-	return fmt.Sprintf(
-		"%08x-%04x-%04x-%04x-%012x",
-		binary.BigEndian.Uint32(raw[0:4]),
-		binary.BigEndian.Uint16(raw[4:6]),
-		binary.BigEndian.Uint16(raw[6:8]),
-		binary.BigEndian.Uint16(raw[8:10]),
-		raw[10:16],
-	), nil
 }
 
 func generateSecretHex(length int) (string, error) {

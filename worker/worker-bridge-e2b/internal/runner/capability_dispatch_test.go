@@ -84,7 +84,7 @@ func TestAllCapabilityDispatchersEncodeResults(t *testing.T) {
 			capability: "pythonExec",
 			payload:    `{"code":"print(1)"}`,
 			assert: func(t *testing.T, payload []byte) {
-				var result pythonExecResult
+				var result pythonExecRunResult
 				if json.Unmarshal(payload, &result) != nil || result.Output != "1\n" || result.ExitCode != 0 {
 					t.Fatalf("unexpected Python result %s", payload)
 				}

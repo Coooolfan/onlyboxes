@@ -12,6 +12,7 @@ import (
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/api/proxytoken"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/config"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -25,7 +26,7 @@ func TestTerminalRecoveryTimesOutBeforeWorkerBecomesReady(t *testing.T) {
 		<-ctx.Done()
 		return nil
 	}
-	_, err := recoverTerminalSessionsWithTimeout(context.Background(), 10*time.Millisecond, nil)
+	_, err := workerbase.RecoverTerminalSessionsWithTimeout(context.Background(), 10*time.Millisecond, nil, recoverTerminalSessionsFn)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected recovery deadline, got %v", err)
 	}
@@ -54,7 +55,7 @@ func TestConsoleSessionContract(t *testing.T) {
 	cfg.TerminalMaxActiveSessions = 9
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	connected, err := runSessionWithStatus(ctx, cfg)
+	connected, err := workerbase.RunSession(ctx, cfg.BaseConfig, newSessionHooks(cfg))
 	if !connected {
 		t.Fatal("expected the session handshake to complete")
 	}
@@ -99,10 +100,10 @@ func TestBuildHelloAdvertisesE2BDirectProxy(t *testing.T) {
 }
 
 func TestValidateTerminalMaxActiveSessionsRejectsProtocolOverflow(t *testing.T) {
-	if err := validateTerminalMaxActiveSessions(int(maxProtocolInt32)); err != nil {
+	if err := workerbase.ValidateTerminalMaxActiveSessions(int(workerbase.MaxProtocolInt32)); err != nil {
 		t.Fatalf("expected max protocol value to be valid: %v", err)
 	}
-	if err := validateTerminalMaxActiveSessions(int(maxProtocolInt32 + 1)); err == nil {
+	if err := workerbase.ValidateTerminalMaxActiveSessions(int(workerbase.MaxProtocolInt32 + 1)); err == nil {
 		t.Fatal("expected protocol overflow to be rejected")
 	}
 }
@@ -112,7 +113,7 @@ func TestRunRejectsTerminalCapacityOutsideProtocolRange(t *testing.T) {
 	cfg.E2BAPIKey = "api-key"
 	cfg.E2BPythonTemplate = "python-template"
 	cfg.E2BTerminalTemplate = "terminal-template"
-	cfg.TerminalMaxActiveSessions = int(maxProtocolInt32 + 1)
+	cfg.TerminalMaxActiveSessions = int(workerbase.MaxProtocolInt32 + 1)
 
 	err := Run(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "WORKER_TERMINAL_MAX_ACTIVE_SESSIONS") {
@@ -140,7 +141,7 @@ func TestHeartbeatToleratesOneMissAndFailsAfterTwo(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- heartbeatLoop(ctx, outbound, acks, sessionErrors, cfg, "session-1", 5*time.Millisecond)
+		done <- workerbase.HeartbeatLoop(ctx, outbound, acks, sessionErrors, cfg.WorkerID, "session-1", cfg.CallTimeout, cfg.HeartbeatJitter, 5*time.Millisecond, activeSessionCountFn, applyJitter)
 	}()
 	<-outbound // First heartbeat times out.
 	second := <-outbound
@@ -154,7 +155,7 @@ func TestHeartbeatToleratesOneMissAndFailsAfterTwo(t *testing.T) {
 	}
 
 	outbound = make(chan *registryv1.ConnectRequest, 8)
-	err := heartbeatLoop(context.Background(), outbound, make(chan *registryv1.HeartbeatAck), make(chan error), cfg, "session-2", 5*time.Millisecond)
+	err := workerbase.HeartbeatLoop(context.Background(), outbound, make(chan *registryv1.HeartbeatAck), make(chan error), cfg.WorkerID, "session-2", cfg.CallTimeout, cfg.HeartbeatJitter, 5*time.Millisecond, activeSessionCountFn, applyJitter)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected failure after two missed acks, got %v", err)
 	}
@@ -211,19 +212,23 @@ func TestConsoleSessionDispatchesAllCapabilities(t *testing.T) {
 
 func consoleTestConfig() config.Config {
 	return config.Config{
-		ConsoleGRPCTarget:           "127.0.0.1:1",
-		ConsoleTLS:                  false,
-		WorkerID:                    "worker-e2b-1",
-		WorkerSecret:                "worker-secret",
-		HeartbeatInterval:           10 * time.Millisecond,
-		HeartbeatJitter:             0,
-		CallTimeout:                 time.Second,
-		NodeName:                    "e2b-test",
-		ExecutorKind:                "e2b",
-		EchoMaxInflight:             4,
-		PythonExecMaxInflight:       4,
-		TerminalExecMaxInflight:     4,
-		TerminalResourceMaxInflight: 4,
+		BaseConfig: workerbase.BaseConfig{
+			ConsoleGRPCTarget: "127.0.0.1:1",
+			ConsoleTLS:        false,
+			WorkerID:          "worker-e2b-1",
+			WorkerSecret:      "worker-secret",
+			HeartbeatInterval: 10 * time.Millisecond,
+			HeartbeatJitter:   0,
+			CallTimeout:       time.Second,
+			NodeName:          "e2b-test",
+			ExecutorKind:      "e2b",
+		},
+		TerminalConfig: workerbase.TerminalConfig{
+			EchoMaxInflight:             4,
+			PythonExecMaxInflight:       4,
+			TerminalExecMaxInflight:     4,
+			TerminalResourceMaxInflight: 4,
+		},
 	}
 }
 

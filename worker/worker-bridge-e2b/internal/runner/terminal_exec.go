@@ -2,34 +2,30 @@ package runner
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/onlyboxes/onlyboxes/api/uuidv4"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b"
-	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/logging"
 )
 
 const (
-	terminalExecCapabilityName           = "terminalexec"
-	terminalExecCapabilityDeclared       = "terminalExec"
-	terminalLeaseRenewCapabilityName     = "terminalleaserenew"
-	terminalLeaseRenewCapabilityDeclared = "terminalLeaseRenew"
+	terminalExecCapabilityName           = workerbase.CapTerminalExec
+	terminalExecCapabilityDeclared       = workerbase.CapTerminalExecDeclared
+	terminalLeaseRenewCapabilityName     = workerbase.CapTerminalLeaseRenew
+	terminalLeaseRenewCapabilityDeclared = workerbase.CapTerminalLeaseRenewDeclared
 	terminalExecJanitorInterval          = 5 * time.Second
 	terminalExecCleanupTimeout           = 10 * time.Second
 	terminalExecNoSessionMessage         = "session not found"
 	terminalExecBusyMessage              = "session is busy"
 	terminalExecCapacityMessage          = "terminal session capacity exceeded"
 	terminalExecNotReadyMessage          = "terminal executor is unavailable"
-	defaultTerminalLeaseMinSec           = 60
-	defaultTerminalLeaseMaxSec           = 1800
 	defaultTerminalLeaseSec              = 300
-	defaultTerminalOutputLimitBytes      = 1024 * 1024
+	defaultTerminalOutputLimitBytes      = workerbase.DefaultTerminalOutputLimitBytes
 	defaultTerminalSessionMaxInflight    = 128
 	terminalSessionWorkerMetadataKey     = "onlyboxes.worker"
 	terminalSessionWorkerMetadata        = "worker-bridge-e2b"
@@ -39,74 +35,31 @@ const (
 )
 
 const (
-	terminalExecCodeSessionNotFound         = "session_not_found"
-	terminalExecCodeSessionBusy             = "session_busy"
-	terminalExecCodeSessionCapacityExceeded = "session_capacity_exceeded"
-	terminalExecCodeInvalidPayload          = "invalid_payload"
+	terminalExecCodeSessionNotFound         = workerbase.CodeSessionNotFound
+	terminalExecCodeSessionBusy             = workerbase.CodeSessionBusy
+	terminalExecCodeSessionCapacityExceeded = workerbase.CodeSessionCapacityExceeded
+	terminalExecCodeInvalidPayload          = workerbase.CodeInvalidPayload
 )
 
-type terminalExecPayload struct {
+type terminalExecRequest struct {
 	Command         string `json:"command"`
 	SessionID       string `json:"session_id,omitempty"`
 	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
 	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 }
 
-type terminalExecRequest struct {
-	Command         string
-	SessionID       string
-	CreateIfMissing bool
-	LeaseTTLSec     *int
-}
-
-type terminalExecRunResult struct {
-	SessionID          string `json:"session_id"`
-	Created            bool   `json:"created"`
-	Stdout             string `json:"stdout"`
-	Stderr             string `json:"stderr"`
-	ExitCode           int    `json:"exit_code"`
-	StdoutTruncated    bool   `json:"stdout_truncated"`
-	StderrTruncated    bool   `json:"stderr_truncated"`
-	LeaseExpiresUnixMS int64  `json:"lease_expires_unix_ms"`
-}
-
-type terminalLeaseRenewPayload struct {
-	SessionID   string `json:"session_id"`
-	LeaseTTLSec int    `json:"lease_ttl_sec"`
-}
-
-type terminalLeaseRenewResult struct {
-	SessionID          string `json:"session_id"`
-	LeaseExpiresUnixMS int64  `json:"lease_expires_unix_ms"`
-}
+type terminalExecRunResult = workerbase.TerminalExecResult
+type terminalLeaseRenewPayload = workerbase.TerminalLeaseRenewPayload
+type terminalLeaseRenewResult = workerbase.TerminalLeaseRenewResult
 
 type terminalProxyRunResult struct {
 	URL          string `json:"url"`
 	TrafficToken string `json:"traffic_token,omitempty"`
 }
 
-type terminalExecError struct {
-	code    string
-	message string
-}
+type terminalExecError = workerbase.CodedError
 
-func (e *terminalExecError) Error() string {
-	if e == nil {
-		return "terminal execution failed"
-	}
-	return e.message
-}
-
-func (e *terminalExecError) Code() string {
-	if e == nil {
-		return ""
-	}
-	return e.code
-}
-
-func newTerminalExecError(code, message string) *terminalExecError {
-	return &terminalExecError{code: strings.TrimSpace(code), message: strings.TrimSpace(message)}
-}
+var newTerminalExecError = workerbase.NewCodedError
 
 type terminalSession struct {
 	sessionID               string
@@ -148,9 +101,7 @@ type terminalSessionManager struct {
 
 	backend                   e2bBackend
 	template                  string
-	leaseMinSec               int
-	leaseMaxSec               int
-	leaseDefaultSec           int
+	lease                     workerbase.LeasePolicy
 	outputLimitBytes          int
 	exportMaxBytes            int
 	exportMode                string
@@ -166,22 +117,6 @@ type terminalSessionManager struct {
 }
 
 func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessionManager {
-	leaseMin := cfg.LeaseMinSec
-	if leaseMin <= 0 {
-		leaseMin = defaultTerminalLeaseMinSec
-	}
-	leaseMax := cfg.LeaseMaxSec
-	if leaseMax <= 0 {
-		leaseMax = defaultTerminalLeaseMaxSec
-	}
-	if leaseMax < leaseMin {
-		leaseMax = leaseMin
-	}
-	leaseDefault := cfg.LeaseDefaultSec
-	if leaseDefault <= 0 {
-		leaseDefault = defaultTerminalLeaseSec
-	}
-	leaseDefault = clampTerminalValue(leaseDefault, leaseMin, leaseMax)
 	outputLimit := cfg.OutputLimitBytes
 	if outputLimit <= 0 {
 		outputLimit = defaultTerminalOutputLimitBytes
@@ -190,10 +125,7 @@ func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessio
 	if maxInflight <= 0 {
 		maxInflight = defaultTerminalSessionMaxInflight
 	}
-	maxActiveSessions := cfg.MaxActiveSessions
-	if maxActiveSessions < 0 {
-		maxActiveSessions = 0
-	}
+	maxActiveSessions := max(cfg.MaxActiveSessions, 0)
 	janitorInterval := cfg.JanitorInterval
 	if janitorInterval <= 0 {
 		janitorInterval = terminalExecJanitorInterval
@@ -202,9 +134,7 @@ func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessio
 		sessions:           map[string]*terminalSession{},
 		backend:            cfg.Backend,
 		template:           strings.TrimSpace(cfg.Template),
-		leaseMinSec:        leaseMin,
-		leaseMaxSec:        leaseMax,
-		leaseDefaultSec:    leaseDefault,
+		lease:              workerbase.NewLeasePolicy(cfg.LeaseMinSec, cfg.LeaseMaxSec, cfg.LeaseDefaultSec, defaultTerminalLeaseSec),
 		outputLimitBytes:   outputLimit,
 		exportMaxBytes:     cfg.ExportMaxBytes,
 		exportMode:         normalizeTerminalExportMode(cfg.ExportMode),
@@ -217,16 +147,6 @@ func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessio
 	}
 	go manager.janitorLoop()
 	return manager
-}
-
-func clampTerminalValue(value, minValue, maxValue int) int {
-	if value < minValue {
-		return minValue
-	}
-	if value > maxValue {
-		return maxValue
-	}
-	return value
 }
 
 func (m *terminalSessionManager) ActiveSessionCount() int32 {
@@ -272,7 +192,7 @@ func (m *terminalSessionManager) Execute(ctx context.Context, req terminalExecRe
 	if command == "" {
 		return terminalExecRunResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "command is required")
 	}
-	leaseDuration, err := m.resolveLeaseDuration(req.LeaseTTLSec)
+	leaseDuration, err := m.lease.Resolve(req.LeaseTTLSec)
 	if err != nil {
 		return terminalExecRunResult{}, err
 	}
@@ -284,29 +204,11 @@ func (m *terminalSessionManager) Execute(ctx context.Context, req terminalExecRe
 		return terminalExecRunResult{}, err
 	}
 	if err := m.syncSandboxTimeout(ctx, session); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			m.releaseAndDestroySession(session.sessionID)
-			return terminalExecRunResult{}, err
-		}
-		if errors.Is(err, e2b.ErrSandboxNotFound) {
-			m.releaseAndDestroySession(session.sessionID)
-			return terminalExecRunResult{}, newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
-		}
-		m.releaseSession(session.sessionID)
-		return terminalExecRunResult{}, fmt.Errorf("extend E2B sandbox timeout: %w", err)
+		return terminalExecRunResult{}, m.handleSessionOpError(session.sessionID, err, "extend E2B sandbox timeout")
 	}
 	result, err := m.backend.Run(ctx, session.sandbox, command, m.outputLimitBytes)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			m.releaseAndDestroySession(session.sessionID)
-			return terminalExecRunResult{}, err
-		}
-		if errors.Is(err, e2b.ErrSandboxNotFound) {
-			m.releaseAndDestroySession(session.sessionID)
-			return terminalExecRunResult{}, newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
-		}
-		m.releaseSession(session.sessionID)
-		return terminalExecRunResult{}, err
+		return terminalExecRunResult{}, m.handleSessionOpError(session.sessionID, err, "")
 	}
 	leaseExpires, ok := m.releaseSession(session.sessionID)
 	if !ok {
@@ -332,7 +234,7 @@ func (m *terminalSessionManager) RenewLease(ctx context.Context, req terminalLea
 	if sessionID == "" {
 		return terminalLeaseRenewResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "session_id is required")
 	}
-	leaseDuration, err := m.resolveLeaseDuration(&req.LeaseTTLSec)
+	leaseDuration, err := m.lease.Resolve(&req.LeaseTTLSec)
 	if err != nil {
 		return terminalLeaseRenewResult{}, err
 	}
@@ -370,18 +272,20 @@ func (m *terminalSessionManager) RenewLease(ctx context.Context, req terminalLea
 	return terminalLeaseRenewResult{SessionID: sessionID, LeaseExpiresUnixMS: expiresAt.UnixMilli()}, nil
 }
 
-func (m *terminalSessionManager) resolveLeaseDuration(value *int) (time.Duration, error) {
-	seconds := m.leaseDefaultSec
-	if value != nil {
-		seconds = *value
+func (m *terminalSessionManager) handleSessionOpError(sessionID string, err error, wrapPrefix string) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		m.releaseAndDestroySession(sessionID)
+		return err
 	}
-	if seconds < m.leaseMinSec || seconds > m.leaseMaxSec {
-		return 0, newTerminalExecError(
-			terminalExecCodeInvalidPayload,
-			fmt.Sprintf("lease_ttl_sec must be between %d and %d", m.leaseMinSec, m.leaseMaxSec),
-		)
+	if errors.Is(err, e2b.ErrSandboxNotFound) {
+		m.releaseAndDestroySession(sessionID)
+		return newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
 	}
-	return time.Duration(seconds) * time.Second, nil
+	m.releaseSession(sessionID)
+	if wrapPrefix != "" {
+		return fmt.Errorf("%s: %w", wrapPrefix, err)
+	}
+	return err
 }
 
 type retiredTerminalSession struct {
@@ -396,7 +300,7 @@ func (m *terminalSessionManager) claimSession(sessionID string, leaseTarget time
 		return nil, false, newTerminalExecError("execution_failed", terminalExecNotReadyMessage)
 	}
 	if sessionID == "" {
-		session, err := m.newSessionLocked(uuid.NewString(), leaseTarget)
+		session, err := m.newSessionLocked(uuidv4.NewString(), leaseTarget)
 		m.mu.Unlock()
 		return session, true, err
 	}
@@ -497,13 +401,7 @@ func (m *terminalSessionManager) awaitSessionReady(ctx context.Context, session 
 		leaseExpiresAt := session.desiredLeaseExpiresAt
 		m.mu.Unlock()
 		timeout := secondsUntil(leaseExpiresAt)
-		var sandbox *e2b.Sandbox
-		var err error
-		if recoveryBackend, ok := m.backend.(e2bRecoveryBackend); ok {
-			sandbox, err = recoveryBackend.CreateWithMetadata(ctx, m.template, timeout, terminalSessionMetadata(session.sessionID))
-		} else {
-			sandbox, err = m.backend.Create(ctx, m.template, timeout)
-		}
+		sandbox, err := m.backend.CreateWithMetadata(ctx, m.template, timeout, terminalSessionMetadata(session.sessionID))
 		m.mu.Lock()
 		session.sandbox = sandbox
 		session.initErr = err
@@ -594,11 +492,22 @@ func (m *terminalSessionManager) cleanupRetiredSession(session retiredTerminalSe
 }
 
 func (m *terminalSessionManager) releaseSession(sessionID string) (time.Time, bool) {
+	return m.releaseSessionInner(sessionID, false)
+}
+
+func (m *terminalSessionManager) releaseAndDestroySession(sessionID string) {
+	_, _ = m.releaseSessionInner(sessionID, true)
+}
+
+func (m *terminalSessionManager) releaseSessionInner(sessionID string, destroy bool) (time.Time, bool) {
 	m.mu.Lock()
 	session, ok := m.sessions[sessionID]
 	if !ok || session == nil {
 		m.mu.Unlock()
 		return time.Time{}, false
+	}
+	if destroy {
+		session.destroying = true
 	}
 	if session.inflight > 0 {
 		session.inflight--
@@ -618,32 +527,6 @@ func (m *terminalSessionManager) releaseSession(sessionID string) (time.Time, bo
 		m.cleanupTrackedRetiredSession(*retired)
 	}
 	return expires, true
-}
-
-func (m *terminalSessionManager) releaseAndDestroySession(sessionID string) {
-	m.mu.Lock()
-	session, ok := m.sessions[sessionID]
-	if !ok || session == nil {
-		m.mu.Unlock()
-		return
-	}
-	session.destroying = true
-	if session.inflight > 0 {
-		session.inflight--
-	}
-	var retired *retiredTerminalSession
-	if session.inflight == 0 {
-		delete(m.sessions, sessionID)
-		m.cleanupWG.Add(1)
-		retired = &retiredTerminalSession{
-			sandbox:          session.sandbox,
-			capacityReserved: session.capacityReserved,
-		}
-	}
-	m.mu.Unlock()
-	if retired != nil {
-		m.cleanupTrackedRetiredSession(*retired)
-	}
 }
 
 func (m *terminalSessionManager) janitorLoop() {
@@ -720,8 +603,7 @@ func (m *terminalSessionManager) Close() {
 }
 
 func terminalSessionIDHash(sessionID string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSpace(sessionID)))
-	return hex.EncodeToString(sum[:])
+	return workerbase.SessionIDHash(sessionID)
 }
 
 func terminalSessionMetadata(sessionID string) map[string]string {
@@ -739,6 +621,6 @@ func (m *terminalSessionManager) killSandbox(sandbox *e2b.Sandbox) {
 	ctx, cancel := context.WithTimeout(context.Background(), terminalExecCleanupTimeout)
 	defer cancel()
 	if err := m.backend.Kill(ctx, sandbox.ID); err != nil {
-		logging.Warnf("terminalExec cleanup failed: sandbox_id=%s err=%v", sandbox.ID, err)
+		workerbase.Warnf("terminalExec cleanup failed: sandbox_id=%s err=%v", sandbox.ID, err)
 	}
 }
