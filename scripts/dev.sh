@@ -161,7 +161,8 @@ descendant_pids() {
 snapshot_pids() {
     local pane_pid
     pane_pid="$(tmux list-panes -t "$SESSION:$1" -F '#{pane_pid}' 2>/dev/null | head -n 1 || true)"
-    [ -n "$pane_pid" ] && descendant_pids "$pane_pid"
+    [ -n "$pane_pid" ] || return 0
+    descendant_pids "$pane_pid"
 }
 
 reclaim_ports() {
@@ -391,7 +392,7 @@ render_nginx_config() {
     [ -n "$token" ] || die "scripts/dev.env 缺少 CONSOLE_PROXY_INTERNAL_AUTH_TOKEN"
     mkdir -p "$LOG_DIR"
     case "$domain" in *[!A-Za-z0-9.-]*) die "公共预览域名包含不支持的字符：$domain" ;; esac
-    case "$token" in *$'\n'* | *'"'* | *'#'* | *'&'*) die "CONSOLE_PROXY_INTERNAL_AUTH_TOKEN 包含不支持的字符" ;; esac
+    case "$token" in *$'\n'* | *'"'* | *'#'* | *'&'* | *'\'*) die "CONSOLE_PROXY_INTERNAL_AUTH_TOKEN 包含不支持的字符" ;; esac
     domain_regex="$(printf '%s' "$domain" | sed 's/\./\\\\./g')"
     http_port="$(configured_port CONSOLE_HTTP_ADDR 8089)"
     {

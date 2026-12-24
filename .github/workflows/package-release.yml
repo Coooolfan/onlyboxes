@@ -214,7 +214,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.24.x"
+          go-version-file: console/go.mod
           cache-dependency-path: |
             api/go.sum
             pkg/configsource/go.sum

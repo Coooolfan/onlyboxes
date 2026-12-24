@@ -75,6 +75,9 @@ jobs:
             website:
               - '.github/workflows/ci.yml'
               - 'website/**'
+              - 'static/**'
+              - 'scripts/install.py'
+              - 'scripts/install.sh'
 
   console:
     name: Check console
@@ -132,6 +135,7 @@ jobs:
         with:
           go-version-file: worker/worker-docker/go.mod
           cache-dependency-path: |
+            api/go.sum
             pkg/configsource/go.sum
             pkg/workerbase/go.sum
             pkg/volume/go.sum
@@ -172,6 +176,7 @@ jobs:
         with:
           go-version-file: worker/worker-sys/go.mod
           cache-dependency-path: |
+            api/go.sum
             pkg/configsource/go.sum
             pkg/workerbase/go.sum
             worker/worker-sys/go.sum
@@ -206,7 +211,9 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: pkg/volume/go.mod
-          cache-dependency-path: pkg/volume/go.sum
+          cache-dependency-path: |
+            api/go.sum
+            pkg/volume/go.sum
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -244,6 +251,7 @@ jobs:
         with:
           go-version-file: worker/worker-bridge-e2b/go.mod
           cache-dependency-path: |
+            api/go.sum
             pkg/configsource/go.sum
             pkg/workerbase/go.sum
             worker/worker-bridge-e2b/go.sum

@@ -7,7 +7,10 @@ RUN set -eux; \
     if [ "${USE_CN_MIRROR}" = "true" ]; then \
       apt-get update; \
       apt-get install -y --no-install-recommends ca-certificates; \
-      sed -i -E "s#https?://(archive|security)\\.ubuntu\\.com/ubuntu/?#https://mirrors.tuna.tsinghua.edu.cn/ubuntu/#g" /etc/apt/sources.list.d/ubuntu.sources; \
+      sed -i -E \
+        -e "s#https?://(archive|security)\\.ubuntu\\.com/ubuntu/?#https://mirrors.tuna.tsinghua.edu.cn/ubuntu/#g" \
+        -e "s#https?://ports\\.ubuntu\\.com/ubuntu-ports/?#https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/#g" \
+        /etc/apt/sources.list.d/ubuntu.sources; \
     fi; \
     apt-get update; \
     apt-get install -y --no-install-recommends \

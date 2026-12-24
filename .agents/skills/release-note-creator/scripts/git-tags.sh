@@ -42,7 +42,7 @@ build_sort_key() {
   local tag="$1" stage_rank=3 prerelease_num=0 created_at
 
   if [[ "$tag" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-(alpha|beta|rc)-([0-9]+))?$ ]]; then
-    case "${BASH_REMATCH[5]}" in
+    case "${BASH_REMATCH[5]:-}" in
       rc) stage_rank=2; prerelease_num="${BASH_REMATCH[6]}" ;;
       beta) stage_rank=1; prerelease_num="${BASH_REMATCH[6]}" ;;
       alpha) stage_rank=0; prerelease_num="${BASH_REMATCH[6]}" ;;
