@@ -26,6 +26,7 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 struct RouteClaims {
     worker_id: String,
     session_id: String,
@@ -308,21 +309,12 @@ async fn write_error(stream: &mut TcpStream, status: u16, message: &str) -> io::
 mod tests {
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use serde::Serialize;
-
-    #[derive(Serialize)]
-    struct TestClaims<'a> {
-        worker_id: &'a str,
-        session_id: &'a str,
-        port: u16,
-        exp: i64,
-    }
 
     fn signed_token(key: &[u8], expires_at: i64) -> String {
         let payload = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&TestClaims {
-                worker_id: "worker-a",
-                session_id: "obx:owner:session",
+            serde_json::to_vec(&RouteClaims {
+                worker_id: "worker-a".to_owned(),
+                session_id: "obx:owner:session".to_owned(),
                 port: 8080,
                 exp: expires_at,
             })

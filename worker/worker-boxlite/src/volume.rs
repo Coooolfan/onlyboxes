@@ -52,18 +52,10 @@ pub(crate) enum VolumeError {
     NoNbdDevice,
     #[error("{0}")]
     Message(String),
-}
-
-impl From<std::io::Error> for VolumeError {
-    fn from(err: std::io::Error) -> Self {
-        Self::Message(err.to_string())
-    }
-}
-
-impl From<serde_json::Error> for VolumeError {
-    fn from(err: serde_json::Error) -> Self {
-        Self::Message(err.to_string())
-    }
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
 }
 
 pub(crate) fn is_valid_key(key: &str) -> bool {

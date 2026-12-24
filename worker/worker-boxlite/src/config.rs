@@ -6,7 +6,7 @@ use crate::config_source::Source;
 const DEFAULT_CONSOLE_TARGET: &str = "127.0.0.1:50051";
 const DEFAULT_HEARTBEAT_INTERVAL_SEC: u64 = 5;
 const DEFAULT_HEARTBEAT_JITTER_PCT: u8 = 20;
-const DEFAULT_EXECUTOR_KIND: &str = "boxlite";
+pub(crate) const EXECUTOR_KIND: &str = "boxlite";
 const DEFAULT_PYTHON_EXEC_IMAGE: &str = "ghcr.io/astral-sh/uv:python3.12-bookworm-slim";
 const DEFAULT_PYTHON_EXEC_MEMORY_MIB: u32 = 256;
 const DEFAULT_PYTHON_EXEC_CPUS: u32 = 1;
@@ -45,7 +45,6 @@ pub struct Config {
     pub heartbeat_jitter_pct: u8,
     pub call_timeout: Duration,
     pub node_name: String,
-    pub executor_kind: String,
     pub labels: BTreeMap<String, String>,
     pub boxlite_home: String,
     pub persistent_volume_enabled: bool,
@@ -85,36 +84,33 @@ impl Config {
     pub fn load() -> Self {
         let src = Source::load();
 
-        let heartbeat_interval_sec = src.positive_u64(
+        let heartbeat_interval_sec = src.positive(
             "WORKER_HEARTBEAT_INTERVAL_SEC",
             DEFAULT_HEARTBEAT_INTERVAL_SEC,
         );
         let heartbeat_jitter_pct =
             src.percent_u8("WORKER_HEARTBEAT_JITTER_PCT", DEFAULT_HEARTBEAT_JITTER_PCT);
-        let call_timeout_sec = src.positive_u64(
+        let call_timeout_sec = src.positive(
             "WORKER_CALL_TIMEOUT_SEC",
             default_call_timeout_sec(heartbeat_interval_sec),
         );
 
-        let terminal_lease_min_sec = src.positive_u32(
+        let terminal_lease_min_sec = src.positive(
             "WORKER_TERMINAL_LEASE_MIN_SEC",
             DEFAULT_TERMINAL_LEASE_MIN_SEC,
         );
-        let mut terminal_lease_max_sec = src.positive_u32(
-            "WORKER_TERMINAL_LEASE_MAX_SEC",
-            DEFAULT_TERMINAL_LEASE_MAX_SEC,
-        );
-        if terminal_lease_max_sec < terminal_lease_min_sec {
-            terminal_lease_max_sec = terminal_lease_min_sec;
-        }
-        let terminal_lease_default_sec = clamp_u32(
-            src.positive_u32(
+        let terminal_lease_max_sec = src
+            .positive(
+                "WORKER_TERMINAL_LEASE_MAX_SEC",
+                DEFAULT_TERMINAL_LEASE_MAX_SEC,
+            )
+            .max(terminal_lease_min_sec);
+        let terminal_lease_default_sec = src
+            .positive(
                 "WORKER_TERMINAL_LEASE_DEFAULT_SEC",
                 DEFAULT_TERMINAL_LEASE_DEFAULT_SEC,
-            ),
-            terminal_lease_min_sec,
-            terminal_lease_max_sec,
-        );
+            )
+            .clamp(terminal_lease_min_sec, terminal_lease_max_sec);
 
         Self {
             config_file: src.path().map(str::to_owned),
@@ -127,7 +123,6 @@ impl Config {
             heartbeat_jitter_pct,
             call_timeout: Duration::from_secs(call_timeout_sec),
             node_name: src.get("WORKER_NODE_NAME"),
-            executor_kind: DEFAULT_EXECUTOR_KIND.to_owned(),
             labels: parse_labels(&src.get("WORKER_LABELS")),
             persistent_volume_enabled: src.bool_value("WORKER_PERSISTENT_VOLUME_ENABLED", false),
             boxlite_home: src.get("WORKER_BOXLITE_HOME"),
@@ -135,16 +130,16 @@ impl Config {
                 "WORKER_PYTHON_EXEC_BOXLITE_IMAGE",
                 DEFAULT_PYTHON_EXEC_IMAGE,
             ),
-            python_exec_memory_mib: src.positive_u32(
+            python_exec_memory_mib: src.positive(
                 "WORKER_PYTHON_EXEC_MEMORY_MIB",
                 DEFAULT_PYTHON_EXEC_MEMORY_MIB,
             ),
-            python_exec_cpus: src.positive_u32("WORKER_PYTHON_EXEC_CPUS", DEFAULT_PYTHON_EXEC_CPUS),
-            python_exec_max_processes: src.positive_u32(
+            python_exec_cpus: src.positive("WORKER_PYTHON_EXEC_CPUS", DEFAULT_PYTHON_EXEC_CPUS),
+            python_exec_max_processes: src.positive(
                 "WORKER_PYTHON_EXEC_MAX_PROCESSES",
                 DEFAULT_PYTHON_EXEC_MAX_PROCESSES,
             ),
-            python_exec_disk_size_gb: src.positive_u64(
+            python_exec_disk_size_gb: src.positive(
                 "WORKER_PYTHON_EXEC_DISK_SIZE_GB",
                 DEFAULT_PYTHON_EXEC_DISK_SIZE_GB,
             ),
@@ -152,29 +147,29 @@ impl Config {
                 "WORKER_TERMINAL_EXEC_BOXLITE_IMAGE",
                 DEFAULT_TERMINAL_EXEC_IMAGE,
             ),
-            terminal_exec_memory_mib: src.positive_u32(
+            terminal_exec_memory_mib: src.positive(
                 "WORKER_TERMINAL_EXEC_MEMORY_MIB",
                 DEFAULT_TERMINAL_EXEC_MEMORY_MIB,
             ),
             terminal_exec_cpus: src
-                .positive_u32("WORKER_TERMINAL_EXEC_CPUS", DEFAULT_TERMINAL_EXEC_CPUS),
-            terminal_exec_max_processes: src.positive_u32(
+                .positive("WORKER_TERMINAL_EXEC_CPUS", DEFAULT_TERMINAL_EXEC_CPUS),
+            terminal_exec_max_processes: src.positive(
                 "WORKER_TERMINAL_EXEC_MAX_PROCESSES",
                 DEFAULT_TERMINAL_EXEC_MAX_PROCESSES,
             ),
-            terminal_exec_disk_size_gb: src.positive_u64(
+            terminal_exec_disk_size_gb: src.positive(
                 "WORKER_TERMINAL_EXEC_DISK_SIZE_GB",
                 DEFAULT_TERMINAL_EXEC_DISK_SIZE_GB,
             ),
             terminal_lease_min_sec,
             terminal_lease_max_sec,
             terminal_lease_default_sec,
-            terminal_output_limit_bytes: src.positive_usize(
+            terminal_output_limit_bytes: src.positive(
                 "WORKER_TERMINAL_OUTPUT_LIMIT_BYTES",
                 DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES,
             ),
-            terminal_export_max_bytes: src.positive_usize("WORKER_TERMINAL_EXPORT_MAX_BYTES", 0),
-            terminal_session_max_inflight: src.positive_u32(
+            terminal_export_max_bytes: src.positive("WORKER_TERMINAL_EXPORT_MAX_BYTES", 0),
+            terminal_session_max_inflight: src.positive(
                 "WORKER_TERMINAL_SESSION_MAX_INFLIGHT",
                 DEFAULT_TERMINAL_SESSION_MAX_INFLIGHT,
             ),
@@ -182,15 +177,15 @@ impl Config {
                 "WORKER_TERMINAL_MAX_ACTIVE_SESSIONS",
                 DEFAULT_TERMINAL_MAX_ACTIVE_SESSIONS,
             ),
-            echo_max_inflight: src.positive_u32("WORKER_ECHO_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
+            echo_max_inflight: src.positive("WORKER_ECHO_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
                 as i32,
             python_exec_max_inflight: src
-                .positive_u32("WORKER_PYTHON_EXEC_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
+                .positive("WORKER_PYTHON_EXEC_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
                 as i32,
             terminal_exec_max_inflight: src
-                .positive_u32("WORKER_TERMINAL_EXEC_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
+                .positive("WORKER_TERMINAL_EXEC_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
                 as i32,
-            terminal_resource_max_inflight: src.positive_u32(
+            terminal_resource_max_inflight: src.positive(
                 "WORKER_TERMINAL_RESOURCE_MAX_INFLIGHT",
                 DEFAULT_MAX_INFLIGHT,
             ) as i32,
@@ -199,8 +194,12 @@ impl Config {
                 .string_value("WORKER_PROXY_LISTEN_ADDR", DEFAULT_PROXY_LISTEN_ADDR),
             proxy_advertise_addr: src.get("WORKER_PROXY_ADVERTISE_ADDR").trim().to_owned(),
             proxy_sandbox_ports: parse_proxy_ports(&src.get("WORKER_PROXY_SANDBOX_PORTS")),
-            log_level: src.log_level("WORKER_LOG_LEVEL", DEFAULT_LOG_LEVEL),
-            log_format: src.log_format("WORKER_LOG_FORMAT", DEFAULT_LOG_FORMAT),
+            log_level: src.one_of(
+                "WORKER_LOG_LEVEL",
+                &["debug", "info", "warn", "error"],
+                DEFAULT_LOG_LEVEL,
+            ),
+            log_format: src.one_of("WORKER_LOG_FORMAT", &["json", "text"], DEFAULT_LOG_FORMAT),
             log_add_source: src.bool_value("WORKER_LOG_ADD_SOURCE", DEFAULT_LOG_ADD_SOURCE),
         }
     }
@@ -255,8 +254,54 @@ fn default_call_timeout_sec(heartbeat_interval_sec: u64) -> u64 {
     (heartbeat * 5).div_ceil(2)
 }
 
-fn clamp_u32(value: u32, min: u32, max: u32) -> u32 {
-    value.max(min).min(max)
+#[cfg(test)]
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            config_file: None,
+            console_grpc_target: DEFAULT_CONSOLE_TARGET.to_owned(),
+            console_tls: false,
+            worker_id: "worker-12345678".to_owned(),
+            worker_secret: "secret".to_owned(),
+            heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SEC),
+            heartbeat_jitter_pct: DEFAULT_HEARTBEAT_JITTER_PCT,
+            call_timeout: Duration::from_secs(default_call_timeout_sec(
+                DEFAULT_HEARTBEAT_INTERVAL_SEC,
+            )),
+            node_name: String::new(),
+            labels: BTreeMap::new(),
+            persistent_volume_enabled: false,
+            boxlite_home: String::new(),
+            python_exec_image: DEFAULT_PYTHON_EXEC_IMAGE.to_owned(),
+            python_exec_memory_mib: DEFAULT_PYTHON_EXEC_MEMORY_MIB,
+            python_exec_cpus: DEFAULT_PYTHON_EXEC_CPUS,
+            python_exec_max_processes: DEFAULT_PYTHON_EXEC_MAX_PROCESSES,
+            python_exec_disk_size_gb: DEFAULT_PYTHON_EXEC_DISK_SIZE_GB,
+            terminal_exec_image: DEFAULT_TERMINAL_EXEC_IMAGE.to_owned(),
+            terminal_exec_memory_mib: DEFAULT_TERMINAL_EXEC_MEMORY_MIB,
+            terminal_exec_cpus: DEFAULT_TERMINAL_EXEC_CPUS,
+            terminal_exec_max_processes: DEFAULT_TERMINAL_EXEC_MAX_PROCESSES,
+            terminal_exec_disk_size_gb: DEFAULT_TERMINAL_EXEC_DISK_SIZE_GB,
+            terminal_lease_min_sec: DEFAULT_TERMINAL_LEASE_MIN_SEC,
+            terminal_lease_max_sec: DEFAULT_TERMINAL_LEASE_MAX_SEC,
+            terminal_lease_default_sec: DEFAULT_TERMINAL_LEASE_DEFAULT_SEC,
+            terminal_output_limit_bytes: DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES,
+            terminal_export_max_bytes: 0,
+            terminal_session_max_inflight: DEFAULT_TERMINAL_SESSION_MAX_INFLIGHT,
+            terminal_max_active_sessions: DEFAULT_TERMINAL_MAX_ACTIVE_SESSIONS,
+            echo_max_inflight: DEFAULT_MAX_INFLIGHT as i32,
+            python_exec_max_inflight: DEFAULT_MAX_INFLIGHT as i32,
+            terminal_exec_max_inflight: DEFAULT_MAX_INFLIGHT as i32,
+            terminal_resource_max_inflight: DEFAULT_MAX_INFLIGHT as i32,
+            proxy_enabled: false,
+            proxy_listen_addr: DEFAULT_PROXY_LISTEN_ADDR.to_owned(),
+            proxy_advertise_addr: String::new(),
+            proxy_sandbox_ports: Vec::new(),
+            log_level: DEFAULT_LOG_LEVEL.to_owned(),
+            log_format: DEFAULT_LOG_FORMAT.to_owned(),
+            log_add_source: DEFAULT_LOG_ADD_SOURCE,
+        }
+    }
 }
 
 #[cfg(test)]

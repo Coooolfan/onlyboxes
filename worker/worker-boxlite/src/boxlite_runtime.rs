@@ -1,15 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use boxlite::{
     BoxCommand, BoxConnection, BoxOptions, BoxStatus, BoxliteOptions, BoxliteRuntime, CopyOptions,
-    ExecStderr, ExecStdout, LiteBox, RootfsSpec,
+    LiteBox, RootfsSpec,
 };
+use serde::Serialize;
 use tokio::task::JoinHandle;
-use tokio_stream::StreamExt;
+use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
@@ -21,9 +22,10 @@ const TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE: &str = "terminal session manage
 static RUNTIME: OnceLock<Result<BoxliteRuntime, String>> = OnceLock::new();
 // Keep terminal session handles alive so the first exec can reuse the
 // already-connected guest session instead of immediately reattaching by box_id.
-static TERMINAL_SESSION_BOXES: OnceLock<Mutex<HashMap<String, Arc<LiteBox>>>> = OnceLock::new();
+static TERMINAL_SESSION_BOXES: LazyLock<Mutex<HashMap<String, Arc<LiteBox>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct PythonExecRunResult {
     pub output: String,
     pub stderr: String,
@@ -355,47 +357,23 @@ pub(crate) async fn copy_out_terminal_file(
     let runtime = runtime(cfg)?;
     let litebox = get_terminal_session_box(runtime, box_id).await?;
     let copy_options = CopyOptions::default().non_recursive().include_parent(false);
-
-    if let Some(remaining) = remaining_until_deadline(deadline_unix_ms) {
-        if remaining.is_zero() {
-            return Err(BoxliteCommandError::DeadlineExceeded);
+    match run_with_deadline(
+        deadline_unix_ms,
+        litebox.copy_out(container_src, host_dst, copy_options),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => {
+            if box_exists(runtime, box_id).await? {
+                Err(BoxliteCommandError::ExecutionFailed(format!(
+                    "copy out file failed: {err}"
+                )))
+            } else {
+                Err(BoxliteCommandError::MissingBox)
+            }
         }
-    }
-
-    match remaining_until_deadline(deadline_unix_ms) {
-        Some(remaining) => match tokio::time::timeout(
-            remaining,
-            litebox.copy_out(container_src, host_dst, copy_options),
-        )
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => {
-                if box_exists(runtime, box_id).await? {
-                    Err(BoxliteCommandError::ExecutionFailed(format!(
-                        "copy out file failed: {err}"
-                    )))
-                } else {
-                    Err(BoxliteCommandError::MissingBox)
-                }
-            }
-            Err(_) => Err(BoxliteCommandError::DeadlineExceeded),
-        },
-        None => match litebox
-            .copy_out(container_src, host_dst, copy_options)
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                if box_exists(runtime, box_id).await? {
-                    Err(BoxliteCommandError::ExecutionFailed(format!(
-                        "copy out file failed: {err}"
-                    )))
-                } else {
-                    Err(BoxliteCommandError::MissingBox)
-                }
-            }
-        },
+        Err(()) => Err(BoxliteCommandError::DeadlineExceeded),
     }
 }
 
@@ -405,7 +383,10 @@ pub(crate) async fn remove_box(cfg: &Config, box_id: &str) -> bool {
         return true;
     }
 
-    let cached = drop_terminal_session_box(box_id);
+    let cached = TERMINAL_SESSION_BOXES
+        .lock()
+        .ok()
+        .and_then(|mut boxes| boxes.remove(box_id));
     let Ok(runtime) = runtime(cfg) else {
         return false;
     };
@@ -455,7 +436,9 @@ pub(crate) async fn remove_box(cfg: &Config, box_id: &str) -> bool {
 }
 
 pub(crate) async fn shutdown() {
-    clear_terminal_session_boxes();
+    if let Ok(mut boxes) = TERMINAL_SESSION_BOXES.lock() {
+        boxes.clear();
+    }
 
     let Some(runtime_state) = RUNTIME.get() else {
         return;
@@ -486,37 +469,52 @@ fn init_runtime(cfg: &Config) -> Result<BoxliteRuntime, String> {
     BoxliteRuntime::new(options).map_err(|err| format!("initialize Boxlite runtime: {err}"))
 }
 
-fn build_python_exec_box_options(cfg: &Config) -> BoxOptions {
+fn build_box_options(
+    image: &str,
+    cpus: u32,
+    memory_mib: u32,
+    disk_size_gb: u64,
+    max_processes: u32,
+    detach: bool,
+    (entrypoint, cmd): (&[&str], &[&str]),
+) -> BoxOptions {
     let mut options = BoxOptions {
-        cpus: Some(resolve_cpus(cfg.python_exec_cpus)),
-        memory_mib: Some(cfg.python_exec_memory_mib),
-        disk_size_gb: resolve_disk_size_gb(cfg.python_exec_disk_size_gb),
-        rootfs: RootfsSpec::Image(cfg.python_exec_image.clone()),
+        cpus: Some(resolve_cpus(cpus)),
+        memory_mib: Some(memory_mib),
+        disk_size_gb: (disk_size_gb > 0).then_some(disk_size_gb),
+        rootfs: RootfsSpec::Image(image.to_owned()),
         auto_delete: Some(0),
-        entrypoint: Some(vec!["sleep".to_owned()]),
-        cmd: Some(vec!["infinity".to_owned()]),
+        detach,
+        entrypoint: Some(entrypoint.iter().map(|s| (*s).to_owned()).collect()),
+        cmd: Some(cmd.iter().map(|s| (*s).to_owned()).collect()),
         ..Default::default()
     };
-    options.advanced.security.resource_limits.max_processes =
-        Some(cfg.python_exec_max_processes as u64);
+    options.advanced.security.resource_limits.max_processes = Some(max_processes as u64);
     options
 }
 
+fn build_python_exec_box_options(cfg: &Config) -> BoxOptions {
+    build_box_options(
+        &cfg.python_exec_image,
+        cfg.python_exec_cpus,
+        cfg.python_exec_memory_mib,
+        cfg.python_exec_disk_size_gb,
+        cfg.python_exec_max_processes,
+        false,
+        (&["sleep"], &["infinity"]),
+    )
+}
+
 fn build_terminal_exec_box_options(cfg: &Config) -> BoxOptions {
-    let mut options = BoxOptions {
-        cpus: Some(resolve_cpus(cfg.terminal_exec_cpus)),
-        memory_mib: Some(cfg.terminal_exec_memory_mib),
-        disk_size_gb: resolve_disk_size_gb(cfg.terminal_exec_disk_size_gb),
-        rootfs: RootfsSpec::Image(cfg.terminal_exec_image.clone()),
-        auto_delete: Some(0),
-        detach: true,
-        entrypoint: Some(vec!["sh".to_owned(), "-lc".to_owned()]),
-        cmd: Some(vec![TERMINAL_EXEC_IDLE_COMMAND.to_owned()]),
-        ..Default::default()
-    };
-    options.advanced.security.resource_limits.max_processes =
-        Some(cfg.terminal_exec_max_processes as u64);
-    options
+    build_box_options(
+        &cfg.terminal_exec_image,
+        cfg.terminal_exec_cpus,
+        cfg.terminal_exec_memory_mib,
+        cfg.terminal_exec_disk_size_gb,
+        cfg.terminal_exec_max_processes,
+        true,
+        (&["sh", "-lc"], &[TERMINAL_EXEC_IDLE_COMMAND]),
+    )
 }
 
 pub(crate) async fn open_terminal_proxy_connection(
@@ -556,47 +554,25 @@ async fn get_terminal_session_box(
     runtime: &BoxliteRuntime,
     box_id: &str,
 ) -> Result<Arc<LiteBox>, BoxliteCommandError> {
-    if let Some(litebox) = cached_terminal_session_box(box_id) {
+    if let Some(litebox) = TERMINAL_SESSION_BOXES
+        .lock()
+        .ok()
+        .and_then(|boxes| boxes.get(box_id.trim()).cloned())
+    {
         return Ok(litebox);
     }
 
     let litebox = Arc::new(get_box(runtime, box_id).await?);
-    cache_terminal_session_box_arc(box_id, litebox.clone());
+    if let Ok(mut boxes) = TERMINAL_SESSION_BOXES.lock() {
+        boxes.insert(box_id.trim().to_owned(), litebox.clone());
+    }
     Ok(litebox)
 }
 
-fn terminal_session_boxes() -> &'static Mutex<HashMap<String, Arc<LiteBox>>> {
-    TERMINAL_SESSION_BOXES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn cache_terminal_session_box(litebox: LiteBox) {
-    let box_id = litebox.id().as_str().to_owned();
-    cache_terminal_session_box_arc(&box_id, Arc::new(litebox));
-}
-
-fn cache_terminal_session_box_arc(box_id: &str, litebox: Arc<LiteBox>) {
-    if let Ok(mut boxes) = terminal_session_boxes().lock() {
-        boxes.insert(box_id.trim().to_owned(), litebox);
-    }
-}
-
-fn cached_terminal_session_box(box_id: &str) -> Option<Arc<LiteBox>> {
-    terminal_session_boxes()
-        .lock()
-        .ok()
-        .and_then(|boxes| boxes.get(box_id.trim()).cloned())
-}
-
-fn drop_terminal_session_box(box_id: &str) -> Option<Arc<LiteBox>> {
-    terminal_session_boxes()
-        .lock()
-        .ok()
-        .and_then(|mut boxes| boxes.remove(box_id.trim()))
-}
-
-fn clear_terminal_session_boxes() {
-    if let Ok(mut boxes) = terminal_session_boxes().lock() {
-        boxes.clear();
+    let box_id = litebox.id().as_str().trim().to_owned();
+    if let Ok(mut boxes) = TERMINAL_SESSION_BOXES.lock() {
+        boxes.insert(box_id, Arc::new(litebox));
     }
 }
 
@@ -607,42 +583,33 @@ async fn run_command_in_box(
     command: BoxCommand,
     deadline_unix_ms: i64,
 ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-    if let Some(remaining) = remaining_until_deadline(deadline_unix_ms) {
-        if remaining.is_zero() {
-            return Err(BoxliteCommandError::DeadlineExceeded);
-        }
+    if remaining_until_deadline(deadline_unix_ms) == Some(Duration::ZERO) {
+        return Err(BoxliteCommandError::DeadlineExceeded);
     }
 
     let mut execution = litebox.exec(command).await.map_err(|err| {
         BoxliteCommandError::ExecutionFailed(format!("start command failed: {err}"))
     })?;
 
-    let stdout_task = spawn_stdout_collector(execution.stdout());
-    let stderr_task = spawn_stderr_collector(execution.stderr());
+    let stdout_task = spawn_stream_collector(execution.stdout());
+    let stderr_task = spawn_stream_collector(execution.stderr());
 
-    let execution_result = match remaining_until_deadline(deadline_unix_ms) {
-        Some(remaining) => match tokio::time::timeout(remaining, execution.wait()).await {
-            Ok(wait_result) => match wait_result {
-                Ok(result) => result,
-                Err(err) => {
-                    if box_exists(runtime, box_id).await? {
-                        return Err(BoxliteCommandError::ExecutionFailed(format!(
-                            "wait command failed: {err}"
-                        )));
-                    }
-                    return Err(BoxliteCommandError::MissingBox);
-                }
-            },
-            Err(_) => {
-                let _ = execution.kill().await;
-                stdout_task.abort();
-                stderr_task.abort();
-                return Err(BoxliteCommandError::DeadlineExceeded);
+    let execution_result = match run_with_deadline(deadline_unix_ms, execution.wait()).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => {
+            if box_exists(runtime, box_id).await? {
+                return Err(BoxliteCommandError::ExecutionFailed(format!(
+                    "wait command failed: {err}"
+                )));
             }
-        },
-        None => execution.wait().await.map_err(|err| {
-            BoxliteCommandError::ExecutionFailed(format!("wait command failed: {err}"))
-        })?,
+            return Err(BoxliteCommandError::MissingBox);
+        }
+        Err(()) => {
+            let _ = execution.kill().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(BoxliteCommandError::DeadlineExceeded);
+        }
     };
 
     let stdout = finish_collector(stdout_task).await;
@@ -684,36 +651,20 @@ fn resource_probe_command(action: &str, file_path: &str, max_read_bytes: usize) 
     ])
 }
 
-fn spawn_stdout_collector(stream: Option<ExecStdout>) -> JoinHandle<String> {
-    tokio::spawn(async move { collect_stdout(stream).await })
-}
-
-fn spawn_stderr_collector(stream: Option<ExecStderr>) -> JoinHandle<String> {
-    tokio::spawn(async move { collect_stderr(stream).await })
-}
-
-async fn collect_stdout(stream: Option<ExecStdout>) -> String {
-    let Some(mut stream) = stream else {
-        return String::new();
-    };
-
-    let mut output = String::new();
-    while let Some(chunk) = stream.next().await {
-        output.push_str(&chunk);
-    }
-    output
-}
-
-async fn collect_stderr(stream: Option<ExecStderr>) -> String {
-    let Some(mut stream) = stream else {
-        return String::new();
-    };
-
-    let mut output = String::new();
-    while let Some(chunk) = stream.next().await {
-        output.push_str(&chunk);
-    }
-    output
+fn spawn_stream_collector<S>(stream: Option<S>) -> JoinHandle<String>
+where
+    S: Stream<Item = String> + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let Some(mut stream) = stream else {
+            return String::new();
+        };
+        let mut output = String::new();
+        while let Some(chunk) = stream.next().await {
+            output.push_str(&chunk);
+        }
+        output
+    })
 }
 
 async fn finish_collector(handle: JoinHandle<String>) -> String {
@@ -787,6 +738,17 @@ where
     .await
 }
 
+pub(crate) async fn run_with_deadline<T, F>(deadline_unix_ms: i64, fut: F) -> Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    match remaining_until_deadline(deadline_unix_ms) {
+        Some(remaining) if remaining.is_zero() => Err(()),
+        Some(remaining) => tokio::time::timeout(remaining, fut).await.map_err(|_| ()),
+        None => Ok(fut.await),
+    }
+}
+
 pub(crate) fn remaining_until_deadline(deadline_unix_ms: i64) -> Option<Duration> {
     if deadline_unix_ms <= 0 {
         return None;
@@ -809,10 +771,6 @@ pub(crate) fn now_unix_ms() -> i64 {
 
 fn resolve_cpus(cpus: u32) -> u8 {
     cpus.clamp(1, u8::MAX as u32) as u8
-}
-
-fn resolve_disk_size_gb(disk_size_gb: u64) -> Option<u64> {
-    (disk_size_gb > 0).then_some(disk_size_gb)
 }
 
 #[cfg(test)]
@@ -858,47 +816,10 @@ mod tests {
     #[test]
     fn terminal_exec_box_options_override_entrypoint_to_idle_loop() {
         let cfg = Config {
-            config_file: None,
-            console_grpc_target: String::new(),
-            console_tls: false,
-            worker_id: String::new(),
-            worker_secret: String::new(),
-            heartbeat_interval: Duration::from_secs(5),
-            heartbeat_jitter_pct: 20,
-            call_timeout: Duration::from_secs(13),
-            node_name: String::new(),
-            executor_kind: "boxlite".to_owned(),
-            labels: Default::default(),
-            persistent_volume_enabled: false,
-            boxlite_home: String::new(),
-            python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
-            python_exec_memory_mib: 256,
-            python_exec_cpus: 1,
-            python_exec_max_processes: 128,
-            python_exec_disk_size_gb: 0,
-            terminal_exec_image: "coolfan1024/onlyboxes-runtime:default".to_owned(),
-            terminal_exec_memory_mib: 256,
-            terminal_exec_cpus: 1,
-            terminal_exec_max_processes: 128,
             terminal_exec_disk_size_gb: 8,
-            terminal_lease_min_sec: 60,
-            terminal_lease_max_sec: 1800,
-            terminal_lease_default_sec: 60,
-            terminal_output_limit_bytes: 1024 * 1024,
-            terminal_export_max_bytes: 0,
-            terminal_session_max_inflight: 1,
-            terminal_max_active_sessions: 0,
-            echo_max_inflight: 4,
-            python_exec_max_inflight: 4,
-            terminal_exec_max_inflight: 4,
-            terminal_resource_max_inflight: 4,
             proxy_enabled: true,
-            proxy_listen_addr: "0.0.0.0:8091".to_owned(),
-            proxy_advertise_addr: String::new(),
             proxy_sandbox_ports: vec![3000, 8080],
-            log_level: "info".to_owned(),
-            log_format: "json".to_owned(),
-            log_add_source: false,
+            ..Config::default()
         };
 
         let options = build_terminal_exec_box_options(&cfg);
@@ -918,51 +839,7 @@ mod tests {
 
     #[test]
     fn python_exec_box_options_override_entrypoint_to_sleep_infinity() {
-        let cfg = Config {
-            config_file: None,
-            console_grpc_target: String::new(),
-            console_tls: false,
-            worker_id: String::new(),
-            worker_secret: String::new(),
-            heartbeat_interval: Duration::from_secs(5),
-            heartbeat_jitter_pct: 20,
-            call_timeout: Duration::from_secs(13),
-            node_name: String::new(),
-            executor_kind: "boxlite".to_owned(),
-            labels: Default::default(),
-            persistent_volume_enabled: false,
-            boxlite_home: String::new(),
-            python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
-            python_exec_memory_mib: 256,
-            python_exec_cpus: 1,
-            python_exec_max_processes: 128,
-            python_exec_disk_size_gb: 0,
-            terminal_exec_image: "coolfan1024/onlyboxes-runtime:default".to_owned(),
-            terminal_exec_memory_mib: 256,
-            terminal_exec_cpus: 1,
-            terminal_exec_max_processes: 128,
-            terminal_exec_disk_size_gb: 0,
-            terminal_lease_min_sec: 60,
-            terminal_lease_max_sec: 1800,
-            terminal_lease_default_sec: 60,
-            terminal_output_limit_bytes: 1024 * 1024,
-            terminal_export_max_bytes: 0,
-            terminal_session_max_inflight: 1,
-            terminal_max_active_sessions: 0,
-            echo_max_inflight: 4,
-            python_exec_max_inflight: 4,
-            terminal_exec_max_inflight: 4,
-            terminal_resource_max_inflight: 4,
-            proxy_enabled: false,
-            proxy_listen_addr: "0.0.0.0:8091".to_owned(),
-            proxy_advertise_addr: String::new(),
-            proxy_sandbox_ports: Vec::new(),
-            log_level: "info".to_owned(),
-            log_format: "json".to_owned(),
-            log_add_source: false,
-        };
-
-        let options = build_python_exec_box_options(&cfg);
+        let options = build_python_exec_box_options(&Config::default());
         assert_eq!(options.entrypoint, Some(vec!["sleep".to_owned()]));
         assert_eq!(options.cmd, Some(vec!["infinity".to_owned()]));
         assert_eq!(options.disk_size_gb, None);

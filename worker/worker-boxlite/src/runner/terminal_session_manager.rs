@@ -1,13 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use async_trait::async_trait;
 use base64::Engine;
-use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Mutex, Notify};
@@ -104,13 +101,20 @@ print(json.dumps({
 
 static TERMINAL_SESSION_MANAGER: OnceLock<Arc<TerminalSessionManager>> = OnceLock::new();
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct TerminalExecRequest {
+    #[serde(default)]
     pub volume_key: String,
+    #[serde(default)]
+    pub volume_backend: String,
     pub command: String,
+    #[serde(default)]
     pub session_id: String,
+    #[serde(default)]
     pub create_if_missing: bool,
+    #[serde(default)]
     pub lease_ttl_sec: Option<i32>,
+    #[serde(skip)]
     pub deadline_unix_ms: i64,
 }
 
@@ -126,7 +130,7 @@ pub(crate) struct TerminalExecRunResult {
     pub lease_expires_unix_ms: i64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
 pub(crate) struct TerminalLeaseRenewRequest {
     pub session_id: String,
     pub lease_ttl_sec: i32,
@@ -138,17 +142,23 @@ pub(crate) struct TerminalLeaseRenewResult {
     pub lease_expires_unix_ms: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct TerminalResourceRequest {
     pub session_id: String,
     pub file_path: String,
+    #[serde(default)]
     pub action: String,
+    #[serde(default)]
     pub signed_url: String,
+    #[serde(default)]
     pub headers: HashMap<String, String>,
+    #[serde(skip)]
     pub deadline_unix_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 pub(crate) struct TerminalResourceRunResult {
     pub session_id: String,
     pub file_path: String,
@@ -157,9 +167,9 @@ pub(crate) struct TerminalResourceRunResult {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        serialize_with = "serialize_resource_blob",
-        deserialize_with = "deserialize_resource_blob"
+        serialize_with = "serialize_resource_blob"
     )]
+    #[cfg_attr(test, serde(deserialize_with = "deserialize_resource_blob"))]
     pub blob: Vec<u8>,
 }
 
@@ -177,33 +187,47 @@ struct TerminalResourceProbeResult {
     blob: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
 pub(crate) struct TerminalExecError {
     code: String,
     message: String,
 }
 
 impl TerminalExecError {
-    #[cfg(test)]
-    pub(crate) fn new(code: &str, message: &str) -> Self {
+    pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
-            code: code.to_owned(),
-            message: message.to_owned(),
+            code: code.into(),
+            message: message.into(),
         }
+    }
+
+    fn invalid_payload(message: impl Into<String>) -> Self {
+        Self::new(TERMINAL_EXEC_CODE_INVALID_PAYLOAD, message)
+    }
+
+    fn session_not_found() -> Self {
+        Self::new(
+            TERMINAL_EXEC_CODE_SESSION_NOT_FOUND,
+            TERMINAL_EXEC_NO_SESSION_MESSAGE,
+        )
+    }
+
+    fn session_busy(message: impl Into<String>) -> Self {
+        Self::new(TERMINAL_EXEC_CODE_SESSION_BUSY, message)
+    }
+
+    fn capacity_exceeded() -> Self {
+        Self::new(
+            TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED,
+            TERMINAL_EXEC_CAPACITY_MESSAGE,
+        )
     }
 
     pub(crate) fn code(&self) -> &str {
         &self.code
     }
 }
-
-impl std::fmt::Display for TerminalExecError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message)
-    }
-}
-
-impl std::error::Error for TerminalExecError {}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum TerminalOperationError {
@@ -242,18 +266,18 @@ fn port_not_enabled_message(requested_port: u16, enabled_ports: &[u16]) -> Strin
     format!("sandbox port {requested_port} is not enabled for proxy access; enabled ports: {ports}")
 }
 
-pub(crate) struct CreatedVolumeBox {
+pub(crate) struct CreatedBox {
     pub box_id: String,
     pub volume_lease: String,
 }
 
-pub(crate) struct VolumeBoxCreateError {
+pub(crate) struct BoxCreateError {
     pub error: TerminalOperationError,
     pub box_id: String,
     pub volume_lease: String,
 }
 
-impl From<TerminalOperationError> for VolumeBoxCreateError {
+impl From<TerminalOperationError> for BoxCreateError {
     fn from(error: TerminalOperationError) -> Self {
         Self {
             error,
@@ -263,7 +287,7 @@ impl From<TerminalOperationError> for VolumeBoxCreateError {
     }
 }
 
-#[async_trait]
+#[tonic::async_trait]
 pub(crate) trait TerminalBackend: Send + Sync {
     async fn create_session_box(
         &self,
@@ -271,22 +295,7 @@ pub(crate) trait TerminalBackend: Send + Sync {
         volume_key: &str,
         shutdown: CancellationToken,
         deadline_unix_ms: i64,
-    ) -> Result<String, TerminalOperationError>;
-    async fn create_volume_session_box(
-        &self,
-        session_id: &str,
-        volume_key: &str,
-        shutdown: CancellationToken,
-        deadline_unix_ms: i64,
-    ) -> Result<CreatedVolumeBox, VolumeBoxCreateError> {
-        let box_id = self
-            .create_session_box(session_id, volume_key, shutdown, deadline_unix_ms)
-            .await?;
-        Ok(CreatedVolumeBox {
-            box_id,
-            volume_lease: String::new(),
-        })
-    }
+    ) -> Result<CreatedBox, BoxCreateError>;
     async fn recover_session_box(
         &self,
         _session_id: &str,
@@ -318,11 +327,7 @@ pub(crate) trait TerminalBackend: Send + Sync {
         host_dst: &Path,
         deadline_unix_ms: i64,
     ) -> Result<(), BoxliteCommandError>;
-    async fn remove_box(&self, box_id: &str);
-    async fn remove_volume_box(&self, box_id: &str) -> bool {
-        self.remove_box(box_id).await;
-        true
-    }
+    async fn remove_box(&self, box_id: &str) -> bool;
     async fn release_volume(&self, _lease_id: &str) -> bool {
         true
     }
@@ -344,7 +349,6 @@ enum SessionReadyState {
 struct TerminalSession {
     volume_key: String,
     volume_lease: String,
-    session_id: String,
     box_id: String,
     lease_expires_at: SystemTime,
     /// Commands currently executing against this session. A session is idle,
@@ -385,13 +389,7 @@ pub(crate) struct TerminalSessionManager {
     backend: Arc<dyn TerminalBackend>,
     sessions: Mutex<HashMap<String, TerminalSession>>,
     retiring_volumes: Mutex<HashMap<String, RetiringVolume>>,
-    lease_min_sec: u32,
-    lease_max_sec: u32,
-    lease_default_sec: u32,
-    output_limit_bytes: usize,
-    export_max_bytes: usize,
-    session_max_inflight: u32,
-    max_active_sessions: u32,
+    cfg: TerminalSessionManagerConfig,
     active_session_reservations: AtomicU32,
     pending_creations: AtomicU32,
     cleanup_done: Notify,
@@ -462,11 +460,10 @@ struct PendingCreationGuard<'a> {
 
 impl Drop for PendingCreationGuard<'_> {
     fn drop(&mut self) {
-        let previous = self
-            .manager
-            .pending_creations
-            .fetch_sub(1, Ordering::SeqCst);
-        debug_assert!(previous > 0, "pending terminal creation counter underflow");
+        decrement_atomic(
+            &self.manager.pending_creations,
+            "pending terminal creation counter underflow",
+        );
         self.manager.creation_done.notify_one();
     }
 }
@@ -492,34 +489,35 @@ impl Drop for RetiredCleanupGuard<'_> {
     }
 }
 
+fn decrement_atomic(counter: &AtomicU32, label: &str) {
+    let released = counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_sub(1));
+    debug_assert!(released.is_ok(), "{label}");
+}
+
+async fn wait_for_zero(counter: &AtomicU32, notify: &Notify) {
+    while counter.load(Ordering::SeqCst) != 0 {
+        notify.notified().await;
+    }
+}
+
 impl TerminalSessionManager {
     pub(crate) fn new(
-        cfg: TerminalSessionManagerConfig,
+        mut cfg: TerminalSessionManagerConfig,
         backend: Arc<dyn TerminalBackend>,
     ) -> Arc<Self> {
-        let lease_min_sec = cfg.lease_min_sec.max(1);
-        let mut lease_max_sec = cfg.lease_max_sec.max(lease_min_sec);
-        if lease_max_sec < lease_min_sec {
-            lease_max_sec = lease_min_sec;
-        }
+        cfg.lease_min_sec = cfg.lease_min_sec.max(1);
+        cfg.lease_max_sec = cfg.lease_max_sec.max(cfg.lease_min_sec);
+        cfg.lease_default_sec = cfg
+            .lease_default_sec
+            .clamp(cfg.lease_min_sec, cfg.lease_max_sec);
+        cfg.output_limit_bytes = cfg.output_limit_bytes.max(1);
+        cfg.session_max_inflight = cfg.session_max_inflight.max(1);
 
-        let mut lease_default_sec = cfg.lease_default_sec.max(lease_min_sec);
-        if lease_default_sec > lease_max_sec {
-            lease_default_sec = lease_max_sec;
-        }
-
-        let max_active_sessions = cfg.max_active_sessions;
         let manager = Arc::new(Self {
             backend,
             sessions: Mutex::new(HashMap::new()),
             retiring_volumes: Mutex::new(HashMap::new()),
-            lease_min_sec,
-            lease_max_sec,
-            lease_default_sec,
-            output_limit_bytes: cfg.output_limit_bytes.max(1),
-            export_max_bytes: cfg.export_max_bytes,
-            session_max_inflight: cfg.session_max_inflight.max(1),
-            max_active_sessions,
+            cfg,
             active_session_reservations: AtomicU32::new(0),
             pending_creations: AtomicU32::new(0),
             cleanup_done: Notify::new(),
@@ -544,11 +542,7 @@ impl TerminalSessionManager {
     ) -> Result<TerminalExecRunResult, TerminalOperationError> {
         let command = req.command.trim().to_owned();
         if command.is_empty() {
-            return Err(TerminalExecError {
-                code: TERMINAL_EXEC_CODE_INVALID_PAYLOAD.to_owned(),
-                message: "command is required".to_owned(),
-            }
-            .into());
+            return Err(TerminalExecError::invalid_payload("command is required").into());
         }
 
         let lease_duration = self.resolve_lease_duration(req.lease_ttl_sec)?;
@@ -556,11 +550,7 @@ impl TerminalSessionManager {
         let session_id = req.session_id.trim().to_owned();
 
         if !req.volume_key.is_empty() && !crate::volume::is_valid_key(&req.volume_key) {
-            return Err(TerminalExecError {
-                code: TERMINAL_EXEC_CODE_INVALID_PAYLOAD.to_owned(),
-                message: "invalid volume_key".to_owned(),
-            }
-            .into());
+            return Err(TerminalExecError::invalid_payload("invalid volume_key").into());
         }
         let claimed = self
             .claim_session_for_exec(
@@ -573,48 +563,30 @@ impl TerminalSessionManager {
 
         let box_id = if claimed.created {
             let _creation_guard = PendingCreationGuard { manager: self };
-            let created = if req.volume_key.is_empty() {
-                self.backend
-                    .create_session_box(
-                        &claimed.session_id,
-                        "",
-                        self.shutdown.clone(),
-                        req.deadline_unix_ms,
-                    )
-                    .await
-                    .map(|box_id| CreatedVolumeBox {
-                        box_id,
-                        volume_lease: String::new(),
-                    })
-                    .map_err(VolumeBoxCreateError::from)
-            } else {
-                self.backend
-                    .create_volume_session_box(
-                        &claimed.session_id,
-                        &req.volume_key,
-                        self.shutdown.clone(),
-                        req.deadline_unix_ms,
-                    )
-                    .await
-            };
-            match created {
+            match self
+                .backend
+                .create_session_box(
+                    &claimed.session_id,
+                    &req.volume_key,
+                    self.shutdown.clone(),
+                    req.deadline_unix_ms,
+                )
+                .await
+            {
                 Ok(created) => {
                     if !self
-                        .publish_session_ready(
+                        .publish_session_outcome(
                             &claimed.session_id,
-                            &created.box_id,
-                            &created.volume_lease,
+                            created.box_id.clone(),
+                            created.volume_lease.clone(),
+                            SessionReadyState::Ready(created.box_id.clone()),
                         )
                         .await
                     {
                         // close() may have retired a creation that ignored the
                         // shutdown token. Clean up if it returns later.
-                        self.cleanup_untracked_creation(
-                            !req.volume_key.is_empty(),
-                            &created.box_id,
-                            &created.volume_lease,
-                        )
-                        .await;
+                        self.cleanup_untracked_creation(&created.box_id, &created.volume_lease)
+                            .await;
                         return Err(TerminalOperationError::ExecutionFailed(
                             TERMINAL_MANAGER_CLOSED_MESSAGE.to_owned(),
                         ));
@@ -623,15 +595,16 @@ impl TerminalSessionManager {
                 }
                 Err(failure) => {
                     if !self
-                        .publish_session_failed(&claimed.session_id, &failure)
+                        .publish_session_outcome(
+                            &claimed.session_id,
+                            failure.box_id.clone(),
+                            failure.volume_lease.clone(),
+                            SessionReadyState::Failed(failure.error.clone()),
+                        )
                         .await
                     {
-                        self.cleanup_untracked_creation(
-                            !req.volume_key.is_empty(),
-                            &failure.box_id,
-                            &failure.volume_lease,
-                        )
-                        .await;
+                        self.cleanup_untracked_creation(&failure.box_id, &failure.volume_lease)
+                            .await;
                     }
                     self.release_and_destroy_session(&claimed.session_id).await;
                     return Err(failure.error);
@@ -658,16 +631,13 @@ impl TerminalSessionManager {
         match exec_result {
             Ok(output) => {
                 let (stdout, stdout_truncated) =
-                    truncate_by_bytes(&output.stdout, self.output_limit_bytes);
+                    truncate_by_bytes(&output.stdout, self.cfg.output_limit_bytes);
                 let (stderr, stderr_truncated) =
-                    truncate_by_bytes(&output.stderr, self.output_limit_bytes);
-                let lease_expires_at =
-                    self.release_session(&claimed.session_id)
-                        .await
-                        .ok_or_else(|| TerminalExecError {
-                            code: TERMINAL_EXEC_CODE_SESSION_NOT_FOUND.to_owned(),
-                            message: TERMINAL_EXEC_NO_SESSION_MESSAGE.to_owned(),
-                        })?;
+                    truncate_by_bytes(&output.stderr, self.cfg.output_limit_bytes);
+                let lease_expires_at = self
+                    .release_session(&claimed.session_id)
+                    .await
+                    .ok_or_else(TerminalExecError::session_not_found)?;
 
                 Ok(TerminalExecRunResult {
                     session_id: claimed.session_id,
@@ -686,11 +656,7 @@ impl TerminalSessionManager {
             }
             Err(BoxliteCommandError::MissingBox) => {
                 self.release_and_destroy_session(&claimed.session_id).await;
-                Err(TerminalExecError {
-                    code: TERMINAL_EXEC_CODE_SESSION_NOT_FOUND.to_owned(),
-                    message: TERMINAL_EXEC_NO_SESSION_MESSAGE.to_owned(),
-                }
-                .into())
+                Err(TerminalExecError::session_not_found().into())
             }
             Err(BoxliteCommandError::ExecutionFailed(message)) => {
                 self.release_session(&claimed.session_id).await;
@@ -705,11 +671,7 @@ impl TerminalSessionManager {
     ) -> Result<TerminalLeaseRenewResult, TerminalOperationError> {
         let session_id = req.session_id.trim().to_owned();
         if session_id.is_empty() {
-            return Err(TerminalExecError {
-                code: TERMINAL_EXEC_CODE_INVALID_PAYLOAD.to_owned(),
-                message: "session_id is required".to_owned(),
-            }
-            .into());
+            return Err(TerminalExecError::invalid_payload("session_id is required").into());
         }
         let lease_duration = self.resolve_lease_duration(Some(req.lease_ttl_sec))?;
         let now = SystemTime::now();
@@ -717,23 +679,15 @@ impl TerminalSessionManager {
         let mut sessions = self.sessions.lock().await;
         if self.closed.load(Ordering::SeqCst) {
             return Err(TerminalOperationError::ExecutionFailed(
-                "terminal session manager is closed".to_owned(),
+                TERMINAL_MANAGER_CLOSED_MESSAGE.to_owned(),
             ));
         }
-        let Some(session) = sessions.get_mut(&session_id) else {
-            return Err(TerminalExecError {
-                code: TERMINAL_EXEC_CODE_SESSION_NOT_FOUND.to_owned(),
-                message: TERMINAL_EXEC_NO_SESSION_MESSAGE.to_owned(),
-            }
-            .into());
+        let Some(session) = sessions
+            .get_mut(&session_id)
+            .filter(|s| !s.destroying && s.lease_expires_at > now)
+        else {
+            return Err(TerminalExecError::session_not_found().into());
         };
-        if session.destroying || session.lease_expires_at <= now {
-            return Err(TerminalExecError {
-                code: TERMINAL_EXEC_CODE_SESSION_NOT_FOUND.to_owned(),
-                message: TERMINAL_EXEC_NO_SESSION_MESSAGE.to_owned(),
-            }
-            .into());
-        }
         if session.lease_expires_at < lease_target {
             session.lease_expires_at = lease_target;
         }
@@ -750,13 +704,12 @@ impl TerminalSessionManager {
         now: SystemTime,
     ) -> Result<String, ProxyTargetError> {
         let sessions = self.sessions.lock().await;
-        let Some(session) = sessions.get(session_id.trim()) else {
+        let Some(session) = sessions
+            .get(session_id.trim())
+            .filter(|s| !s.destroying && !s.box_id.trim().is_empty() && s.lease_expires_at > now)
+        else {
             return Err(ProxyTargetError::SessionNotFound);
         };
-        if session.destroying || session.box_id.trim().is_empty() || session.lease_expires_at <= now
-        {
-            return Err(ProxyTargetError::SessionNotFound);
-        }
         let enabled_ports = self.backend.proxy_ports();
         if !enabled_ports.contains(&guest_port) {
             return Err(ProxyTargetError::PortNotEnabled {
@@ -783,33 +736,28 @@ impl TerminalSessionManager {
         let session_id = req.session_id.trim().to_owned();
         let file_path = req.file_path.trim().to_owned();
         if session_id.is_empty() || file_path.is_empty() {
-            return Err(TerminalExecError {
-                code: TERMINAL_EXEC_CODE_INVALID_PAYLOAD.to_owned(),
-                message: "session_id and file_path are required".to_owned(),
-            }
+            return Err(TerminalExecError::invalid_payload(
+                "session_id and file_path are required",
+            )
             .into());
         }
 
-        let action =
-            normalize_terminal_resource_action(&req.action).ok_or_else(|| TerminalExecError {
-                code: TERMINAL_EXEC_CODE_INVALID_PAYLOAD.to_owned(),
-                message: "action must be validate, read, or export".to_owned(),
-            })?;
+        let action = normalize_terminal_resource_action(&req.action).ok_or_else(|| {
+            TerminalExecError::invalid_payload("action must be validate, read, or export")
+        })?;
         let signed_url = req.signed_url.trim().to_owned();
         if action == TERMINAL_RESOURCE_ACTION_EXPORT && signed_url.is_empty() {
-            return Err(TerminalExecError {
-                code: TERMINAL_EXEC_CODE_INVALID_PAYLOAD.to_owned(),
-                message: "signed_url is required for export".to_owned(),
-            }
-            .into());
+            return Err(
+                TerminalExecError::invalid_payload("signed_url is required for export").into(),
+            );
         }
         if action == TERMINAL_RESOURCE_ACTION_EXPORT
             && is_terminal_resource_export_path_disallowed(&file_path)
         {
-            return Err(TerminalExecError {
-                code: TERMINAL_RESOURCE_CODE_PATH_NOT_ALLOWED.to_owned(),
-                message: "paths under /tmp are not allowed for export".to_owned(),
-            }
+            return Err(TerminalExecError::new(
+                TERMINAL_RESOURCE_CODE_PATH_NOT_ALLOWED,
+                "paths under /tmp are not allowed for export",
+            )
             .into());
         }
 
@@ -843,11 +791,8 @@ impl TerminalSessionManager {
                 Ok(result)
             }
             Err(failure) => {
-                if failure.destroy {
-                    self.release_and_destroy_session(&session_id).await;
-                } else {
-                    self.release_session(&session_id).await;
-                }
+                self.release_session_inner(&session_id, failure.destroy)
+                    .await;
                 Err(failure.error)
             }
         }
@@ -874,7 +819,7 @@ impl TerminalSessionManager {
                 box_id,
                 probe_action,
                 file_path,
-                self.output_limit_bytes,
+                self.cfg.output_limit_bytes,
                 req.deadline_unix_ms,
             )
             .await
@@ -887,10 +832,10 @@ impl TerminalSessionManager {
         })?;
         if !probe.error.trim().is_empty() {
             return Err(ResourceFailure::retain(
-                TerminalExecError {
-                    code: probe.error.trim().to_owned(),
-                    message: terminal_resource_error_message(&probe.error, &probe.message),
-                }
+                TerminalExecError::new(
+                    probe.error.trim(),
+                    terminal_resource_error_message(&probe.error, &probe.message),
+                )
                 .into(),
             ));
         }
@@ -919,18 +864,19 @@ impl TerminalSessionManager {
         };
 
         if action == TERMINAL_RESOURCE_ACTION_EXPORT {
-            if self.export_max_bytes > 0 && probe.size_bytes > self.export_max_bytes as i64 {
+            if self.cfg.export_max_bytes > 0 && probe.size_bytes > self.cfg.export_max_bytes as i64
+            {
                 return Err(ResourceFailure::retain(
-                    TerminalExecError {
-                        code: TERMINAL_RESOURCE_CODE_FILE_TOO_LARGE.to_owned(),
-                        message: "file exceeds export limit".to_owned(),
-                    }
+                    TerminalExecError::new(
+                        TERMINAL_RESOURCE_CODE_FILE_TOO_LARGE,
+                        "file exceeds export limit",
+                    )
                     .into(),
                 ));
             }
 
             let temp_path = build_export_temp_path();
-            let _temp_path_guard = TempPathGuard::new(temp_path.clone());
+            let _temp_path_guard = TempPathGuard(temp_path.clone());
             self.backend
                 .copy_out_file(box_id, &result.file_path, &temp_path, req.deadline_unix_ms)
                 .await
@@ -979,13 +925,10 @@ impl TerminalSessionManager {
 
         self.shutdown.cancel();
         self.janitor_done.notified().await;
-        {
-            let barrier = self.sessions.lock().await;
-            drop(barrier);
-        }
+        drop(self.sessions.lock().await);
         if tokio::time::timeout(
             TERMINAL_CREATION_SHUTDOWN_TIMEOUT,
-            self.wait_for_pending_creations(),
+            wait_for_zero(&self.pending_creations, &self.creation_done),
         )
         .await
         .is_err()
@@ -1017,7 +960,7 @@ impl TerminalSessionManager {
             retired
         };
 
-        self.wait_for_pending_cleanups().await;
+        wait_for_zero(&self.pending_cleanups, &self.cleanup_done).await;
         for session in sessions {
             self.cleanup_retired_session(session).await;
         }
@@ -1028,15 +971,6 @@ impl TerminalSessionManager {
             if retiring.capacity_reserved {
                 self.release_capacity_reservation();
             }
-        }
-    }
-
-    async fn wait_for_pending_creations(&self) {
-        loop {
-            if self.pending_creations.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            self.creation_done.notified().await;
         }
     }
 
@@ -1054,21 +988,29 @@ impl TerminalSessionManager {
         let now = SystemTime::now();
         let mut results = Vec::with_capacity(candidates.len());
         let mut recovered_names = HashSet::with_capacity(candidates.len());
+        let (mut missing, mut invalid) = (0_usize, 0_usize);
 
         for candidate in candidates {
             let session_id = candidate.session_id.trim();
             let status = match system_time_from_unix_millis(candidate.lease_expires_unix_ms)
                 .filter(|&lease| !session_id.is_empty() && lease > now)
             {
-                None => terminal_session_recovery_result::Status::Invalid,
+                None => {
+                    invalid += 1;
+                    terminal_session_recovery_result::Status::Invalid
+                }
                 Some(lease_expires_at) => {
                     match self.recover_one_session(session_id, lease_expires_at).await {
                         Ok(true) => {
                             recovered_names.insert(terminal_session_resource_name(session_id));
                             terminal_session_recovery_result::Status::Recovered
                         }
-                        Ok(false) => terminal_session_recovery_result::Status::Missing,
+                        Ok(false) => {
+                            missing += 1;
+                            terminal_session_recovery_result::Status::Missing
+                        }
                         Err(err) => {
+                            invalid += 1;
                             tracing::warn!(
                                 session_id_hash = %terminal_session_id_hash(session_id),
                                 error = %err,
@@ -1089,20 +1031,8 @@ impl TerminalSessionManager {
             .backend
             .cleanup_orphan_session_boxes(&recovered_names)
             .await;
-        let missing = results
-            .iter()
-            .filter(|result| {
-                result.status == terminal_session_recovery_result::Status::Missing as i32
-            })
-            .count();
-        let invalid = results
-            .iter()
-            .filter(|result| {
-                result.status == terminal_session_recovery_result::Status::Invalid as i32
-            })
-            .count();
         tracing::info!(
-            executor_kind = "boxlite",
+            executor_kind = crate::config::EXECUTOR_KIND,
             discovered = recovered_names.len() + orphan_cleaned,
             candidate = candidates.len(),
             recovered = recovered_names.len(),
@@ -1175,7 +1105,6 @@ impl TerminalSessionManager {
         sessions.insert(
             session_id.to_owned(),
             TerminalSession {
-                session_id: session_id.to_owned(),
                 box_id,
                 volume_key,
                 volume_lease,
@@ -1254,33 +1183,17 @@ impl TerminalSessionManager {
         }
     }
 
-    async fn wait_for_pending_cleanups(&self) {
-        loop {
-            if self.pending_cleanups.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            self.cleanup_done.notified().await;
-        }
-    }
-
     fn release_capacity_reservation(&self) {
-        let released = self.active_session_reservations.fetch_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |count| count.checked_sub(1),
+        decrement_atomic(
+            &self.active_session_reservations,
+            "terminal capacity reservation underflow",
         );
-        debug_assert!(released.is_ok(), "terminal capacity reservation underflow");
     }
 
     fn finish_tracked_cleanup(&self) {
-        let released =
-            self.pending_cleanups
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                    count.checked_sub(1)
-                });
-        debug_assert!(
-            released.is_ok(),
-            "pending terminal cleanup counter underflow"
+        decrement_atomic(
+            &self.pending_cleanups,
+            "pending terminal cleanup counter underflow",
         );
         self.cleanup_done.notify_one();
     }
@@ -1301,7 +1214,7 @@ impl TerminalSessionManager {
                     cleaning: None,
                 };
                 if !box_id.trim().is_empty() {
-                    self.backend.remove_box(&box_id).await;
+                    let _ = self.backend.remove_box(&box_id).await;
                 }
             }
             RetiredSession::Volume {
@@ -1335,7 +1248,7 @@ impl TerminalSessionManager {
             (entry.box_id.clone(), entry.volume_lease.clone())
         };
         if !box_id.trim().is_empty() {
-            if !self.backend.remove_volume_box(&box_id).await {
+            if !self.backend.remove_box(&box_id).await {
                 return;
             }
             if let Some(entry) = self.retiring_volumes.lock().await.get_mut(session_id) {
@@ -1404,18 +1317,41 @@ impl TerminalSessionManager {
         &self,
         lease_ttl_sec: Option<i32>,
     ) -> Result<Duration, TerminalOperationError> {
-        let lease_sec = lease_ttl_sec.unwrap_or(self.lease_default_sec as i32);
-        if lease_sec < self.lease_min_sec as i32 || lease_sec > self.lease_max_sec as i32 {
-            return Err(TerminalExecError {
-                code: TERMINAL_EXEC_CODE_INVALID_PAYLOAD.to_owned(),
-                message: format!(
-                    "lease_ttl_sec must be between {} and {}",
-                    self.lease_min_sec, self.lease_max_sec
-                ),
-            }
+        let lease_sec = lease_ttl_sec.unwrap_or(self.cfg.lease_default_sec as i32);
+        if lease_sec < self.cfg.lease_min_sec as i32 || lease_sec > self.cfg.lease_max_sec as i32 {
+            return Err(TerminalExecError::invalid_payload(format!(
+                "lease_ttl_sec must be between {} and {}",
+                self.cfg.lease_min_sec, self.cfg.lease_max_sec
+            ))
             .into());
         }
         Ok(Duration::from_secs(lease_sec as u64))
+    }
+
+    fn claim_active_session_locked(
+        &self,
+        session_id: &str,
+        session: &mut TerminalSession,
+        lease_target: Option<SystemTime>,
+        volume_key: &str,
+    ) -> Result<ClaimedSession, TerminalOperationError> {
+        if !volume_key.is_empty() && session.volume_key != volume_key {
+            return Err(TerminalExecError::invalid_payload("session volume mismatch").into());
+        }
+        if session.inflight >= self.cfg.session_max_inflight {
+            return Err(TerminalExecError::session_busy(TERMINAL_EXEC_BUSY_MESSAGE).into());
+        }
+        session.inflight += 1;
+        if let Some(target) = lease_target {
+            if session.lease_expires_at < target {
+                session.lease_expires_at = target;
+            }
+        }
+        Ok(ClaimedSession {
+            session_id: session_id.to_owned(),
+            ready_rx: session.ready_tx.subscribe(),
+            created: false,
+        })
     }
 
     /// Reserves one inflight slot, creating the session when needed. An empty
@@ -1430,7 +1366,7 @@ impl TerminalSessionManager {
         let mut sessions = self.sessions.lock().await;
         if self.closed.load(Ordering::SeqCst) {
             return Err(TerminalOperationError::ExecutionFailed(
-                "terminal session manager is closed".to_owned(),
+                TERMINAL_MANAGER_CLOSED_MESSAGE.to_owned(),
             ));
         }
         if session_id.is_empty() {
@@ -1443,52 +1379,21 @@ impl TerminalSessionManager {
         }
 
         match sessions.get_mut(&session_id) {
-            Some(session) if !session.destroying => {
-                if !volume_key.is_empty() && session.volume_key != volume_key {
-                    return Err(TerminalExecError {
-                        code: TERMINAL_EXEC_CODE_INVALID_PAYLOAD.into(),
-                        message: "session volume mismatch".into(),
-                    }
-                    .into());
-                }
-                if session.inflight >= self.session_max_inflight {
-                    return Err(TerminalExecError {
-                        code: TERMINAL_EXEC_CODE_SESSION_BUSY.to_owned(),
-                        message: TERMINAL_EXEC_BUSY_MESSAGE.to_owned(),
-                    }
-                    .into());
-                }
-                session.inflight += 1;
-                if session.lease_expires_at < lease_target {
-                    session.lease_expires_at = lease_target;
-                }
-                Ok(ClaimedSession {
-                    session_id: session.session_id.clone(),
-                    ready_rx: session.ready_tx.subscribe(),
-                    created: false,
-                })
-            }
+            Some(session) if !session.destroying => self.claim_active_session_locked(
+                &session_id,
+                session,
+                Some(lease_target),
+                volume_key,
+            ),
             // A session pending destruction still owns its id, so it is reported
             // as missing rather than being silently replaced.
-            Some(_) => Err(TerminalExecError {
-                code: TERMINAL_EXEC_CODE_SESSION_NOT_FOUND.to_owned(),
-                message: TERMINAL_EXEC_NO_SESSION_MESSAGE.to_owned(),
-            }
-            .into()),
+            Some(_) => Err(TerminalExecError::session_not_found().into()),
             None => {
                 if self.retiring_volumes.lock().await.contains_key(&session_id) {
-                    return Err(TerminalExecError {
-                        code: TERMINAL_EXEC_CODE_SESSION_BUSY.to_owned(),
-                        message: "volume release pending".to_owned(),
-                    }
-                    .into());
+                    return Err(TerminalExecError::session_busy("volume release pending").into());
                 }
                 if !create_if_missing {
-                    return Err(TerminalExecError {
-                        code: TERMINAL_EXEC_CODE_SESSION_NOT_FOUND.to_owned(),
-                        message: TERMINAL_EXEC_NO_SESSION_MESSAGE.to_owned(),
-                    }
-                    .into());
+                    return Err(TerminalExecError::session_not_found().into());
                 }
                 self.insert_pending_session(&mut sessions, session_id, lease_target, volume_key)
             }
@@ -1502,21 +1407,17 @@ impl TerminalSessionManager {
         lease_target: SystemTime,
         volume_key: &str,
     ) -> Result<ClaimedSession, TerminalOperationError> {
-        if self.max_active_sessions > 0
-            && self.active_session_reservations.load(Ordering::SeqCst) >= self.max_active_sessions
+        if self.cfg.max_active_sessions > 0
+            && self.active_session_reservations.load(Ordering::SeqCst)
+                >= self.cfg.max_active_sessions
         {
-            return Err(TerminalExecError {
-                code: TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED.to_owned(),
-                message: TERMINAL_EXEC_CAPACITY_MESSAGE.to_owned(),
-            }
-            .into());
+            return Err(TerminalExecError::capacity_exceeded().into());
         }
 
         let (ready_tx, ready_rx) = watch::channel(SessionReadyState::Pending);
         sessions.insert(
             session_id.clone(),
             TerminalSession {
-                session_id: session_id.clone(),
                 volume_key: volume_key.to_owned(),
                 volume_lease: String::new(),
                 box_id: String::new(),
@@ -1544,81 +1445,36 @@ impl TerminalSessionManager {
         let mut sessions = self.sessions.lock().await;
         if self.closed.load(Ordering::SeqCst) {
             return Err(TerminalOperationError::ExecutionFailed(
-                "terminal session manager is closed".to_owned(),
+                TERMINAL_MANAGER_CLOSED_MESSAGE.to_owned(),
             ));
         }
         match sessions.get_mut(session_id) {
             Some(session) if !session.destroying => {
-                if session.inflight >= self.session_max_inflight {
-                    return Err(TerminalExecError {
-                        code: TERMINAL_EXEC_CODE_SESSION_BUSY.to_owned(),
-                        message: TERMINAL_EXEC_BUSY_MESSAGE.to_owned(),
-                    }
-                    .into());
-                }
-                session.inflight += 1;
-                Ok(ClaimedSession {
-                    session_id: session.session_id.clone(),
-                    ready_rx: session.ready_tx.subscribe(),
-                    created: false,
-                })
+                self.claim_active_session_locked(session_id, session, None, "")
             }
-            _ => Err(TerminalExecError {
-                code: TERMINAL_EXEC_CODE_SESSION_NOT_FOUND.to_owned(),
-                message: TERMINAL_EXEC_NO_SESSION_MESSAGE.to_owned(),
-            }
-            .into()),
+            _ => Err(TerminalExecError::session_not_found().into()),
         }
     }
 
-    /// Publishes a successfully created box to everyone waiting on the session.
-    /// Returns false when shutdown already retired the pending session.
-    async fn publish_session_ready(
+    async fn publish_session_outcome(
         &self,
         session_id: &str,
-        box_id: &str,
-        volume_lease: &str,
+        box_id: String,
+        volume_lease: String,
+        state: SessionReadyState,
     ) -> bool {
         let mut sessions = self.sessions.lock().await;
         let Some(session) = sessions.get_mut(session_id) else {
             return false;
         };
-        session.box_id = box_id.to_owned();
-        session.volume_lease = volume_lease.to_owned();
-        let _ = session
-            .ready_tx
-            .send(SessionReadyState::Ready(box_id.to_owned()));
+        session.box_id = box_id;
+        session.volume_lease = volume_lease;
+        let _ = session.ready_tx.send(state);
         true
     }
 
-    /// Publishes a creation failure so waiters fail with the creator's error
-    /// instead of hanging or running against a box that never existed.
-    async fn publish_session_failed(
-        &self,
-        session_id: &str,
-        failure: &VolumeBoxCreateError,
-    ) -> bool {
-        let mut sessions = self.sessions.lock().await;
-        let Some(session) = sessions.get_mut(session_id) else {
-            return false;
-        };
-        session.box_id = failure.box_id.clone();
-        session.volume_lease = failure.volume_lease.clone();
-        let _ = session
-            .ready_tx
-            .send(SessionReadyState::Failed(failure.error.clone()));
-        true
-    }
-
-    async fn cleanup_untracked_creation(&self, is_volume: bool, box_id: &str, volume_lease: &str) {
-        let removed = if box_id.is_empty() {
-            true
-        } else if is_volume {
-            self.backend.remove_volume_box(box_id).await
-        } else {
-            self.backend.remove_box(box_id).await;
-            true
-        };
+    async fn cleanup_untracked_creation(&self, box_id: &str, volume_lease: &str) {
+        let removed = box_id.is_empty() || self.backend.remove_box(box_id).await;
         if removed && !volume_lease.is_empty() {
             self.backend.release_volume(volume_lease).await;
         }
@@ -1631,33 +1487,22 @@ impl TerminalSessionManager {
         deadline_unix_ms: i64,
     ) -> Result<String, TerminalOperationError> {
         let mut ready_rx = claimed.ready_rx.clone();
-        let state = match boxlite_runtime::remaining_until_deadline(deadline_unix_ms) {
-            Some(remaining) if remaining.is_zero() => {
-                return Err(TerminalOperationError::DeadlineExceeded);
-            }
-            Some(remaining) => tokio::time::timeout(
-                remaining,
-                ready_rx.wait_for(|state| !matches!(state, SessionReadyState::Pending)),
-            )
-            .await
-            .map_err(|_| TerminalOperationError::DeadlineExceeded)?
-            .map(|state| state.clone()),
-            None => ready_rx
-                .wait_for(|state| !matches!(state, SessionReadyState::Pending))
-                .await
-                .map(|state| state.clone()),
-        };
+        let state = boxlite_runtime::run_with_deadline(
+            deadline_unix_ms,
+            ready_rx.wait_for(|state| !matches!(state, SessionReadyState::Pending)),
+        )
+        .await
+        .map_err(|()| TerminalOperationError::DeadlineExceeded)?
+        .map(|state| state.clone());
 
         match state {
             Ok(SessionReadyState::Ready(box_id)) => Ok(box_id),
             Ok(SessionReadyState::Failed(error)) => Err(error),
             // Pending is excluded by the predicate; a receive error means the
             // session was dropped while we waited.
-            Ok(SessionReadyState::Pending) | Err(_) => Err(TerminalExecError {
-                code: TERMINAL_EXEC_CODE_SESSION_NOT_FOUND.to_owned(),
-                message: TERMINAL_EXEC_NO_SESSION_MESSAGE.to_owned(),
+            Ok(SessionReadyState::Pending) | Err(_) => {
+                Err(TerminalExecError::session_not_found().into())
             }
-            .into()),
         }
     }
 
@@ -1665,13 +1510,26 @@ impl TerminalSessionManager {
     /// that already produced a result still reports success here, even if the
     /// session is being torn down: the work completed and its output is valid.
     async fn release_session(&self, session_id: &str) -> Option<SystemTime> {
+        self.release_session_inner(session_id, false).await
+    }
+
+    /// Retires the caller's slot and marks the session for destruction. The box
+    /// survives until the last concurrent command drains, so one command's
+    /// timeout cannot kill its siblings.
+    async fn release_and_destroy_session(&self, session_id: &str) {
+        let _ = self.release_session_inner(session_id, true).await;
+    }
+
+    async fn release_session_inner(&self, session_id: &str, destroy: bool) -> Option<SystemTime> {
         let (lease, retired) = {
             let mut sessions = self.sessions.lock().await;
             let session = sessions.get_mut(session_id)?;
+            if destroy {
+                session.destroying = true;
+            }
             session.inflight = session.inflight.saturating_sub(1);
             let lease = session.lease_expires_at;
-            let reclaim = session.destroying && session.inflight == 0;
-            let retired = if reclaim {
+            let retired = if session.destroying && session.inflight == 0 {
                 let mut retiring = self.retiring_volumes.lock().await;
                 sessions.remove(session_id).map(|session| {
                     self.retire_session_locked(&mut retiring, session_id.to_owned(), session, true)
@@ -1688,39 +1546,6 @@ impl TerminalSessionManager {
         Some(lease)
     }
 
-    /// Retires the caller's slot and marks the session for destruction. The box
-    /// survives until the last concurrent command drains, so one command's
-    /// timeout cannot kill its siblings.
-    async fn release_and_destroy_session(&self, session_id: &str) {
-        let retired = {
-            let mut sessions = self.sessions.lock().await;
-            match sessions.get_mut(session_id) {
-                Some(session) => {
-                    session.destroying = true;
-                    session.inflight = session.inflight.saturating_sub(1);
-                    if session.inflight == 0 {
-                        let mut retiring = self.retiring_volumes.lock().await;
-                        sessions.remove(session_id).map(|session| {
-                            self.retire_session_locked(
-                                &mut retiring,
-                                session_id.to_owned(),
-                                session,
-                                true,
-                            )
-                        })
-                    } else {
-                        None
-                    }
-                }
-                None => None,
-            }
-        };
-
-        if let Some(retired) = retired {
-            self.cleanup_retired_session(retired).await;
-        }
-    }
-
     #[cfg(test)]
     async fn insert_test_session(
         &self,
@@ -1734,7 +1559,6 @@ impl TerminalSessionManager {
         sessions.insert(
             session_id.to_owned(),
             TerminalSession {
-                session_id: session_id.to_owned(),
                 box_id: box_id.to_owned(),
                 volume_key: String::new(),
                 volume_lease: String::new(),
@@ -1788,11 +1612,7 @@ impl ResourceFailure {
                 destroy: true,
             },
             BoxliteCommandError::MissingBox => Self {
-                error: TerminalExecError {
-                    code: TERMINAL_EXEC_CODE_SESSION_NOT_FOUND.to_owned(),
-                    message: TERMINAL_EXEC_NO_SESSION_MESSAGE.to_owned(),
-                }
-                .into(),
+                error: TerminalExecError::session_not_found().into(),
                 destroy: true,
             },
             BoxliteCommandError::ExecutionFailed(message) => Self {
@@ -1813,39 +1633,32 @@ impl BoxliteTerminalBackend {
     }
 }
 
-#[async_trait]
+#[tonic::async_trait]
 impl TerminalBackend for BoxliteTerminalBackend {
     async fn create_session_box(
-        &self,
-        session_id: &str,
-        _volume_key: &str,
-        shutdown: CancellationToken,
-        deadline_unix_ms: i64,
-    ) -> Result<String, TerminalOperationError> {
-        let name = terminal_session_resource_name(session_id);
-        boxlite_runtime::create_terminal_session_box(
-            &self.cfg,
-            &name,
-            None,
-            shutdown,
-            deadline_unix_ms,
-        )
-        .await
-        .map_err(|(err, _)| map_boxlite_terminal_error(err))
-    }
-
-    async fn create_volume_session_box(
         &self,
         session_id: &str,
         volume_key: &str,
         shutdown: CancellationToken,
         deadline_unix_ms: i64,
-    ) -> Result<CreatedVolumeBox, VolumeBoxCreateError> {
+    ) -> Result<CreatedBox, BoxCreateError> {
         let name = terminal_session_resource_name(session_id);
-        let unavailable = || TerminalExecError {
-            code: "volume_unavailable".into(),
-            message: "persistent volume could not be acquired".into(),
-        };
+        if volume_key.is_empty() {
+            let box_id = boxlite_runtime::create_terminal_session_box(
+                &self.cfg,
+                &name,
+                None,
+                shutdown,
+                deadline_unix_ms,
+            )
+            .await
+            .map_err(|(err, _)| map_boxlite_terminal_error(err))?;
+            return Ok(CreatedBox {
+                box_id,
+                volume_lease: String::new(),
+            });
+        }
+
         let (_guard, lease) = boxlite_runtime::await_with_shutdown_and_deadline(
             async {
                 let guard = crate::volume::LIFECYCLE.read().await;
@@ -1853,7 +1666,10 @@ impl TerminalBackend for BoxliteTerminalBackend {
                     .await
                     .map_err(|error| {
                         tracing::warn!(%error, "persistent volume attach failed");
-                        TerminalOperationError::from(unavailable())
+                        TerminalOperationError::from(TerminalExecError::new(
+                            "volume_unavailable",
+                            "persistent volume could not be acquired",
+                        ))
                     })?;
                 Ok((guard, lease))
             },
@@ -1872,11 +1688,11 @@ impl TerminalBackend for BoxliteTerminalBackend {
         )
         .await
         {
-            Ok(box_id) => Ok(CreatedVolumeBox {
+            Ok(box_id) => Ok(CreatedBox {
                 box_id,
                 volume_lease: lease.id,
             }),
-            Err((err, surviving_box_id)) => Err(VolumeBoxCreateError {
+            Err((err, surviving_box_id)) => Err(BoxCreateError {
                 error: map_boxlite_terminal_error(err),
                 box_id: surviving_box_id,
                 volume_lease: lease.id,
@@ -1899,6 +1715,7 @@ impl TerminalBackend for BoxliteTerminalBackend {
     async fn release_unused_volumes(&self, managed_sessions: &HashSet<String>) {
         boxlite_runtime::release_unused_volumes(&self.cfg, managed_sessions).await;
     }
+
     async fn cleanup_orphan_session_boxes(&self, expected_names: &HashSet<String>) -> usize {
         boxlite_runtime::cleanup_orphan_terminal_session_boxes(&self.cfg, expected_names).await
     }
@@ -1948,11 +1765,7 @@ impl TerminalBackend for BoxliteTerminalBackend {
         .await
     }
 
-    async fn remove_box(&self, box_id: &str) {
-        let _ = boxlite_runtime::remove_box(&self.cfg, box_id).await;
-    }
-
-    async fn remove_volume_box(&self, box_id: &str) -> bool {
+    async fn remove_box(&self, box_id: &str) -> bool {
         boxlite_runtime::remove_box(&self.cfg, box_id).await
     }
 
@@ -2008,8 +1821,7 @@ fn truncate_by_bytes(value: &str, max_bytes: usize) -> (String, bool) {
 
 fn normalize_terminal_resource_action(action: &str) -> Option<&'static str> {
     match action.trim().to_ascii_lowercase().as_str() {
-        "" => Some(TERMINAL_RESOURCE_ACTION_VALIDATE),
-        TERMINAL_RESOURCE_ACTION_VALIDATE => Some(TERMINAL_RESOURCE_ACTION_VALIDATE),
+        "" | TERMINAL_RESOURCE_ACTION_VALIDATE => Some(TERMINAL_RESOURCE_ACTION_VALIDATE),
         TERMINAL_RESOURCE_ACTION_READ => Some(TERMINAL_RESOURCE_ACTION_READ),
         TERMINAL_RESOURCE_ACTION_EXPORT => Some(TERMINAL_RESOURCE_ACTION_EXPORT),
         _ => None,
@@ -2057,8 +1869,7 @@ async fn put_file_to_signed_url(
     file_path: &Path,
     headers: &HashMap<String, String>,
 ) -> Result<(), String> {
-    let upload_path = file_path.to_path_buf();
-    let file = tokio::fs::File::open(&upload_path)
+    let file = tokio::fs::File::open(file_path)
         .await
         .map_err(|err| format!("open export file: {err}"))?;
     let file_size = file
@@ -2072,10 +1883,9 @@ async fn put_file_to_signed_url(
         .header(reqwest::header::CONTENT_LENGTH, file_size.to_string());
     for (key, value) in headers {
         let trimmed_key = key.trim();
-        if trimmed_key.is_empty() {
-            continue;
+        if !trimmed_key.is_empty() {
+            request = request.header(trimmed_key, value);
         }
-        request = request.header(trimmed_key, value);
     }
     let response = request
         .body(payload)
@@ -2094,10 +1904,7 @@ async fn put_file_to_signed_url(
     let message = if body.trim().is_empty() {
         status
             .canonical_reason()
-            .unwrap_or_else(|| match status {
-                StatusCode::BAD_REQUEST => "Bad Request",
-                _ => status.as_str(),
-            })
+            .unwrap_or(status.as_str())
             .to_owned()
     } else {
         body.trim().to_owned()
@@ -2112,10 +1919,9 @@ fn to_unix_millis(time: SystemTime) -> i64 {
 }
 
 fn system_time_from_unix_millis(value: i64) -> Option<SystemTime> {
-    if value <= 0 {
-        return None;
-    }
-    SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(value as u64))
+    (value > 0)
+        .then(|| SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(value as u64)))
+        .flatten()
 }
 
 fn serialize_resource_blob<S>(blob: &[u8], serializer: S) -> Result<S::Ok, S::Error>
@@ -2125,6 +1931,7 @@ where
     serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(blob))
 }
 
+#[cfg(test)]
 fn deserialize_resource_blob<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -2138,57 +1945,272 @@ where
         .map_err(serde::de::Error::custom)
 }
 
-struct TempPathGuard {
-    path: PathBuf,
-}
-
-impl TempPathGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path }
-    }
-}
+struct TempPathGuard(PathBuf);
 
 impl Drop for TempPathGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use tokio::sync::Notify;
 
-    struct RecoveryBackend {
-        boxes: Mutex<HashMap<String, String>>,
-        expected_names: Mutex<HashSet<String>>,
-    }
-
-    impl RecoveryBackend {
-        fn new(session_id: &str, box_id: &str) -> Arc<Self> {
-            Arc::new(Self {
-                boxes: Mutex::new(HashMap::from([(session_id.to_owned(), box_id.to_owned())])),
-                expected_names: Mutex::new(HashSet::new()),
-            })
+    impl Default for TerminalSessionManagerConfig {
+        fn default() -> Self {
+            Self {
+                lease_min_sec: 60,
+                lease_max_sec: 1800,
+                lease_default_sec: 60,
+                output_limit_bytes: 1024,
+                export_max_bytes: 0,
+                session_max_inflight: 1,
+                max_active_sessions: 0,
+            }
         }
     }
 
-    #[async_trait]
-    impl TerminalBackend for RecoveryBackend {
+    /// A gate that never loses a wakeup, unlike `Notify::notify_waiters`.
+    struct Gate {
+        tx: watch::Sender<bool>,
+    }
+
+    impl Gate {
+        fn new() -> Self {
+            Self {
+                tx: watch::channel(false).0,
+            }
+        }
+
+        async fn wait(&self) {
+            let mut rx = self.tx.subscribe();
+            let _ = rx.wait_for(|open| *open).await;
+        }
+
+        fn open(&self) {
+            let _ = self.tx.send_replace(true);
+        }
+    }
+
+    enum CreateBehavior {
+        Sequential,
+        Fixed(String),
+        Volume,
+        Deadline,
+        FixedResult(Result<String, TerminalOperationError>),
+    }
+
+    enum ExecBehavior {
+        Stateful,
+        Timeout,
+        BlockOn(&'static str),
+        BlockAll,
+        Sibling,
+    }
+
+    enum ResourceBehavior {
+        Default,
+        Empty,
+        Timeout,
+        BlockAll,
+        Domain { stdout: String, exit_code: i32 },
+    }
+
+    struct MockBackend {
+        create_behavior: CreateBehavior,
+        exec_behavior: ExecBehavior,
+        resource_behavior: ResourceBehavior,
+        copy_timeout: bool,
+        proxy_ports: Vec<u16>,
+
+        create_blocked: AtomicBool,
+        ignore_shutdown: AtomicBool,
+        fail_next_create: AtomicBool,
+        fail_create_after_attach: AtomicBool,
+        remove_blocked: AtomicBool,
+        remove_box_ok: AtomicBool,
+        release_volume_ok: AtomicBool,
+
+        create_started: Gate,
+        create_gate: Gate,
+        remove_started: Gate,
+        remove_gate: Gate,
+        exec_started: Gate,
+        exec_gate: Gate,
+        resource_started: Gate,
+        resource_gate: Gate,
+
+        next_box: Mutex<u32>,
+        persisted: Mutex<HashMap<String, String>>,
+        removed: Mutex<Vec<String>>,
+        released_leases: Mutex<Vec<String>>,
+        exec_box_ids: Mutex<Vec<String>>,
+        started_execs: Mutex<u32>,
+        recovery_boxes: Mutex<HashMap<String, String>>,
+        expected_names: Mutex<HashSet<String>>,
+    }
+
+    impl Default for MockBackend {
+        fn default() -> Self {
+            Self {
+                create_behavior: CreateBehavior::Sequential,
+                exec_behavior: ExecBehavior::Stateful,
+                resource_behavior: ResourceBehavior::Default,
+                copy_timeout: false,
+                proxy_ports: vec![8080],
+                create_blocked: AtomicBool::new(false),
+                ignore_shutdown: AtomicBool::new(false),
+                fail_next_create: AtomicBool::new(false),
+                fail_create_after_attach: AtomicBool::new(false),
+                remove_blocked: AtomicBool::new(false),
+                remove_box_ok: AtomicBool::new(true),
+                release_volume_ok: AtomicBool::new(true),
+                create_started: Gate::new(),
+                create_gate: Gate::new(),
+                remove_started: Gate::new(),
+                remove_gate: Gate::new(),
+                exec_started: Gate::new(),
+                exec_gate: Gate::new(),
+                resource_started: Gate::new(),
+                resource_gate: Gate::new(),
+                next_box: Mutex::new(0),
+                persisted: Mutex::new(HashMap::new()),
+                removed: Mutex::new(Vec::new()),
+                released_leases: Mutex::new(Vec::new()),
+                exec_box_ids: Mutex::new(Vec::new()),
+                started_execs: Mutex::new(0),
+                recovery_boxes: Mutex::new(HashMap::new()),
+                expected_names: Mutex::new(HashSet::new()),
+            }
+        }
+    }
+
+    impl MockBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        fn with(f: impl FnOnce(&mut Self)) -> Arc<Self> {
+            let mut backend = Self::default();
+            f(&mut backend);
+            Arc::new(backend)
+        }
+
+        fn recovery(session_id: &str, box_id: &str) -> Arc<Self> {
+            Self::with(|b| {
+                b.create_behavior = CreateBehavior::FixedResult(Err(
+                    TerminalOperationError::ExecutionFailed("unexpected create".to_owned()),
+                ));
+                b.recovery_boxes =
+                    Mutex::new(HashMap::from([(session_id.to_owned(), box_id.to_owned())]));
+            })
+        }
+
+        async fn started_count(&self) -> u32 {
+            *self.started_execs.lock().await
+        }
+    }
+
+    fn ok_output(stdout: impl Into<String>) -> CollectedExecOutput {
+        CollectedExecOutput {
+            stdout: stdout.into(),
+            stderr: String::new(),
+            exit_code: 0,
+        }
+    }
+
+    #[tonic::async_trait]
+    impl TerminalBackend for MockBackend {
         async fn create_session_box(
             &self,
-            _session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            Err(TerminalOperationError::ExecutionFailed(
-                "unexpected create".to_owned(),
-            ))
+            session_id: &str,
+            volume_key: &str,
+            shutdown: CancellationToken,
+            deadline_unix_ms: i64,
+        ) -> Result<CreatedBox, BoxCreateError> {
+            if self.fail_next_create.swap(false, Ordering::SeqCst) {
+                return Err(TerminalOperationError::ExecutionFailed("create failed".into()).into());
+            }
+            if self.create_blocked.load(Ordering::SeqCst) {
+                self.create_started.open();
+                if self.ignore_shutdown.load(Ordering::SeqCst) {
+                    self.create_gate.wait().await;
+                } else {
+                    tokio::select! {
+                        _ = self.create_gate.wait() => {}
+                        _ = shutdown.cancelled() => {
+                            return Err(TerminalOperationError::ExecutionFailed(
+                                TERMINAL_MANAGER_CLOSED_MESSAGE.to_owned(),
+                            ).into());
+                        }
+                    }
+                }
+            }
+            match &self.create_behavior {
+                CreateBehavior::Sequential => {
+                    let mut next = self.next_box.lock().await;
+                    *next += 1;
+                    Ok(CreatedBox {
+                        box_id: format!("box-{next}"),
+                        volume_lease: String::new(),
+                    })
+                }
+                CreateBehavior::Fixed(id) => Ok(CreatedBox {
+                    box_id: id.clone(),
+                    volume_lease: String::new(),
+                }),
+                CreateBehavior::Volume => {
+                    if volume_key.is_empty() {
+                        return Ok(CreatedBox {
+                            box_id: format!("ephemeral-{session_id}"),
+                            volume_lease: String::new(),
+                        });
+                    }
+                    let box_id = format!("vol-box-{session_id}");
+                    let volume_lease = format!("lease-{session_id}");
+                    if self.fail_create_after_attach.load(Ordering::SeqCst) {
+                        return Err(BoxCreateError {
+                            error: TerminalOperationError::ExecutionFailed("start failed".into()),
+                            box_id,
+                            volume_lease,
+                        });
+                    }
+                    Ok(CreatedBox {
+                        box_id,
+                        volume_lease,
+                    })
+                }
+                CreateBehavior::Deadline => {
+                    self.create_started.open();
+                    let Some(remaining) =
+                        boxlite_runtime::remaining_until_deadline(deadline_unix_ms)
+                    else {
+                        return Err(TerminalOperationError::ExecutionFailed(
+                            "test creation deadline is required".into(),
+                        )
+                        .into());
+                    };
+                    if remaining.is_zero() {
+                        return Err(TerminalOperationError::DeadlineExceeded.into());
+                    }
+                    tokio::select! {
+                        _ = shutdown.cancelled() => Err(TerminalOperationError::ExecutionFailed(
+                            TERMINAL_MANAGER_CLOSED_MESSAGE.to_owned(),
+                        ).into()),
+                        _ = tokio::time::sleep(remaining) => Err(TerminalOperationError::DeadlineExceeded.into()),
+                    }
+                }
+                CreateBehavior::FixedResult(result) => match result {
+                    Ok(box_id) => Ok(CreatedBox {
+                        box_id: box_id.clone(),
+                        volume_lease: String::new(),
+                    }),
+                    Err(err) => Err(err.clone().into()),
+                },
+            }
         }
 
         async fn recover_session_box(
@@ -2196,7 +2218,7 @@ mod tests {
             session_id: &str,
         ) -> Result<Option<(String, String, String)>, TerminalOperationError> {
             Ok(self
-                .boxes
+                .recovery_boxes
                 .lock()
                 .await
                 .get(session_id)
@@ -2211,106 +2233,53 @@ mod tests {
 
         async fn exec_shell_command(
             &self,
-            _box_id: &str,
-            _command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            Ok(CollectedExecOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            Err(BoxliteCommandError::ExecutionFailed(
-                "unexpected resource probe".to_owned(),
-            ))
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            _host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            Err(BoxliteCommandError::ExecutionFailed(
-                "unexpected copy".to_owned(),
-            ))
-        }
-
-        async fn remove_box(&self, _box_id: &str) {}
-    }
-
-    struct StatefulShellBackend {
-        next_box: Mutex<u32>,
-        persisted: Mutex<HashMap<String, String>>,
-        removed: Mutex<Vec<String>>,
-    }
-
-    impl StatefulShellBackend {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                next_box: Mutex::new(0),
-                persisted: Mutex::new(HashMap::new()),
-                removed: Mutex::new(Vec::new()),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl TerminalBackend for StatefulShellBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            let mut next = self.next_box.lock().await;
-            *next += 1;
-            Ok(format!("box-{next}"))
-        }
-
-        async fn exec_shell_command(
-            &self,
             box_id: &str,
             command: &str,
             _deadline_unix_ms: i64,
         ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            let mut persisted = self.persisted.lock().await;
-            match command {
-                "set-persist-value" => {
-                    persisted.insert(box_id.to_owned(), "persisted\n".to_owned());
-                    Ok(CollectedExecOutput {
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        exit_code: 0,
-                    })
+            self.exec_box_ids.lock().await.push(box_id.to_owned());
+            match self.exec_behavior {
+                ExecBehavior::Stateful => {
+                    let mut persisted = self.persisted.lock().await;
+                    match command {
+                        "set-persist-value" => {
+                            persisted.insert(box_id.to_owned(), "persisted\n".to_owned());
+                            Ok(ok_output(""))
+                        }
+                        "get-persist-value" => Ok(ok_output(
+                            persisted.get(box_id).cloned().unwrap_or_default(),
+                        )),
+                        "big-output" => Ok(CollectedExecOutput {
+                            stdout: "1234567890".to_owned(),
+                            stderr: "abcdefghij".to_owned(),
+                            exit_code: 0,
+                        }),
+                        other => Ok(ok_output(other)),
+                    }
                 }
-                "get-persist-value" => Ok(CollectedExecOutput {
-                    stdout: persisted.get(box_id).cloned().unwrap_or_default(),
-                    stderr: String::new(),
-                    exit_code: 0,
-                }),
-                "big-output" => Ok(CollectedExecOutput {
-                    stdout: "1234567890".to_owned(),
-                    stderr: "abcdefghij".to_owned(),
-                    exit_code: 0,
-                }),
-                other => Ok(CollectedExecOutput {
-                    stdout: other.to_owned(),
-                    stderr: String::new(),
-                    exit_code: 0,
-                }),
+                ExecBehavior::Timeout => Err(BoxliteCommandError::DeadlineExceeded),
+                ExecBehavior::BlockOn(trigger) => {
+                    if command == trigger {
+                        *self.started_execs.lock().await += 1;
+                        self.exec_started.open();
+                        self.exec_gate.wait().await;
+                    }
+                    Ok(ok_output(""))
+                }
+                ExecBehavior::BlockAll => {
+                    self.exec_started.open();
+                    self.exec_gate.wait().await;
+                    Ok(ok_output(""))
+                }
+                ExecBehavior::Sibling => match command {
+                    "sibling" => {
+                        self.exec_started.open();
+                        self.exec_gate.wait().await;
+                        Ok(ok_output("sibling-ok"))
+                    }
+                    "doomed" => Err(BoxliteCommandError::DeadlineExceeded),
+                    _ => Ok(ok_output("")),
+                },
             }
         }
 
@@ -2322,20 +2291,32 @@ mod tests {
             _max_read_bytes: usize,
             _deadline_unix_ms: i64,
         ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            let stdout = match action {
-                TERMINAL_RESOURCE_ACTION_VALIDATE => {
-                    r#"{"mime_type":"text/plain","size_bytes":5}"#.to_owned()
+            match &self.resource_behavior {
+                ResourceBehavior::Default => {
+                    let stdout = match action {
+                        TERMINAL_RESOURCE_ACTION_VALIDATE => {
+                            r#"{"mime_type":"text/plain","size_bytes":5}"#
+                        }
+                        TERMINAL_RESOURCE_ACTION_READ => {
+                            r#"{"mime_type":"text/plain","size_bytes":5,"blob":"aGVsbG8="}"#
+                        }
+                        _ => "",
+                    };
+                    Ok(ok_output(stdout))
                 }
-                TERMINAL_RESOURCE_ACTION_READ => {
-                    r#"{"mime_type":"text/plain","size_bytes":5,"blob":"aGVsbG8="}"#.to_owned()
+                ResourceBehavior::Empty => Ok(ok_output("   ")),
+                ResourceBehavior::Timeout => Err(BoxliteCommandError::DeadlineExceeded),
+                ResourceBehavior::BlockAll => {
+                    self.resource_started.open();
+                    self.resource_gate.wait().await;
+                    Ok(ok_output(r#"{"mime_type":"text/plain","size_bytes":1}"#))
                 }
-                _ => String::new(),
-            };
-            Ok(CollectedExecOutput {
-                stdout,
-                stderr: String::new(),
-                exit_code: 0,
-            })
+                ResourceBehavior::Domain { stdout, exit_code } => Ok(CollectedExecOutput {
+                    stdout: stdout.clone(),
+                    stderr: String::new(),
+                    exit_code: *exit_code,
+                }),
+            }
         }
 
         async fn copy_out_file(
@@ -2345,533 +2326,30 @@ mod tests {
             host_dst: &Path,
             _deadline_unix_ms: i64,
         ) -> Result<(), BoxliteCommandError> {
+            if self.copy_timeout {
+                return Err(BoxliteCommandError::DeadlineExceeded);
+            }
             std::fs::write(host_dst, b"hello")
                 .map_err(|err| BoxliteCommandError::ExecutionFailed(err.to_string()))
         }
 
-        async fn remove_box(&self, box_id: &str) {
+        async fn remove_box(&self, box_id: &str) -> bool {
+            if self.remove_blocked.load(Ordering::SeqCst) {
+                self.remove_started.open();
+                self.remove_gate.wait().await;
+            }
             self.removed.lock().await.push(box_id.to_owned());
+            self.remove_box_ok.load(Ordering::SeqCst)
+        }
+
+        async fn release_volume(&self, lease_id: &str) -> bool {
+            self.released_leases.lock().await.push(lease_id.to_owned());
+            self.release_volume_ok.load(Ordering::SeqCst)
         }
 
         fn proxy_ports(&self) -> Vec<u16> {
-            vec![8080]
+            self.proxy_ports.clone()
         }
-    }
-
-    struct GatedCapacityBackend {
-        create_started: Notify,
-        create_gate: Notify,
-        create_blocked: AtomicBool,
-        ignore_shutdown: AtomicBool,
-        fail_next_create: AtomicBool,
-        remove_started: Notify,
-        remove_gate: Notify,
-        remove_blocked: AtomicBool,
-        removed: Mutex<Vec<String>>,
-    }
-
-    impl GatedCapacityBackend {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                create_started: Notify::new(),
-                create_gate: Notify::new(),
-                create_blocked: AtomicBool::new(false),
-                ignore_shutdown: AtomicBool::new(false),
-                fail_next_create: AtomicBool::new(false),
-                remove_started: Notify::new(),
-                remove_gate: Notify::new(),
-                remove_blocked: AtomicBool::new(false),
-                removed: Mutex::new(Vec::new()),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl TerminalBackend for GatedCapacityBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            if self.fail_next_create.swap(false, Ordering::SeqCst) {
-                return Err(TerminalOperationError::ExecutionFailed(
-                    "create failed".to_owned(),
-                ));
-            }
-            if self.create_blocked.load(Ordering::SeqCst) {
-                self.create_started.notify_one();
-                if self.ignore_shutdown.load(Ordering::SeqCst) {
-                    self.create_gate.notified().await;
-                } else {
-                    tokio::select! {
-                        _ = self.create_gate.notified() => {}
-                        _ = shutdown.cancelled() => {
-                            return Err(TerminalOperationError::ExecutionFailed(
-                                TERMINAL_MANAGER_CLOSED_MESSAGE.to_owned(),
-                            ));
-                        }
-                    }
-                }
-            }
-            Ok("box-capacity".to_owned())
-        }
-
-        async fn exec_shell_command(
-            &self,
-            _box_id: &str,
-            command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            Ok(CollectedExecOutput {
-                stdout: command.to_owned(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            Ok(CollectedExecOutput {
-                stdout: r#"{"mime_type":"text/plain","size_bytes":5}"#.to_owned(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            std::fs::write(host_dst, b"hello")
-                .map_err(|err| BoxliteCommandError::ExecutionFailed(err.to_string()))
-        }
-
-        async fn remove_box(&self, box_id: &str) {
-            if self.remove_blocked.load(Ordering::SeqCst) {
-                self.remove_started.notify_one();
-                self.remove_gate.notified().await;
-            }
-            self.removed.lock().await.push(box_id.to_owned());
-        }
-    }
-
-    struct CreationDeadlineBackend {
-        create_started: Notify,
-    }
-
-    impl CreationDeadlineBackend {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                create_started: Notify::new(),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl TerminalBackend for CreationDeadlineBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            shutdown: CancellationToken,
-            deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            self.create_started.notify_one();
-            let Some(remaining) = boxlite_runtime::remaining_until_deadline(deadline_unix_ms)
-            else {
-                return Err(TerminalOperationError::ExecutionFailed(
-                    "test creation deadline is required".to_owned(),
-                ));
-            };
-            if remaining.is_zero() {
-                return Err(TerminalOperationError::DeadlineExceeded);
-            }
-            tokio::select! {
-                _ = shutdown.cancelled() => Err(TerminalOperationError::ExecutionFailed(
-                    TERMINAL_MANAGER_CLOSED_MESSAGE.to_owned(),
-                )),
-                _ = tokio::time::sleep(remaining) => Err(TerminalOperationError::DeadlineExceeded),
-            }
-        }
-
-        async fn exec_shell_command(
-            &self,
-            _box_id: &str,
-            _command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            _host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn remove_box(&self, _box_id: &str) {}
-    }
-
-    struct BlockingShellBackend {
-        started: Notify,
-        gate: Notify,
-        removed: Mutex<Vec<String>>,
-    }
-
-    #[async_trait]
-    impl TerminalBackend for BlockingShellBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            Ok("box-1".to_owned())
-        }
-
-        async fn exec_shell_command(
-            &self,
-            _box_id: &str,
-            command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            if command == "block-command" {
-                self.started.notify_waiters();
-                self.gate.notified().await;
-            }
-            Ok(CollectedExecOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            _host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn remove_box(&self, box_id: &str) {
-            self.removed.lock().await.push(box_id.to_owned());
-        }
-    }
-
-    struct BlockingMixedBackend {
-        exec_started: Notify,
-        resource_started: Notify,
-        gate: Notify,
-    }
-
-    #[async_trait]
-    impl TerminalBackend for BlockingMixedBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            Ok("box-mixed".to_owned())
-        }
-
-        async fn exec_shell_command(
-            &self,
-            _box_id: &str,
-            _command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            self.exec_started.notify_waiters();
-            self.gate.notified().await;
-            Ok(CollectedExecOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            self.resource_started.notify_waiters();
-            self.gate.notified().await;
-            Ok(CollectedExecOutput {
-                stdout: r#"{"mime_type":"text/plain","size_bytes":1}"#.to_owned(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            std::fs::write(host_dst, b"x")
-                .map_err(|err| BoxliteCommandError::ExecutionFailed(err.to_string()))
-        }
-
-        async fn remove_box(&self, _box_id: &str) {}
-    }
-
-    struct EmptyResourceBackend;
-
-    #[async_trait]
-    impl TerminalBackend for EmptyResourceBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            unreachable!()
-        }
-
-        async fn exec_shell_command(
-            &self,
-            _box_id: &str,
-            _command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            Ok(CollectedExecOutput {
-                stdout: "   ".to_owned(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            _host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn remove_box(&self, _box_id: &str) {}
-    }
-
-    struct TimeoutShellBackend {
-        removed: Mutex<Vec<String>>,
-    }
-
-    #[async_trait]
-    impl TerminalBackend for TimeoutShellBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            Ok("box-timeout".to_owned())
-        }
-
-        async fn exec_shell_command(
-            &self,
-            _box_id: &str,
-            _command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            Err(BoxliteCommandError::DeadlineExceeded)
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            Err(BoxliteCommandError::DeadlineExceeded)
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            _host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            Err(BoxliteCommandError::DeadlineExceeded)
-        }
-
-        async fn remove_box(&self, box_id: &str) {
-            self.removed.lock().await.push(box_id.to_owned());
-        }
-    }
-
-    struct ResourceTimeoutBackend {
-        removed: Mutex<Vec<String>>,
-    }
-
-    #[async_trait]
-    impl TerminalBackend for ResourceTimeoutBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            Ok("box-resource-timeout".to_owned())
-        }
-
-        async fn exec_shell_command(
-            &self,
-            _box_id: &str,
-            _command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            Ok(CollectedExecOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            Err(BoxliteCommandError::DeadlineExceeded)
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            _host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn remove_box(&self, box_id: &str) {
-            self.removed.lock().await.push(box_id.to_owned());
-        }
-    }
-
-    struct DomainResourceBackend {
-        stdout: String,
-        exit_code: i32,
-    }
-
-    #[async_trait]
-    impl TerminalBackend for DomainResourceBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            Ok("box-domain".to_owned())
-        }
-
-        async fn exec_shell_command(
-            &self,
-            _box_id: &str,
-            _command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            Ok(CollectedExecOutput {
-                stdout: self.stdout.clone(),
-                stderr: String::new(),
-                exit_code: self.exit_code,
-            })
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            _host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn remove_box(&self, _box_id: &str) {}
     }
 
     #[derive(Debug)]
@@ -2913,11 +2391,9 @@ mod tests {
                 .lines()
                 .find_map(|line| {
                     let (name, value) = line.split_once(':')?;
-                    if name.eq_ignore_ascii_case("content-length") {
-                        value.trim().parse::<usize>().ok()
-                    } else {
-                        None
-                    }
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
                 })
                 .unwrap_or(0);
 
@@ -2940,22 +2416,71 @@ mod tests {
         (format!("http://{address}/upload"), body_rx)
     }
 
+    fn exec_req(session_id: &str, command: &str, create_if_missing: bool) -> TerminalExecRequest {
+        TerminalExecRequest {
+            command: command.to_owned(),
+            session_id: session_id.to_owned(),
+            create_if_missing,
+            ..Default::default()
+        }
+    }
+
+    fn resource_req(session_id: &str, file_path: &str, action: &str) -> TerminalResourceRequest {
+        TerminalResourceRequest {
+            session_id: session_id.to_owned(),
+            file_path: file_path.to_owned(),
+            action: action.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    fn assert_terminal_code(err: TerminalOperationError, expected: &str) {
+        match err {
+            TerminalOperationError::Terminal(err) => assert_eq!(err.code(), expected),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
     fn manager_with_backend(
         backend: Arc<dyn TerminalBackend>,
         output_limit_bytes: usize,
     ) -> Arc<TerminalSessionManager> {
         TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
                 output_limit_bytes,
-                export_max_bytes: 0,
-                session_max_inflight: 1,
-                max_active_sessions: 0,
+                ..Default::default()
             },
             backend,
         )
+    }
+
+    fn manager_with_limit(
+        backend: Arc<dyn TerminalBackend>,
+        session_max_inflight: u32,
+    ) -> Arc<TerminalSessionManager> {
+        TerminalSessionManager::new(
+            TerminalSessionManagerConfig {
+                output_limit_bytes: 1024 * 1024,
+                session_max_inflight,
+                ..Default::default()
+            },
+            backend,
+        )
+    }
+
+    async fn wait_until<F, Fut>(label: &str, mut condition: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if condition().await {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2999,7 +2524,7 @@ mod tests {
             .await
             .unwrap();
         let state = build_export_temp_path();
-        let _state_guard = TempPathGuard::new(state.clone());
+        let _state_guard = TempPathGuard(state.clone());
         let status = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "persistent_volume_survives_box_replacement",
@@ -3015,12 +2540,12 @@ mod tests {
         let first: TerminalExecRunResult =
             serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
         let manager = shared_terminal_session_manager(&cfg);
-        let contender = manager
-            .execute(request("", "true", &scoped))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(contender, TerminalOperationError::Terminal(e) if e.code()=="volume_unavailable")
+        assert_terminal_code(
+            manager
+                .execute(request("", "true", &scoped))
+                .await
+                .unwrap_err(),
+            "volume_unavailable",
         );
         let candidates = [TerminalSessionRecoveryCandidate {
             session_id: first.session_id.clone(),
@@ -3060,40 +2585,29 @@ mod tests {
         assert_eq!((next.exit_code, next.stdout.trim()), (0, "persisted"));
         manager.release_and_destroy_session(&next.session_id).await;
         assert!(crate::volume::owned(&cfg).await.unwrap().is_empty());
-        let missing = manager
-            .execute(request("", "true", &format!("{scoped}-missing")))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(missing, TerminalOperationError::Terminal(e) if e.code()=="volume_unavailable")
+        assert_terminal_code(
+            manager
+                .execute(request("", "true", &format!("{scoped}-missing")))
+                .await
+                .unwrap_err(),
+            "volume_unavailable",
         );
         manager.close().await;
     }
 
     #[tokio::test]
     async fn session_reuse_preserves_box_state() {
-        let backend = StatefulShellBackend::new();
-        let manager = manager_with_backend(backend, 1024 * 1024);
+        let manager = manager_with_backend(MockBackend::new(), 1024 * 1024);
 
         let first = manager
-            .execute(TerminalExecRequest {
-                command: "set-persist-value".to_owned(),
-                session_id: String::new(),
-                create_if_missing: false,
-                ..Default::default()
-            })
+            .execute(exec_req("", "set-persist-value", false))
             .await
             .unwrap();
         assert!(first.created);
         assert!(!first.session_id.is_empty());
 
         let second = manager
-            .execute(TerminalExecRequest {
-                command: "get-persist-value".to_owned(),
-                session_id: first.session_id.clone(),
-                create_if_missing: false,
-                ..Default::default()
-            })
+            .execute(exec_req(&first.session_id, "get-persist-value", false))
             .await
             .unwrap();
         assert!(!second.created);
@@ -3104,18 +2618,10 @@ mod tests {
 
     #[tokio::test]
     async fn lease_renewal_is_monotonic() {
-        let backend = StatefulShellBackend::new();
-        let manager = manager_with_backend(backend, 1024);
-        let created = manager
-            .execute(TerminalExecRequest {
-                command: "seed".to_owned(),
-                session_id: String::new(),
-                create_if_missing: false,
-                lease_ttl_sec: Some(60),
-                ..Default::default()
-            })
-            .await
-            .expect("create session");
+        let manager = manager_with_backend(MockBackend::new(), 1024);
+        let mut req = exec_req("", "seed", false);
+        req.lease_ttl_sec = Some(60);
+        let created = manager.execute(req).await.expect("create session");
         let renewed = manager
             .renew_lease(TerminalLeaseRenewRequest {
                 session_id: created.session_id.clone(),
@@ -3137,17 +2643,8 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_target_requires_live_session_and_enabled_port() {
-        let backend = StatefulShellBackend::new();
-        let manager = manager_with_backend(backend, 1024 * 1024);
-        let created = manager
-            .execute(TerminalExecRequest {
-                command: "true".to_owned(),
-                session_id: String::new(),
-                create_if_missing: false,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let manager = manager_with_backend(MockBackend::new(), 1024 * 1024);
+        let created = manager.execute(exec_req("", "true", false)).await.unwrap();
 
         assert_eq!(
             manager
@@ -3198,27 +2695,20 @@ mod tests {
 
     #[tokio::test]
     async fn busy_session_returns_session_busy() {
-        let backend = Arc::new(BlockingShellBackend {
-            started: Notify::new(),
-            gate: Notify::new(),
-            removed: Mutex::new(Vec::new()),
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-1".into());
+            b.exec_behavior = ExecBehavior::BlockOn("block-command");
         });
         let manager = manager_with_backend(backend.clone(), 1024 * 1024);
-        let started = backend.started.notified();
 
         let manager_for_task = manager.clone();
         let first = tokio::spawn(async move {
             manager_for_task
-                .execute(TerminalExecRequest {
-                    command: "block-command".to_owned(),
-                    session_id: String::new(),
-                    create_if_missing: false,
-                    ..Default::default()
-                })
+                .execute(exec_req("", "block-command", false))
                 .await
         });
 
-        started.await;
+        backend.exec_started.wait().await;
         let session_id = manager
             .sessions
             .lock()
@@ -3229,44 +2719,29 @@ mod tests {
             .expect("session created");
 
         let err = manager
-            .execute(TerminalExecRequest {
-                command: "any-command".to_owned(),
-                session_id,
-                create_if_missing: false,
-                ..Default::default()
-            })
+            .execute(exec_req(&session_id, "any-command", false))
             .await
             .unwrap_err();
+        assert_terminal_code(err, TERMINAL_EXEC_CODE_SESSION_BUSY);
 
-        match err {
-            TerminalOperationError::Terminal(err) => {
-                assert_eq!(err.code(), TERMINAL_EXEC_CODE_SESSION_BUSY);
-            }
-            other => panic!("unexpected error: {other}"),
-        }
-
-        backend.gate.notify_waiters();
+        backend.exec_gate.open();
         first.await.unwrap().unwrap();
         manager.close().await;
     }
 
     #[tokio::test]
     async fn timeout_destroys_session() {
-        let backend = Arc::new(TimeoutShellBackend {
-            removed: Mutex::new(Vec::new()),
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-timeout".into());
+            b.exec_behavior = ExecBehavior::Timeout;
+            b.resource_behavior = ResourceBehavior::Timeout;
+            b.copy_timeout = true;
         });
         let manager = manager_with_backend(backend.clone(), 1024);
 
-        let err = manager
-            .execute(TerminalExecRequest {
-                command: "timeout-command".to_owned(),
-                session_id: "timeout-session".to_owned(),
-                create_if_missing: true,
-                deadline_unix_ms: 1,
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
+        let mut req = exec_req("timeout-session", "timeout-command", true);
+        req.deadline_unix_ms = 1;
+        let err = manager.execute(req).await.unwrap_err();
         assert!(matches!(err, TerminalOperationError::DeadlineExceeded));
         assert!(manager.get_test_session("timeout-session").await.is_none());
         assert_eq!(backend.removed.lock().await.as_slice(), &["box-timeout"]);
@@ -3277,36 +2752,19 @@ mod tests {
 
     #[tokio::test]
     async fn lease_not_reduced_and_output_truncated() {
-        let backend = StatefulShellBackend::new();
-        let manager = manager_with_backend(backend, 4);
+        let manager = manager_with_backend(MockBackend::new(), 4);
 
-        let high = 120;
-        let first = manager
-            .execute(TerminalExecRequest {
-                command: "big-output".to_owned(),
-                session_id: String::new(),
-                create_if_missing: false,
-                lease_ttl_sec: Some(high),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let mut first_req = exec_req("", "big-output", false);
+        first_req.lease_ttl_sec = Some(120);
+        let first = manager.execute(first_req).await.unwrap();
         assert_eq!(first.stdout, "1234");
         assert_eq!(first.stderr, "abcd");
         assert!(first.stdout_truncated);
         assert!(first.stderr_truncated);
 
-        let low = 60;
-        let second = manager
-            .execute(TerminalExecRequest {
-                command: "big-output".to_owned(),
-                session_id: first.session_id.clone(),
-                create_if_missing: false,
-                lease_ttl_sec: Some(low),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let mut second_req = exec_req(&first.session_id, "big-output", false);
+        second_req.lease_ttl_sec = Some(60);
+        let second = manager.execute(second_req).await.unwrap();
         assert!(second.lease_expires_unix_ms >= first.lease_expires_unix_ms);
 
         manager.close().await;
@@ -3314,16 +2772,10 @@ mod tests {
 
     #[tokio::test]
     async fn output_truncation_keeps_valid_utf8() {
-        let backend = StatefulShellBackend::new();
-        let manager = manager_with_backend(backend, 5);
+        let manager = manager_with_backend(MockBackend::new(), 5);
 
         let result = manager
-            .execute(TerminalExecRequest {
-                command: "你好世界".to_owned(),
-                session_id: String::new(),
-                create_if_missing: false,
-                ..Default::default()
-            })
+            .execute(exec_req("", "你好世界", false))
             .await
             .unwrap();
 
@@ -3336,8 +2788,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_resource_validate_and_read() {
-        let backend = StatefulShellBackend::new();
-        let manager = manager_with_backend(backend, 1024);
+        let manager = manager_with_backend(MockBackend::new(), 1024);
         manager
             .insert_test_session(
                 "sess-1",
@@ -3348,28 +2799,22 @@ mod tests {
             .await;
 
         let validate = manager
-            .resolve_resource(TerminalResourceRequest {
-                session_id: "sess-1".to_owned(),
-                file_path: "/tmp/hello.txt".to_owned(),
-                action: TERMINAL_RESOURCE_ACTION_VALIDATE.to_owned(),
-                signed_url: String::new(),
-                headers: HashMap::new(),
-                deadline_unix_ms: 0,
-            })
+            .resolve_resource(resource_req(
+                "sess-1",
+                "/tmp/hello.txt",
+                TERMINAL_RESOURCE_ACTION_VALIDATE,
+            ))
             .await
             .unwrap();
         assert_eq!(validate.size_bytes, 5);
         assert_eq!(validate.mime_type, "text/plain");
 
         let read = manager
-            .resolve_resource(TerminalResourceRequest {
-                session_id: "sess-1".to_owned(),
-                file_path: "/tmp/hello.txt".to_owned(),
-                action: TERMINAL_RESOURCE_ACTION_READ.to_owned(),
-                signed_url: String::new(),
-                headers: HashMap::new(),
-                deadline_unix_ms: 0,
-            })
+            .resolve_resource(resource_req(
+                "sess-1",
+                "/tmp/hello.txt",
+                TERMINAL_RESOURCE_ACTION_READ,
+            ))
             .await
             .unwrap();
         assert_eq!(read.blob, b"hello");
@@ -3379,8 +2824,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_resource_export_copies_and_uploads() {
-        let backend = StatefulShellBackend::new();
-        let manager = manager_with_backend(backend, 1024);
+        let manager = manager_with_backend(MockBackend::new(), 1024);
         manager
             .insert_test_session(
                 "sess-export",
@@ -3398,7 +2842,7 @@ mod tests {
                 action: TERMINAL_RESOURCE_ACTION_EXPORT.to_owned(),
                 signed_url: upload_url,
                 headers: HashMap::from([("x-amz-acl".to_owned(), "public-read".to_owned())]),
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -3422,8 +2866,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_resource_export_requires_signed_url() {
-        let backend = StatefulShellBackend::new();
-        let manager = manager_with_backend(backend, 1024);
+        let manager = manager_with_backend(MockBackend::new(), 1024);
         manager
             .insert_test_session(
                 "sess-export-missing-url",
@@ -3434,30 +2877,21 @@ mod tests {
             .await;
 
         let err = manager
-            .resolve_resource(TerminalResourceRequest {
-                session_id: "sess-export-missing-url".to_owned(),
-                file_path: "/tmp/hello.txt".to_owned(),
-                action: TERMINAL_RESOURCE_ACTION_EXPORT.to_owned(),
-                signed_url: String::new(),
-                headers: HashMap::new(),
-                deadline_unix_ms: 0,
-            })
+            .resolve_resource(resource_req(
+                "sess-export-missing-url",
+                "/tmp/hello.txt",
+                TERMINAL_RESOURCE_ACTION_EXPORT,
+            ))
             .await
             .unwrap_err();
-
-        match err {
-            TerminalOperationError::Terminal(err) => {
-                assert_eq!(err.code(), TERMINAL_EXEC_CODE_INVALID_PAYLOAD)
-            }
-            other => panic!("unexpected error: {other}"),
-        }
+        assert_terminal_code(err, TERMINAL_EXEC_CODE_INVALID_PAYLOAD);
 
         manager.close().await;
     }
 
     #[tokio::test]
     async fn resolve_resource_export_rejects_tmp_paths_before_session_lookup() {
-        let manager = manager_with_backend(StatefulShellBackend::new(), 1024);
+        let manager = manager_with_backend(MockBackend::new(), 1024);
 
         let err = manager
             .resolve_resource(TerminalResourceRequest {
@@ -3465,36 +2899,23 @@ mod tests {
                 file_path: "/tmp/hello.txt".to_owned(),
                 action: TERMINAL_RESOURCE_ACTION_EXPORT.to_owned(),
                 signed_url: "https://uploads.example.com/put".to_owned(),
-                headers: HashMap::new(),
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap_err();
-
-        match err {
-            TerminalOperationError::Terminal(err) => {
-                assert_eq!(err.code(), TERMINAL_RESOURCE_CODE_PATH_NOT_ALLOWED)
-            }
-            other => panic!("unexpected error: {other}"),
-        }
+        assert_terminal_code(err, TERMINAL_RESOURCE_CODE_PATH_NOT_ALLOWED);
 
         manager.close().await;
     }
 
     #[tokio::test]
     async fn resolve_resource_export_rejects_oversized_file() {
-        let backend = StatefulShellBackend::new() as Arc<dyn TerminalBackend>;
         let manager = TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
                 export_max_bytes: 3,
-                session_max_inflight: 1,
-                max_active_sessions: 0,
+                ..Default::default()
             },
-            backend,
+            MockBackend::new(),
         );
         manager
             .insert_test_session(
@@ -3511,18 +2932,11 @@ mod tests {
                 file_path: "/root/large.bin".to_owned(),
                 action: TERMINAL_RESOURCE_ACTION_EXPORT.to_owned(),
                 signed_url: "https://uploads.example.com/put".to_owned(),
-                headers: HashMap::new(),
-                deadline_unix_ms: 0,
+                ..Default::default()
             })
             .await
             .unwrap_err();
-
-        match err {
-            TerminalOperationError::Terminal(err) => {
-                assert_eq!(err.code(), TERMINAL_RESOURCE_CODE_FILE_TOO_LARGE)
-            }
-            other => panic!("unexpected error: {other}"),
-        }
+        assert_terminal_code(err, TERMINAL_RESOURCE_CODE_FILE_TOO_LARGE);
 
         manager.close().await;
     }
@@ -3548,13 +2962,13 @@ mod tests {
         ];
 
         for (code, stdout, exit_code) in cases {
-            let manager = manager_with_backend(
-                Arc::new(DomainResourceBackend {
+            let backend = MockBackend::with(|b| {
+                b.resource_behavior = ResourceBehavior::Domain {
                     stdout: stdout.to_owned(),
                     exit_code,
-                }),
-                1024,
-            );
+                };
+            });
+            let manager = manager_with_backend(backend, 1024);
             manager
                 .insert_test_session(
                     "sess-1",
@@ -3565,21 +2979,14 @@ mod tests {
                 .await;
 
             let err = manager
-                .resolve_resource(TerminalResourceRequest {
-                    session_id: "sess-1".to_owned(),
-                    file_path: "/tmp/hello.txt".to_owned(),
-                    action: TERMINAL_RESOURCE_ACTION_READ.to_owned(),
-                    signed_url: String::new(),
-                    headers: HashMap::new(),
-                    deadline_unix_ms: 0,
-                })
+                .resolve_resource(resource_req(
+                    "sess-1",
+                    "/tmp/hello.txt",
+                    TERMINAL_RESOURCE_ACTION_READ,
+                ))
                 .await
                 .unwrap_err();
-
-            match err {
-                TerminalOperationError::Terminal(err) => assert_eq!(err.code(), code),
-                other => panic!("unexpected error: {other}"),
-            }
+            assert_terminal_code(err, code);
 
             manager.close().await;
         }
@@ -3587,7 +2994,8 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_resource_empty_output_reports_empty_output() {
-        let manager = manager_with_backend(Arc::new(EmptyResourceBackend), 1024);
+        let backend = MockBackend::with(|b| b.resource_behavior = ResourceBehavior::Empty);
+        let manager = manager_with_backend(backend, 1024);
         manager
             .insert_test_session(
                 "sess-empty",
@@ -3598,14 +3006,11 @@ mod tests {
             .await;
 
         let err = manager
-            .resolve_resource(TerminalResourceRequest {
-                session_id: "sess-empty".to_owned(),
-                file_path: "/tmp/hello.txt".to_owned(),
-                action: TERMINAL_RESOURCE_ACTION_VALIDATE.to_owned(),
-                signed_url: String::new(),
-                headers: HashMap::new(),
-                deadline_unix_ms: 0,
-            })
+            .resolve_resource(resource_req(
+                "sess-empty",
+                "/tmp/hello.txt",
+                TERMINAL_RESOURCE_ACTION_VALIDATE,
+            ))
             .await
             .unwrap_err();
 
@@ -3621,28 +3026,19 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_resource_enforces_session_rules_and_timeout_cleanup() {
-        let timeout_backend = Arc::new(TimeoutShellBackend {
-            removed: Mutex::new(Vec::new()),
+        let timeout_backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-timeout".into());
+            b.exec_behavior = ExecBehavior::Timeout;
+            b.resource_behavior = ResourceBehavior::Timeout;
+            b.copy_timeout = true;
         });
         let manager = manager_with_backend(timeout_backend.clone(), 1024);
 
         let missing = manager
-            .resolve_resource(TerminalResourceRequest {
-                session_id: "missing".to_owned(),
-                file_path: "/tmp/hello.txt".to_owned(),
-                action: String::new(),
-                signed_url: String::new(),
-                headers: HashMap::new(),
-                deadline_unix_ms: 0,
-            })
+            .resolve_resource(resource_req("missing", "/tmp/hello.txt", ""))
             .await
             .unwrap_err();
-        match missing {
-            TerminalOperationError::Terminal(err) => {
-                assert_eq!(err.code(), TERMINAL_EXEC_CODE_SESSION_NOT_FOUND)
-            }
-            other => panic!("unexpected error: {other}"),
-        }
+        assert_terminal_code(missing, TERMINAL_EXEC_CODE_SESSION_NOT_FOUND);
 
         manager
             .insert_test_session(
@@ -3653,22 +3049,10 @@ mod tests {
             )
             .await;
         let busy = manager
-            .resolve_resource(TerminalResourceRequest {
-                session_id: "busy".to_owned(),
-                file_path: "/tmp/hello.txt".to_owned(),
-                action: String::new(),
-                signed_url: String::new(),
-                headers: HashMap::new(),
-                deadline_unix_ms: 0,
-            })
+            .resolve_resource(resource_req("busy", "/tmp/hello.txt", ""))
             .await
             .unwrap_err();
-        match busy {
-            TerminalOperationError::Terminal(err) => {
-                assert_eq!(err.code(), TERMINAL_EXEC_CODE_SESSION_BUSY)
-            }
-            other => panic!("unexpected error: {other}"),
-        }
+        assert_terminal_code(busy, TERMINAL_EXEC_CODE_SESSION_BUSY);
 
         manager
             .insert_test_session(
@@ -3679,14 +3063,11 @@ mod tests {
             )
             .await;
         let err = manager
-            .resolve_resource(TerminalResourceRequest {
-                session_id: "sess-timeout".to_owned(),
-                file_path: "/tmp/hello.txt".to_owned(),
-                action: TERMINAL_RESOURCE_ACTION_READ.to_owned(),
-                signed_url: String::new(),
-                headers: HashMap::new(),
-                deadline_unix_ms: 0,
-            })
+            .resolve_resource(resource_req(
+                "sess-timeout",
+                "/tmp/hello.txt",
+                TERMINAL_RESOURCE_ACTION_READ,
+            ))
             .await
             .unwrap_err();
         assert!(matches!(err, TerminalOperationError::DeadlineExceeded));
@@ -3701,40 +3082,28 @@ mod tests {
 
     #[tokio::test]
     async fn resource_timeout_releases_active_session_capacity() {
-        let backend = Arc::new(ResourceTimeoutBackend {
-            removed: Mutex::new(Vec::new()),
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-resource-timeout".into());
+            b.resource_behavior = ResourceBehavior::Timeout;
         });
         let manager = TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
-                export_max_bytes: 0,
-                session_max_inflight: 1,
                 max_active_sessions: 1,
+                ..Default::default()
             },
             backend.clone(),
         );
 
         manager
-            .execute(TerminalExecRequest {
-                command: "seed".to_owned(),
-                session_id: "resource-timeout".to_owned(),
-                create_if_missing: true,
-                ..Default::default()
-            })
+            .execute(exec_req("resource-timeout", "seed", true))
             .await
             .unwrap();
         let err = manager
-            .resolve_resource(TerminalResourceRequest {
-                session_id: "resource-timeout".to_owned(),
-                file_path: "/workspace/file.txt".to_owned(),
-                action: TERMINAL_RESOURCE_ACTION_READ.to_owned(),
-                signed_url: String::new(),
-                headers: HashMap::new(),
-                deadline_unix_ms: 0,
-            })
+            .resolve_resource(resource_req(
+                "resource-timeout",
+                "/workspace/file.txt",
+                TERMINAL_RESOURCE_ACTION_READ,
+            ))
             .await
             .unwrap_err();
         assert!(matches!(err, TerminalOperationError::DeadlineExceeded));
@@ -3749,61 +3118,44 @@ mod tests {
 
     #[tokio::test]
     async fn same_session_exec_and_resource_share_busy_state() {
-        let backend = Arc::new(BlockingMixedBackend {
-            exec_started: Notify::new(),
-            resource_started: Notify::new(),
-            gate: Notify::new(),
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-mixed".into());
+            b.exec_behavior = ExecBehavior::BlockAll;
+            b.resource_behavior = ResourceBehavior::BlockAll;
         });
         let manager = manager_with_backend(backend.clone(), 1024);
-        let exec_started = backend.exec_started.notified();
 
         let manager_for_task = manager.clone();
         let first = tokio::spawn(async move {
             manager_for_task
-                .execute(TerminalExecRequest {
-                    command: "block-command".to_owned(),
-                    session_id: "sess-shared".to_owned(),
-                    create_if_missing: true,
-                    ..Default::default()
-                })
+                .execute(exec_req("sess-shared", "block-command", true))
                 .await
         });
 
-        exec_started.await;
+        backend.exec_started.wait().await;
         let err = manager
-            .resolve_resource(TerminalResourceRequest {
-                session_id: "sess-shared".to_owned(),
-                file_path: "/tmp/hello.txt".to_owned(),
-                action: TERMINAL_RESOURCE_ACTION_VALIDATE.to_owned(),
-                signed_url: String::new(),
-                headers: HashMap::new(),
-                deadline_unix_ms: 0,
-            })
+            .resolve_resource(resource_req(
+                "sess-shared",
+                "/tmp/hello.txt",
+                TERMINAL_RESOURCE_ACTION_VALIDATE,
+            ))
             .await
             .unwrap_err();
+        assert_terminal_code(err, TERMINAL_EXEC_CODE_SESSION_BUSY);
 
-        match err {
-            TerminalOperationError::Terminal(err) => {
-                assert_eq!(err.code(), TERMINAL_EXEC_CODE_SESSION_BUSY)
-            }
-            other => panic!("unexpected error: {other}"),
-        }
-
-        backend.gate.notify_waiters();
+        backend.exec_gate.open();
         first.await.unwrap().unwrap();
         manager.close().await;
     }
 
     #[tokio::test]
     async fn different_sessions_can_run_concurrently_across_terminal_capabilities() {
-        let backend = Arc::new(BlockingMixedBackend {
-            exec_started: Notify::new(),
-            resource_started: Notify::new(),
-            gate: Notify::new(),
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-mixed".into());
+            b.exec_behavior = ExecBehavior::BlockAll;
+            b.resource_behavior = ResourceBehavior::BlockAll;
         });
         let manager = manager_with_backend(backend.clone(), 1024);
-        let exec_started = backend.exec_started.notified();
-        let resource_started = backend.resource_started.notified();
         manager
             .insert_test_session(
                 "sess-resource",
@@ -3816,33 +3168,25 @@ mod tests {
         let exec_manager = manager.clone();
         let exec_task = tokio::spawn(async move {
             exec_manager
-                .execute(TerminalExecRequest {
-                    command: "block-command".to_owned(),
-                    session_id: "sess-exec".to_owned(),
-                    create_if_missing: true,
-                    ..Default::default()
-                })
+                .execute(exec_req("sess-exec", "block-command", true))
                 .await
         });
 
         let resource_manager = manager.clone();
         let resource_task = tokio::spawn(async move {
             resource_manager
-                .resolve_resource(TerminalResourceRequest {
-                    session_id: "sess-resource".to_owned(),
-                    file_path: "/tmp/hello.txt".to_owned(),
-                    action: TERMINAL_RESOURCE_ACTION_VALIDATE.to_owned(),
-                    signed_url: String::new(),
-                    headers: HashMap::new(),
-                    deadline_unix_ms: 0,
-                })
+                .resolve_resource(resource_req(
+                    "sess-resource",
+                    "/tmp/hello.txt",
+                    TERMINAL_RESOURCE_ACTION_VALIDATE,
+                ))
                 .await
         });
 
-        exec_started.await;
-        resource_started.await;
-        backend.gate.notify_waiters();
-        backend.gate.notify_waiters();
+        backend.exec_started.wait().await;
+        backend.resource_started.wait().await;
+        backend.exec_gate.open();
+        backend.resource_gate.open();
 
         let exec_result = exec_task.await.unwrap().unwrap();
         let resource_result = resource_task.await.unwrap().unwrap();
@@ -3854,7 +3198,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_expired_sessions_only_removes_idle_entries() {
-        let backend = StatefulShellBackend::new();
+        let backend = MockBackend::new();
         let manager = manager_with_backend(backend.clone(), 1024);
         manager
             .insert_test_session(
@@ -3893,48 +3237,29 @@ mod tests {
 
     #[tokio::test]
     async fn active_session_capacity_rejects_new_sessions_but_allows_existing() {
-        let backend = StatefulShellBackend::new();
+        let backend = MockBackend::new();
         let manager = TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
-                export_max_bytes: 0,
                 session_max_inflight: 2,
                 max_active_sessions: 2,
+                ..Default::default()
             },
             backend.clone(),
         );
 
         for session_id in ["session-a", "session-b"] {
             manager
-                .execute(TerminalExecRequest {
-                    command: "seed".to_owned(),
-                    session_id: session_id.to_owned(),
-                    create_if_missing: true,
-                    ..Default::default()
-                })
+                .execute(exec_req(session_id, "seed", true))
                 .await
                 .unwrap();
         }
         assert_eq!(manager.active_session_count().await, 2);
 
         let err = manager
-            .execute(TerminalExecRequest {
-                command: "overflow".to_owned(),
-                session_id: "session-c".to_owned(),
-                create_if_missing: true,
-                ..Default::default()
-            })
+            .execute(exec_req("session-c", "overflow", true))
             .await
             .unwrap_err();
-        match err {
-            TerminalOperationError::Terminal(error) => {
-                assert_eq!(error.code(), TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED)
-            }
-            other => panic!("unexpected capacity error: {other}"),
-        }
+        assert_terminal_code(err, TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED);
         assert_eq!(
             *backend.next_box.lock().await,
             2,
@@ -3942,41 +3267,23 @@ mod tests {
         );
 
         let missing = manager
-            .execute(TerminalExecRequest {
-                command: "missing".to_owned(),
-                session_id: "missing".to_owned(),
-                create_if_missing: false,
-                ..Default::default()
-            })
+            .execute(exec_req("missing", "missing", false))
             .await
             .unwrap_err();
-        match missing {
-            TerminalOperationError::Terminal(error) => {
-                assert_eq!(error.code(), TERMINAL_EXEC_CODE_SESSION_NOT_FOUND)
-            }
-            other => panic!("unexpected missing-session error: {other}"),
-        }
+        assert_terminal_code(missing, TERMINAL_EXEC_CODE_SESSION_NOT_FOUND);
 
         let reused = manager
-            .execute(TerminalExecRequest {
-                command: "reuse".to_owned(),
-                session_id: "session-a".to_owned(),
-                create_if_missing: false,
-                ..Default::default()
-            })
+            .execute(exec_req("session-a", "reuse", false))
             .await
             .unwrap();
         assert_eq!(reused.stdout, "reuse");
 
         let resource = manager
-            .resolve_resource(TerminalResourceRequest {
-                session_id: "session-a".to_owned(),
-                file_path: "/workspace/a.txt".to_owned(),
-                action: TERMINAL_RESOURCE_ACTION_VALIDATE.to_owned(),
-                signed_url: String::new(),
-                headers: HashMap::new(),
-                deadline_unix_ms: 0,
-            })
+            .resolve_resource(resource_req(
+                "session-a",
+                "/workspace/a.txt",
+                TERMINAL_RESOURCE_ACTION_VALIDATE,
+            ))
             .await
             .unwrap();
         assert_eq!(resource.size_bytes, 5);
@@ -3987,28 +3294,13 @@ mod tests {
 
     #[tokio::test]
     async fn active_session_capacity_zero_is_unlimited() {
-        let backend = StatefulShellBackend::new();
-        let manager = TerminalSessionManager::new(
-            TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
-                export_max_bytes: 0,
-                session_max_inflight: 1,
-                max_active_sessions: 0,
-            },
-            backend.clone(),
-        );
+        let backend = MockBackend::new();
+        let manager =
+            TerminalSessionManager::new(TerminalSessionManagerConfig::default(), backend.clone());
 
         for session_id in ["one", "two", "three"] {
             manager
-                .execute(TerminalExecRequest {
-                    command: "seed".to_owned(),
-                    session_id: session_id.to_owned(),
-                    create_if_missing: true,
-                    ..Default::default()
-                })
+                .execute(exec_req(session_id, "seed", true))
                 .await
                 .unwrap();
         }
@@ -4022,78 +3314,47 @@ mod tests {
 
     #[tokio::test]
     async fn active_session_capacity_counts_creation_and_releases_after_failure() {
-        let backend = GatedCapacityBackend::new();
-        backend.create_blocked.store(true, Ordering::SeqCst);
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-capacity".into());
+            b.create_blocked = AtomicBool::new(true);
+        });
         let manager = TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
-                export_max_bytes: 0,
-                session_max_inflight: 1,
                 max_active_sessions: 1,
+                ..Default::default()
             },
             backend.clone(),
         );
 
-        let create_started = backend.create_started.notified();
         let manager_for_task = manager.clone();
         let creator = tokio::spawn(async move {
             manager_for_task
-                .execute(TerminalExecRequest {
-                    command: "create".to_owned(),
-                    session_id: "creating".to_owned(),
-                    create_if_missing: true,
-                    ..Default::default()
-                })
+                .execute(exec_req("creating", "create", true))
                 .await
         });
-        create_started.await;
+        backend.create_started.wait().await;
         assert_eq!(manager.active_session_count().await, 1);
 
         let err = manager
-            .execute(TerminalExecRequest {
-                command: "overflow".to_owned(),
-                session_id: "second".to_owned(),
-                create_if_missing: true,
-                ..Default::default()
-            })
+            .execute(exec_req("second", "overflow", true))
             .await
             .unwrap_err();
-        match err {
-            TerminalOperationError::Terminal(error) => {
-                assert_eq!(error.code(), TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED)
-            }
-            other => panic!("unexpected capacity error: {other}"),
-        }
+        assert_terminal_code(err, TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED);
 
-        backend.create_gate.notify_one();
         backend.create_blocked.store(false, Ordering::SeqCst);
+        backend.create_gate.open();
         creator.await.unwrap().unwrap();
         assert_eq!(manager.active_session_count().await, 1);
         manager.release_and_destroy_session("creating").await;
         assert_eq!(manager.active_session_count().await, 0);
 
         backend.fail_next_create.store(true, Ordering::SeqCst);
-        let failed = manager
-            .execute(TerminalExecRequest {
-                command: "failed".to_owned(),
-                session_id: String::new(),
-                create_if_missing: false,
-                ..Default::default()
-            })
-            .await;
+        let failed = manager.execute(exec_req("", "failed", false)).await;
         assert!(failed.is_err());
         assert_eq!(manager.active_session_count().await, 0);
 
         manager
-            .execute(TerminalExecRequest {
-                command: "replacement".to_owned(),
-                session_id: "replacement".to_owned(),
-                create_if_missing: true,
-                ..Default::default()
-            })
+            .execute(exec_req("replacement", "replacement", true))
             .await
             .unwrap();
         assert_eq!(manager.active_session_count().await, 1);
@@ -4103,43 +3364,31 @@ mod tests {
 
     #[tokio::test]
     async fn waiter_deadline_does_not_cancel_pending_creation() {
-        let backend = GatedCapacityBackend::new();
-        backend.create_blocked.store(true, Ordering::SeqCst);
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-capacity".into());
+            b.create_blocked = AtomicBool::new(true);
+        });
         let manager = TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
-                export_max_bytes: 0,
                 session_max_inflight: 2,
                 max_active_sessions: 1,
+                ..Default::default()
             },
             backend.clone(),
         );
-        let create_started = backend.create_started.notified();
 
         let creator_manager = manager.clone();
         let creator = tokio::spawn(async move {
             creator_manager
-                .execute(TerminalExecRequest {
-                    command: "creator".to_owned(),
-                    session_id: "waiter-deadline".to_owned(),
-                    create_if_missing: true,
-                    ..Default::default()
-                })
+                .execute(exec_req("waiter-deadline", "creator", true))
                 .await
         });
-        create_started.await;
+        backend.create_started.wait().await;
 
+        let mut waiter_req = exec_req("waiter-deadline", "waiter", true);
+        waiter_req.deadline_unix_ms = to_unix_millis(SystemTime::now()) + 50;
         let waiter_error = manager
-            .execute(TerminalExecRequest {
-                command: "waiter".to_owned(),
-                session_id: "waiter-deadline".to_owned(),
-                create_if_missing: true,
-                deadline_unix_ms: to_unix_millis(SystemTime::now()) + 50,
-                ..Default::default()
-            })
+            .execute(waiter_req)
             .await
             .expect_err("waiter should exceed its own deadline");
         assert!(matches!(
@@ -4149,7 +3398,7 @@ mod tests {
         assert_eq!(manager.active_session_count().await, 1);
 
         backend.create_blocked.store(false, Ordering::SeqCst);
-        backend.create_gate.notify_one();
+        backend.create_gate.open();
         creator.await.unwrap().unwrap();
         assert_eq!(manager.active_session_count().await, 1);
 
@@ -4158,64 +3407,43 @@ mod tests {
 
     #[tokio::test]
     async fn box_creation_deadline_releases_capacity_and_wakes_waiters() {
-        let backend = CreationDeadlineBackend::new();
+        let backend = MockBackend::with(|b| b.create_behavior = CreateBehavior::Deadline);
         let manager = TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
-                export_max_bytes: 0,
                 session_max_inflight: 2,
                 max_active_sessions: 1,
+                ..Default::default()
             },
             backend.clone(),
         );
         let deadline_unix_ms = to_unix_millis(SystemTime::now()) + 500;
-        let create_started = backend.create_started.notified();
 
         let creator_manager = manager.clone();
         let creator = tokio::spawn(async move {
-            creator_manager
-                .execute(TerminalExecRequest {
-                    command: "creator".to_owned(),
-                    session_id: "creation-deadline".to_owned(),
-                    create_if_missing: true,
-                    deadline_unix_ms,
-                    ..Default::default()
-                })
-                .await
+            let mut req = exec_req("creation-deadline", "creator", true);
+            req.deadline_unix_ms = deadline_unix_ms;
+            creator_manager.execute(req).await
         });
-        create_started.await;
+        backend.create_started.wait().await;
 
         let waiter_manager = manager.clone();
         let waiter = tokio::spawn(async move {
-            waiter_manager
-                .execute(TerminalExecRequest {
-                    command: "waiter".to_owned(),
-                    session_id: "creation-deadline".to_owned(),
-                    create_if_missing: true,
-                    deadline_unix_ms,
-                    ..Default::default()
-                })
-                .await
+            let mut req = exec_req("creation-deadline", "waiter", true);
+            req.deadline_unix_ms = deadline_unix_ms;
+            waiter_manager.execute(req).await
         });
-        tokio::time::timeout(Duration::from_millis(250), async {
-            loop {
-                let waiter_joined = manager
+        wait_until("waiter should join the pending creation", || {
+            let manager = manager.clone();
+            async move {
+                manager
                     .sessions
                     .lock()
                     .await
                     .get("creation-deadline")
-                    .is_some_and(|session| session.inflight == 2);
-                if waiter_joined {
-                    break;
-                }
-                tokio::task::yield_now().await;
+                    .is_some_and(|session| session.inflight == 2)
             }
         })
-        .await
-        .expect("waiter should join the pending creation");
+        .await;
 
         for result in [creator, waiter] {
             let error = tokio::time::timeout(Duration::from_secs(2), result)
@@ -4233,61 +3461,41 @@ mod tests {
 
     #[tokio::test]
     async fn active_session_capacity_releases_after_async_box_cleanup() {
-        let backend = GatedCapacityBackend::new();
+        let backend =
+            MockBackend::with(|b| b.create_behavior = CreateBehavior::Fixed("box-capacity".into()));
         let manager = TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
-                export_max_bytes: 0,
-                session_max_inflight: 1,
                 max_active_sessions: 1,
+                ..Default::default()
             },
             backend.clone(),
         );
 
         manager
-            .execute(TerminalExecRequest {
-                command: "seed".to_owned(),
-                session_id: "expired".to_owned(),
-                create_if_missing: true,
-                ..Default::default()
-            })
+            .execute(exec_req("expired", "seed", true))
             .await
             .unwrap();
-        {
-            let mut sessions = manager.sessions.lock().await;
-            sessions
-                .get_mut("expired")
-                .expect("expired session")
-                .lease_expires_at = SystemTime::UNIX_EPOCH;
-        }
+        manager
+            .sessions
+            .lock()
+            .await
+            .get_mut("expired")
+            .expect("expired session")
+            .lease_expires_at = SystemTime::UNIX_EPOCH;
 
         backend.remove_blocked.store(true, Ordering::SeqCst);
-        let remove_started = backend.remove_started.notified();
         let manager_for_cleanup = manager.clone();
         let cleanup = tokio::spawn(async move {
             manager_for_cleanup.cleanup_expired_sessions().await;
         });
-        remove_started.await;
+        backend.remove_started.wait().await;
         assert_eq!(manager.active_session_count().await, 1);
 
         let err = manager
-            .execute(TerminalExecRequest {
-                command: "overflow".to_owned(),
-                session_id: "replacement".to_owned(),
-                create_if_missing: true,
-                ..Default::default()
-            })
+            .execute(exec_req("replacement", "overflow", true))
             .await
             .unwrap_err();
-        match err {
-            TerminalOperationError::Terminal(error) => {
-                assert_eq!(error.code(), TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED)
-            }
-            other => panic!("unexpected capacity error: {other}"),
-        }
+        assert_terminal_code(err, TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED);
 
         let manager_for_close = manager.clone();
         let mut close_task = tokio::spawn(async move {
@@ -4300,8 +3508,8 @@ mod tests {
             "close returned while Box cleanup was still running"
         );
 
-        backend.remove_gate.notify_one();
         backend.remove_blocked.store(false, Ordering::SeqCst);
+        backend.remove_gate.open();
         cleanup.await.unwrap();
         close_task.await.unwrap();
         assert_eq!(manager.active_session_count().await, 0);
@@ -4309,44 +3517,34 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_box_cleanup_releases_active_session_capacity() {
-        let backend = GatedCapacityBackend::new();
+        let backend =
+            MockBackend::with(|b| b.create_behavior = CreateBehavior::Fixed("box-capacity".into()));
         let manager = TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
-                export_max_bytes: 0,
-                session_max_inflight: 1,
                 max_active_sessions: 1,
+                ..Default::default()
             },
             backend.clone(),
         );
 
         manager
-            .execute(TerminalExecRequest {
-                command: "seed".to_owned(),
-                session_id: "cancelled-cleanup".to_owned(),
-                create_if_missing: true,
-                ..Default::default()
-            })
+            .execute(exec_req("cancelled-cleanup", "seed", true))
             .await
             .unwrap();
-        {
-            let mut sessions = manager.sessions.lock().await;
-            sessions
-                .get_mut("cancelled-cleanup")
-                .expect("session")
-                .lease_expires_at = SystemTime::UNIX_EPOCH;
-        }
+        manager
+            .sessions
+            .lock()
+            .await
+            .get_mut("cancelled-cleanup")
+            .expect("session")
+            .lease_expires_at = SystemTime::UNIX_EPOCH;
 
         backend.remove_blocked.store(true, Ordering::SeqCst);
-        let remove_started = backend.remove_started.notified();
         let manager_for_cleanup = manager.clone();
         let cleanup = tokio::spawn(async move {
             manager_for_cleanup.cleanup_expired_sessions().await;
         });
-        remove_started.await;
+        backend.remove_started.wait().await;
         assert_eq!(manager.active_session_count().await, 1);
 
         cleanup.abort();
@@ -4359,34 +3557,25 @@ mod tests {
 
     #[tokio::test]
     async fn close_cancels_pending_box_creation_and_releases_capacity() {
-        let backend = GatedCapacityBackend::new();
-        backend.create_blocked.store(true, Ordering::SeqCst);
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-capacity".into());
+            b.create_blocked = AtomicBool::new(true);
+        });
         let manager = TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
-                export_max_bytes: 0,
-                session_max_inflight: 1,
                 max_active_sessions: 1,
+                ..Default::default()
             },
             backend.clone(),
         );
 
-        let create_started = backend.create_started.notified();
         let manager_for_creator = manager.clone();
         let creator = tokio::spawn(async move {
             manager_for_creator
-                .execute(TerminalExecRequest {
-                    command: "create".to_owned(),
-                    session_id: "creating-on-close".to_owned(),
-                    create_if_missing: true,
-                    ..Default::default()
-                })
+                .execute(exec_req("creating-on-close", "create", true))
                 .await
         });
-        create_started.await;
+        backend.create_started.wait().await;
 
         tokio::time::timeout(Duration::from_secs(1), manager.close())
             .await
@@ -4401,35 +3590,26 @@ mod tests {
 
     #[tokio::test]
     async fn close_is_bounded_when_backend_ignores_shutdown_during_creation() {
-        let backend = GatedCapacityBackend::new();
-        backend.create_blocked.store(true, Ordering::SeqCst);
-        backend.ignore_shutdown.store(true, Ordering::SeqCst);
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-capacity".into());
+            b.create_blocked = AtomicBool::new(true);
+            b.ignore_shutdown = AtomicBool::new(true);
+        });
         let manager = TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
-                export_max_bytes: 0,
-                session_max_inflight: 1,
                 max_active_sessions: 1,
+                ..Default::default()
             },
             backend.clone(),
         );
 
-        let create_started = backend.create_started.notified();
         let manager_for_creator = manager.clone();
         let creator = tokio::spawn(async move {
             manager_for_creator
-                .execute(TerminalExecRequest {
-                    command: "create".to_owned(),
-                    session_id: "stuck-creation".to_owned(),
-                    create_if_missing: true,
-                    ..Default::default()
-                })
+                .execute(exec_req("stuck-creation", "create", true))
                 .await
         });
-        create_started.await;
+        backend.create_started.wait().await;
 
         tokio::time::timeout(Duration::from_secs(1), manager.close())
             .await
@@ -4437,7 +3617,7 @@ mod tests {
         assert_eq!(manager.active_session_count().await, 0);
         assert!(manager.sessions.lock().await.is_empty());
 
-        backend.create_gate.notify_one();
+        backend.create_gate.open();
         let result = tokio::time::timeout(Duration::from_secs(1), creator)
             .await
             .expect("late creation should finish after gate opens")
@@ -4451,304 +3631,12 @@ mod tests {
 
     // ---- per-session concurrency ----
 
-    fn manager_with_limit(
-        backend: Arc<dyn TerminalBackend>,
-        session_max_inflight: u32,
-    ) -> Arc<TerminalSessionManager> {
-        TerminalSessionManager::new(
-            TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024 * 1024,
-                export_max_bytes: 0,
-                session_max_inflight,
-                max_active_sessions: 0,
-            },
-            backend,
-        )
-    }
-
-    /// A gate that never loses a wakeup, unlike `Notify::notify_waiters`.
-    struct Gate {
-        tx: watch::Sender<bool>,
-    }
-
-    impl Gate {
-        fn new() -> Self {
-            Self {
-                tx: watch::channel(false).0,
-            }
-        }
-
-        async fn wait(&self) {
-            let mut rx = self.tx.subscribe();
-            let _ = rx.wait_for(|open| *open).await;
-        }
-
-        fn open(&self) {
-            let _ = self.tx.send(true);
-        }
-    }
-
-    /// Holds box creation open so a second caller can race the creator.
-    struct GatedCreateBackend {
-        create_gate: Gate,
-        create_started: Gate,
-        create_result: Result<String, TerminalOperationError>,
-        exec_box_ids: Mutex<Vec<String>>,
-        removed: Mutex<Vec<String>>,
-    }
-
-    impl GatedCreateBackend {
-        fn new(create_result: Result<String, TerminalOperationError>) -> Arc<Self> {
-            Arc::new(Self {
-                create_gate: Gate::new(),
-                create_started: Gate::new(),
-                create_result,
-                exec_box_ids: Mutex::new(Vec::new()),
-                removed: Mutex::new(Vec::new()),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl TerminalBackend for GatedCreateBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            self.create_started.open();
-            self.create_gate.wait().await;
-            self.create_result.clone()
-        }
-
-        async fn exec_shell_command(
-            &self,
-            box_id: &str,
-            _command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            self.exec_box_ids.lock().await.push(box_id.to_owned());
-            Ok(CollectedExecOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            _host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn remove_box(&self, box_id: &str) {
-            self.removed.lock().await.push(box_id.to_owned());
-        }
-    }
-
-    /// One command blocks until released; another reports a deadline.
-    struct SiblingBackend {
-        sibling_started: Gate,
-        sibling_gate: Gate,
-        removed: Mutex<Vec<String>>,
-    }
-
-    impl SiblingBackend {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                sibling_started: Gate::new(),
-                sibling_gate: Gate::new(),
-                removed: Mutex::new(Vec::new()),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl TerminalBackend for SiblingBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            Ok("box-sibling".to_owned())
-        }
-
-        async fn exec_shell_command(
-            &self,
-            _box_id: &str,
-            command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            match command {
-                "sibling" => {
-                    self.sibling_started.open();
-                    self.sibling_gate.wait().await;
-                    Ok(CollectedExecOutput {
-                        stdout: "sibling-ok".to_owned(),
-                        stderr: String::new(),
-                        exit_code: 0,
-                    })
-                }
-                "doomed" => Err(BoxliteCommandError::DeadlineExceeded),
-                _ => Ok(CollectedExecOutput {
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    exit_code: 0,
-                }),
-            }
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            _host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn remove_box(&self, box_id: &str) {
-            self.removed.lock().await.push(box_id.to_owned());
-        }
-    }
-
-    fn exec_req(session_id: &str, command: &str, create_if_missing: bool) -> TerminalExecRequest {
-        TerminalExecRequest {
-            command: command.to_owned(),
-            session_id: session_id.to_owned(),
-            create_if_missing,
-            ..Default::default()
-        }
-    }
-
-    /// Counts how many commands are parked inside the backend at once.
-    struct ConcurrentExecBackend {
-        started: Mutex<u32>,
-        gate: Gate,
-        removed: Mutex<Vec<String>>,
-    }
-
-    impl ConcurrentExecBackend {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                started: Mutex::new(0),
-                gate: Gate::new(),
-                removed: Mutex::new(Vec::new()),
-            })
-        }
-
-        async fn started_count(&self) -> u32 {
-            *self.started.lock().await
-        }
-    }
-
-    #[async_trait]
-    impl TerminalBackend for ConcurrentExecBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            Ok("box-concurrent".to_owned())
-        }
-
-        async fn exec_shell_command(
-            &self,
-            _box_id: &str,
-            command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            if command == "block-command" {
-                *self.started.lock().await += 1;
-                self.gate.wait().await;
-            }
-            Ok(CollectedExecOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            _host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn remove_box(&self, box_id: &str) {
-            self.removed.lock().await.push(box_id.to_owned());
-        }
-    }
-
-    async fn wait_until<F, Fut>(label: &str, mut condition: F)
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = bool>,
-    {
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            if condition().await {
-                return;
-            }
-            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
     #[tokio::test]
     async fn concurrent_exec_allowed_up_to_session_limit() {
-        let backend = ConcurrentExecBackend::new();
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-concurrent".into());
+            b.exec_behavior = ExecBehavior::BlockOn("block-command");
+        });
         let manager = manager_with_limit(backend.clone(), 2);
 
         let seed = manager
@@ -4779,13 +3667,9 @@ mod tests {
             .execute(exec_req(&session_id, "overflow", false))
             .await
             .expect_err("third command must exceed the session limit");
-        assert!(matches!(
-            &err,
-            TerminalOperationError::Terminal(terminal)
-                if terminal.code == TERMINAL_EXEC_CODE_SESSION_BUSY
-        ));
+        assert_terminal_code(err, TERMINAL_EXEC_CODE_SESSION_BUSY);
 
-        backend.gate.open();
+        backend.exec_gate.open();
         for handle in handles {
             handle.await.expect("join").expect("concurrent exec");
         }
@@ -4795,8 +3679,10 @@ mod tests {
 
     #[tokio::test]
     async fn default_limit_keeps_session_serial() {
-        let backend = ConcurrentExecBackend::new();
-        // Default limit of 1 must behave exactly as before this feature.
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-concurrent".into());
+            b.exec_behavior = ExecBehavior::BlockOn("block-command");
+        });
         let manager = manager_with_limit(backend.clone(), 1);
 
         let seed = manager
@@ -4825,13 +3711,9 @@ mod tests {
             .execute(exec_req(&session_id, "second", false))
             .await
             .expect_err("second command must be rejected at the default limit");
-        assert!(matches!(
-            &err,
-            TerminalOperationError::Terminal(terminal)
-                if terminal.code == TERMINAL_EXEC_CODE_SESSION_BUSY
-        ));
+        assert_terminal_code(err, TERMINAL_EXEC_CODE_SESSION_BUSY);
 
-        backend.gate.open();
+        backend.exec_gate.open();
         blocking.await.expect("join").expect("exec");
 
         manager.close().await;
@@ -4839,7 +3721,11 @@ mod tests {
 
     #[tokio::test]
     async fn readiness_gate_never_execs_against_empty_box_id() {
-        let backend = GatedCreateBackend::new(Ok("box-gated".to_owned()));
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::FixedResult(Ok("box-gated".to_owned()));
+            b.create_blocked = AtomicBool::new(true);
+            b.ignore_shutdown = AtomicBool::new(true);
+        });
         let manager = manager_with_limit(backend.clone(), 2);
 
         let creator = {
@@ -4878,19 +3764,20 @@ mod tests {
         waiter.await.expect("join").expect("waiter exec");
 
         let box_ids = backend.exec_box_ids.lock().await.clone();
-        assert_eq!(box_ids.len(), 2);
-        for box_id in box_ids {
-            assert_eq!(box_id, "box-gated", "command ran against a wrong box id");
-        }
+        assert_eq!(box_ids, vec!["box-gated", "box-gated"]);
 
         manager.close().await;
     }
 
     #[tokio::test]
     async fn create_failure_reaches_all_waiters() {
-        let backend = GatedCreateBackend::new(Err(TerminalOperationError::ExecutionFailed(
-            "create boom".to_owned(),
-        )));
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::FixedResult(Err(
+                TerminalOperationError::ExecutionFailed("create boom".to_owned()),
+            ));
+            b.create_blocked = AtomicBool::new(true);
+            b.ignore_shutdown = AtomicBool::new(true);
+        });
         let manager = manager_with_limit(backend.clone(), 3);
 
         let creator = {
@@ -4931,7 +3818,10 @@ mod tests {
 
     #[tokio::test]
     async fn deferred_destroy_keeps_sibling_alive() {
-        let backend = SiblingBackend::new();
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-sibling".into());
+            b.exec_behavior = ExecBehavior::Sibling;
+        });
         let manager = manager_with_limit(backend.clone(), 2);
 
         let seed = manager
@@ -4949,7 +3839,7 @@ mod tests {
                     .await
             })
         };
-        backend.sibling_started.wait().await;
+        backend.exec_started.wait().await;
 
         // This command times out and asks for the session to be destroyed.
         let err = manager
@@ -4969,7 +3859,7 @@ mod tests {
             "destroying session must retain its reservation"
         );
 
-        backend.sibling_gate.open();
+        backend.exec_gate.open();
         let result = sibling
             .await
             .expect("join")
@@ -4989,11 +3879,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_skips_sessions_with_inflight_commands() {
-        let backend = Arc::new(BlockingShellBackend {
-            started: Notify::new(),
-            gate: Notify::new(),
-            removed: Mutex::new(Vec::new()),
-        });
+        let backend = MockBackend::new();
         let manager = manager_with_limit(backend.clone(), 2);
 
         let expired = SystemTime::now() - Duration::from_secs(60);
@@ -5023,79 +3909,12 @@ mod tests {
         manager.close().await;
     }
 
-    /// terminalExec blocks on a gate; terminalResource probes return immediately.
-    struct ExecBlockingResourceFreeBackend {
-        exec_started: Gate,
-        exec_gate: Gate,
-    }
-
-    impl ExecBlockingResourceFreeBackend {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                exec_started: Gate::new(),
-                exec_gate: Gate::new(),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl TerminalBackend for ExecBlockingResourceFreeBackend {
-        async fn create_session_box(
-            &self,
-            _session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            Ok("box-mixed".to_owned())
-        }
-
-        async fn exec_shell_command(
-            &self,
-            _box_id: &str,
-            _command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            self.exec_started.open();
-            self.exec_gate.wait().await;
-            Ok(CollectedExecOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            Ok(CollectedExecOutput {
-                stdout: r#"{"mime_type":"text/plain","size_bytes":1}"#.to_owned(),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            _host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn remove_box(&self, _box_id: &str) {}
-    }
-
     #[tokio::test]
     async fn exec_and_resource_run_concurrently_in_one_session() {
-        let backend = ExecBlockingResourceFreeBackend::new();
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-mixed".into());
+            b.exec_behavior = ExecBehavior::BlockAll;
+        });
         let manager = manager_with_limit(backend.clone(), 2);
 
         let expires = SystemTime::now() + Duration::from_secs(300);
@@ -5117,14 +3936,11 @@ mod tests {
 
         // terminalResource must not be blocked by the in-flight terminalExec.
         let resource = manager
-            .resolve_resource(TerminalResourceRequest {
-                session_id: "sess-mixed".to_owned(),
-                file_path: "/workspace/a.txt".to_owned(),
-                action: TERMINAL_RESOURCE_ACTION_VALIDATE.to_owned(),
-                signed_url: String::new(),
-                headers: Default::default(),
-                deadline_unix_ms: 0,
-            })
+            .resolve_resource(resource_req(
+                "sess-mixed",
+                "/workspace/a.txt",
+                TERMINAL_RESOURCE_ACTION_VALIDATE,
+            ))
             .await
             .expect("terminalResource must run alongside terminalExec");
         assert_eq!(resource.session_id, "sess-mixed");
@@ -5137,8 +3953,10 @@ mod tests {
 
     #[tokio::test]
     async fn resource_rejected_beyond_session_limit() {
-        let backend = ExecBlockingResourceFreeBackend::new();
-        // Default limit of 1 keeps terminalExec and terminalResource exclusive.
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-mixed".into());
+            b.exec_behavior = ExecBehavior::BlockAll;
+        });
         let manager = manager_with_limit(backend.clone(), 1);
 
         let expires = SystemTime::now() + Duration::from_secs(300);
@@ -5157,21 +3975,14 @@ mod tests {
         backend.exec_started.wait().await;
 
         let err = manager
-            .resolve_resource(TerminalResourceRequest {
-                session_id: "sess-serial".to_owned(),
-                file_path: "/workspace/a.txt".to_owned(),
-                action: TERMINAL_RESOURCE_ACTION_VALIDATE.to_owned(),
-                signed_url: String::new(),
-                headers: Default::default(),
-                deadline_unix_ms: 0,
-            })
+            .resolve_resource(resource_req(
+                "sess-serial",
+                "/workspace/a.txt",
+                TERMINAL_RESOURCE_ACTION_VALIDATE,
+            ))
             .await
             .expect_err("resource must be rejected at the default limit");
-        assert!(matches!(
-            &err,
-            TerminalOperationError::Terminal(terminal)
-                if terminal.code == TERMINAL_EXEC_CODE_SESSION_BUSY
-        ));
+        assert_terminal_code(err, TERMINAL_EXEC_CODE_SESSION_BUSY);
 
         backend.exec_gate.open();
         exec_handle.await.expect("join").expect("exec");
@@ -5182,7 +3993,7 @@ mod tests {
     #[tokio::test]
     async fn recovery_restores_box_with_exact_lease_and_capacity() {
         let session_id = "owner-a:session-recover";
-        let backend = RecoveryBackend::new(session_id, "box-recover");
+        let backend = MockBackend::recovery(session_id, "box-recover");
         let manager = manager_with_limit(backend.clone(), 1);
         let lease = SystemTime::now() + Duration::from_secs(600);
         let lease_unix_ms = to_unix_millis(lease);
@@ -5200,19 +4011,18 @@ mod tests {
         );
         assert_eq!(manager.active_session_count().await, 1);
 
-        let sessions = manager.sessions.lock().await;
-        let recovered = sessions.get(session_id).expect("recovered session");
-        assert_eq!(recovered.box_id, "box-recover");
-        assert_eq!(recovered.inflight, 0);
-        assert_eq!(to_unix_millis(recovered.lease_expires_at), lease_unix_ms);
-        drop(sessions);
+        {
+            let sessions = manager.sessions.lock().await;
+            let recovered = sessions.get(session_id).expect("recovered session");
+            assert_eq!(recovered.box_id, "box-recover");
+            assert_eq!(recovered.inflight, 0);
+            assert_eq!(to_unix_millis(recovered.lease_expires_at), lease_unix_ms);
+        }
 
-        let expected_names = backend.expected_names.lock().await;
         assert_eq!(
-            &*expected_names,
+            &*backend.expected_names.lock().await,
             &HashSet::from([terminal_session_resource_name(session_id)])
         );
-        drop(expected_names);
 
         let reused = manager
             .execute(exec_req(session_id, "printf recovered", false))
@@ -5249,7 +4059,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_reports_missing_and_skips_expired_candidate() {
-        let backend = RecoveryBackend::new("different-session", "box-other");
+        let backend = MockBackend::recovery("different-session", "box-other");
         let manager = manager_with_limit(backend.clone(), 1);
         let results = manager
             .recover_sessions(&[
@@ -5283,7 +4093,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_recovery_uses_one_reservation() {
         let session_id = "session-concurrent";
-        let backend = RecoveryBackend::new(session_id, "box-concurrent");
+        let backend = MockBackend::recovery(session_id, "box-concurrent");
         let manager = manager_with_limit(backend, 1);
         let candidates = vec![TerminalSessionRecoveryCandidate {
             session_id: session_id.to_owned(),
@@ -5313,142 +4123,33 @@ mod tests {
         assert_eq!(name, terminal_session_resource_name(session_id));
     }
 
-    struct VolumeReleaseBackend {
-        fail_create_after_attach: AtomicBool,
-        remove_box_ok: AtomicBool,
-        release_volume_ok: AtomicBool,
-        removed_boxes: Mutex<Vec<String>>,
-        released_leases: Mutex<Vec<String>>,
-    }
-
-    impl VolumeReleaseBackend {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                fail_create_after_attach: AtomicBool::new(false),
-                remove_box_ok: AtomicBool::new(true),
-                release_volume_ok: AtomicBool::new(true),
-                removed_boxes: Mutex::new(Vec::new()),
-                released_leases: Mutex::new(Vec::new()),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl TerminalBackend for VolumeReleaseBackend {
-        async fn create_session_box(
-            &self,
-            session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<String, TerminalOperationError> {
-            Ok(format!("ephemeral-{session_id}"))
-        }
-
-        async fn create_volume_session_box(
-            &self,
-            session_id: &str,
-            _volume_key: &str,
-            _shutdown: CancellationToken,
-            _deadline_unix_ms: i64,
-        ) -> Result<CreatedVolumeBox, VolumeBoxCreateError> {
-            let box_id = format!("vol-box-{session_id}");
-            let volume_lease = format!("lease-{session_id}");
-            if self.fail_create_after_attach.load(Ordering::SeqCst) {
-                return Err(VolumeBoxCreateError {
-                    error: TerminalOperationError::ExecutionFailed("start failed".to_owned()),
-                    box_id,
-                    volume_lease,
-                });
-            }
-            Ok(CreatedVolumeBox {
-                box_id,
-                volume_lease,
-            })
-        }
-
-        async fn exec_shell_command(
-            &self,
-            _box_id: &str,
-            _command: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            Ok(CollectedExecOutput {
-                exit_code: 0,
-                stdout: "ok".to_owned(),
-                stderr: String::new(),
-            })
-        }
-
-        async fn exec_resource_probe(
-            &self,
-            _box_id: &str,
-            _action: &str,
-            _file_path: &str,
-            _max_read_bytes: usize,
-            _deadline_unix_ms: i64,
-        ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn copy_out_file(
-            &self,
-            _box_id: &str,
-            _container_src: &str,
-            _host_dst: &Path,
-            _deadline_unix_ms: i64,
-        ) -> Result<(), BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn remove_box(&self, box_id: &str) {
-            self.removed_boxes.lock().await.push(box_id.to_owned());
-        }
-
-        async fn remove_volume_box(&self, box_id: &str) -> bool {
-            self.removed_boxes.lock().await.push(box_id.to_owned());
-            self.remove_box_ok.load(Ordering::SeqCst)
-        }
-
-        async fn release_volume(&self, lease_id: &str) -> bool {
-            self.released_leases.lock().await.push(lease_id.to_owned());
-            self.release_volume_ok.load(Ordering::SeqCst)
-        }
-    }
-
     #[tokio::test]
     async fn retiring_volume_retains_capacity_until_box_and_lease_cleanup_succeed() {
-        let backend = VolumeReleaseBackend::new();
+        let backend = MockBackend::with(|b| b.create_behavior = CreateBehavior::Volume);
         let manager = TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
-                export_max_bytes: 0,
-                session_max_inflight: 1,
                 max_active_sessions: 1,
+                ..Default::default()
             },
             backend.clone(),
         );
         let volume_key = "a".repeat(64);
 
+        let mut create_req = exec_req("vol-1", "echo hi", true);
+        create_req.volume_key = volume_key.clone();
         manager
-            .execute(TerminalExecRequest {
-                command: "echo hi".to_owned(),
-                session_id: "vol-1".to_owned(),
-                create_if_missing: true,
-                volume_key: volume_key.clone(),
-                ..Default::default()
-            })
+            .execute(create_req)
             .await
             .expect("create volume session");
         assert_eq!(manager.active_session_count().await, 1);
 
-        {
-            let mut sessions = manager.sessions.lock().await;
-            sessions.get_mut("vol-1").expect("session").lease_expires_at = SystemTime::UNIX_EPOCH;
-        }
+        manager
+            .sessions
+            .lock()
+            .await
+            .get_mut("vol-1")
+            .expect("session")
+            .lease_expires_at = SystemTime::UNIX_EPOCH;
         backend.remove_box_ok.store(false, Ordering::SeqCst);
         backend.release_volume_ok.store(false, Ordering::SeqCst);
         manager.cleanup_expired_sessions().await;
@@ -5459,30 +4160,19 @@ mod tests {
             .await
             .contains(&terminal_session_resource_name("vol-1")));
 
+        let mut retry_req = exec_req("vol-1", "echo retry", true);
+        retry_req.volume_key = volume_key;
         let busy_err = manager
-            .execute(TerminalExecRequest {
-                command: "echo retry".to_owned(),
-                session_id: "vol-1".to_owned(),
-                create_if_missing: true,
-                volume_key,
-                ..Default::default()
-            })
+            .execute(retry_req)
             .await
             .expect_err("retiring session must report busy");
-        assert!(matches!(
-            &busy_err,
-            TerminalOperationError::Terminal(err) if err.code == TERMINAL_EXEC_CODE_SESSION_BUSY
-        ));
+        assert_terminal_code(busy_err, TERMINAL_EXEC_CODE_SESSION_BUSY);
 
         let cap_err = manager
             .execute(exec_req("other-session", "echo hi", true))
             .await
             .expect_err("retiring volume must hold capacity slot");
-        assert!(matches!(
-            &cap_err,
-            TerminalOperationError::Terminal(err)
-                if err.code == TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED
-        ));
+        assert_terminal_code(cap_err, TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED);
 
         let recovery = manager
             .recover_sessions(&[TerminalSessionRecoveryCandidate {
@@ -5498,13 +4188,13 @@ mod tests {
         backend.remove_box_ok.store(true, Ordering::SeqCst);
         manager.retry_retiring_volumes().await;
         assert_eq!(manager.active_session_count().await, 1);
-        assert_eq!(backend.removed_boxes.lock().await.len(), 2);
+        assert_eq!(backend.removed.lock().await.len(), 2);
         assert_eq!(backend.released_leases.lock().await.len(), 1);
 
         backend.release_volume_ok.store(true, Ordering::SeqCst);
         manager.retry_retiring_volumes().await;
         assert_eq!(manager.active_session_count().await, 0);
-        assert_eq!(backend.removed_boxes.lock().await.len(), 2);
+        assert_eq!(backend.removed.lock().await.len(), 2);
         assert_eq!(backend.released_leases.lock().await.len(), 2);
 
         manager
@@ -5516,38 +4206,26 @@ mod tests {
 
     #[tokio::test]
     async fn failed_volume_box_creation_retains_capacity_until_lease_released() {
-        let backend = VolumeReleaseBackend::new();
-        backend
-            .fail_create_after_attach
-            .store(true, Ordering::SeqCst);
-        backend.release_volume_ok.store(false, Ordering::SeqCst);
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Volume;
+            b.fail_create_after_attach = AtomicBool::new(true);
+            b.release_volume_ok = AtomicBool::new(false);
+        });
         let manager = TerminalSessionManager::new(
             TerminalSessionManagerConfig {
-                lease_min_sec: 60,
-                lease_max_sec: 1800,
-                lease_default_sec: 60,
-                output_limit_bytes: 1024,
-                export_max_bytes: 0,
-                session_max_inflight: 1,
                 max_active_sessions: 1,
+                ..Default::default()
             },
             backend.clone(),
         );
 
-        manager
-            .execute(TerminalExecRequest {
-                command: "echo hi".to_owned(),
-                session_id: "vol-fail".to_owned(),
-                create_if_missing: true,
-                volume_key: "b".repeat(64),
-                ..Default::default()
-            })
-            .await
-            .expect_err("creation must fail");
+        let mut req = exec_req("vol-fail", "echo hi", true);
+        req.volume_key = "b".repeat(64);
+        manager.execute(req).await.expect_err("creation must fail");
 
         assert_eq!(manager.active_session_count().await, 1);
         assert_eq!(
-            backend.removed_boxes.lock().await.as_slice(),
+            backend.removed.lock().await.as_slice(),
             ["vol-box-vol-fail"]
         );
         assert_eq!(

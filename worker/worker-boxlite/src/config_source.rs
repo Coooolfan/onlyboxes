@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const CONFIG_FILE_NAME: &str = "config.toml";
 const CONFIG_FILE_ENV_KEY: &str = "WORKER_CONFIG_FILE";
@@ -77,26 +77,7 @@ impl Source {
         }
     }
 
-    pub fn positive_u64(&self, env_key: &str, default_value: u64) -> u64 {
-        self.parse_positive(env_key, default_value)
-    }
-
-    pub fn positive_u32(&self, env_key: &str, default_value: u32) -> u32 {
-        self.parse_positive(env_key, default_value)
-    }
-
-    pub fn positive_usize(&self, env_key: &str, default_value: usize) -> usize {
-        self.parse_positive(env_key, default_value)
-    }
-
-    pub fn non_negative_u32(&self, env_key: &str, default_value: u32) -> u32 {
-        self.get(env_key)
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(default_value)
-    }
-
-    fn parse_positive<T>(&self, env_key: &str, default_value: T) -> T
+    pub fn positive<T>(&self, env_key: &str, default_value: T) -> T
     where
         T: std::str::FromStr + PartialOrd + Default,
     {
@@ -105,6 +86,13 @@ impl Source {
             .parse::<T>()
             .ok()
             .filter(|value| *value > T::default())
+            .unwrap_or(default_value)
+    }
+
+    pub fn non_negative_u32(&self, env_key: &str, default_value: u32) -> u32 {
+        self.get(env_key)
+            .trim()
+            .parse::<u32>()
             .unwrap_or(default_value)
     }
 
@@ -125,19 +113,12 @@ impl Source {
         }
     }
 
-    pub fn log_level(&self, env_key: &str, default_value: &str) -> String {
+    pub fn one_of(&self, env_key: &str, allowed: &[&str], default_value: &str) -> String {
         let value = self.get(env_key).trim().to_ascii_lowercase();
-        match value.as_str() {
-            "debug" | "info" | "warn" | "error" => value,
-            _ => default_value.to_owned(),
-        }
-    }
-
-    pub fn log_format(&self, env_key: &str, default_value: &str) -> String {
-        let value = self.get(env_key).trim().to_ascii_lowercase();
-        match value.as_str() {
-            "json" | "text" => value,
-            _ => default_value.to_owned(),
+        if allowed.contains(&value.as_str()) {
+            value
+        } else {
+            default_value.to_owned()
         }
     }
 }
@@ -156,22 +137,18 @@ fn config_file_path() -> Option<(PathBuf, bool)> {
         let executable = fs::canonicalize(&executable).unwrap_or(executable);
         if let Some(dir) = executable.parent() {
             let candidate = dir.join(CONFIG_FILE_NAME);
-            if is_file(&candidate) {
+            if candidate.is_file() {
                 return Some((candidate, false));
             }
         }
     }
 
     let candidate = PathBuf::from(CONFIG_FILE_NAME);
-    if is_file(&candidate) {
+    if candidate.is_file() {
         return Some((candidate, false));
     }
 
     None
-}
-
-fn is_file(path: &Path) -> bool {
-    path.metadata().map(|meta| meta.is_file()).unwrap_or(false)
 }
 
 fn file_key(env_key: &str) -> String {
@@ -299,8 +276,18 @@ region = "cn"
         let src = source_from_toml("log_level = \"nope\"\n");
 
         assert_eq!(src.string_value("WORKER_NODE_NAME", "local"), "local");
-        assert_eq!(src.log_level("WORKER_LOG_LEVEL", "info"), "info");
-        assert_eq!(src.log_format("WORKER_LOG_FORMAT", "json"), "json");
+        assert_eq!(
+            src.one_of(
+                "WORKER_LOG_LEVEL",
+                &["debug", "info", "warn", "error"],
+                "info"
+            ),
+            "info"
+        );
+        assert_eq!(
+            src.one_of("WORKER_LOG_FORMAT", &["json", "text"], "json"),
+            "json"
+        );
         assert_eq!(src.percent_u8("WORKER_HEARTBEAT_JITTER_PCT", 20), 20);
     }
 
