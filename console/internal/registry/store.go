@@ -34,6 +34,8 @@ type Worker struct {
 	NodeID       string
 	SessionID    string
 	Provisioned  bool
+	OwnerID      string
+	WorkerType   string
 	NodeName     string
 	ExecutorKind string
 	Capabilities []CapabilityDeclaration
@@ -56,8 +58,10 @@ type WorkerStats struct {
 }
 
 type ProvisionedWorker struct {
-	NodeID string
-	Labels map[string]string
+	NodeID     string
+	OwnerID    string
+	WorkerType string
+	Labels     map[string]string
 }
 
 type Store struct {

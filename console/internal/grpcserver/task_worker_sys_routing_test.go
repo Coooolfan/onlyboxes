@@ -16,17 +16,19 @@ import (
 
 func TestSubmitTaskComputerUseWithoutWorkerReturnsOwnedWorkerList(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedAccount(t, store, "owner-b")
 	now := time.Unix(1_700_100_000, 0)
 	workers := []registry.ProvisionedWorker{
-		{NodeID: "node-online", Labels: map[string]string{registry.LabelOwnerIDKey: "owner-a", registry.LabelWorkerTypeKey: registry.WorkerTypeSys}},
-		{NodeID: "node-offline", Labels: map[string]string{registry.LabelOwnerIDKey: "owner-a", registry.LabelWorkerTypeKey: registry.WorkerTypeSys}},
-		{NodeID: "node-other", Labels: map[string]string{registry.LabelOwnerIDKey: "owner-b", registry.LabelWorkerTypeKey: registry.WorkerTypeSys}},
+		{NodeID: "node-online", OwnerID: "owner-a", WorkerType: registry.WorkerTypeSys},
+		{NodeID: "node-offline", OwnerID: "owner-a", WorkerType: registry.WorkerTypeSys},
+		{NodeID: "node-other", OwnerID: "owner-b", WorkerType: registry.WorkerTypeSys},
 	}
 	if seeded := store.SeedProvisionedWorkers(workers, now, 15*time.Second); seeded != len(workers) {
 		t.Fatalf("seeded=%d, want %d", seeded, len(workers))
 	}
 	if err := store.Upsert(&registryv1.ConnectHello{
-		NodeId: "node-online", NodeName: "desktop", Labels: workers[0].Labels,
+		NodeId: "node-online", NodeName: "desktop",
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: computerUseCapabilityDeclared, MaxInflight: 2}},
 	}, "session-online", now); err != nil {
 		t.Fatalf("mark online worker: %v", err)
@@ -68,9 +70,10 @@ func TestSubmitTaskComputerUseWithoutWorkerReturnsOwnedWorkerList(t *testing.T) 
 
 func TestPrepareTaskInputRoutesWorkerSysSessions(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	now := time.Unix(1_700_100_100, 0)
 	store.SeedProvisionedWorkers([]registry.ProvisionedWorker{{
-		NodeID: "node-a", Labels: map[string]string{registry.LabelOwnerIDKey: "owner-a", registry.LabelWorkerTypeKey: registry.WorkerTypeSys},
+		NodeID: "node-a", OwnerID: "owner-a", WorkerType: registry.WorkerTypeSys,
 	}}, now, 15*time.Second)
 	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return now }
@@ -120,10 +123,12 @@ func TestPrepareTaskInputRejectsReservedTerminalSessionCreation(t *testing.T) {
 
 func TestPrepareTaskInputHidesForeignWorkerExistence(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedAccount(t, store, "owner-b")
 	now := time.Unix(1_700_100_200, 0)
 	store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
-		{NodeID: "node-b", Labels: map[string]string{registry.LabelOwnerIDKey: "owner-b", registry.LabelWorkerTypeKey: registry.WorkerTypeSys}},
-		{NodeID: "node-normal", Labels: map[string]string{registry.LabelOwnerIDKey: "owner-a", registry.LabelWorkerTypeKey: registry.WorkerTypeNormal}},
+		{NodeID: "node-b", OwnerID: "owner-b", WorkerType: registry.WorkerTypeSys},
+		{NodeID: "node-normal", OwnerID: "owner-a", WorkerType: registry.WorkerTypeNormal},
 	}, now, 15*time.Second)
 	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return now }
@@ -137,9 +142,10 @@ func TestPrepareTaskInputHidesForeignWorkerExistence(t *testing.T) {
 
 func TestTargetWorkerAvailabilityErrorsRemainDistinct(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	now := time.Unix(1_700_100_300, 0)
 	store.SeedProvisionedWorkers([]registry.ProvisionedWorker{{
-		NodeID: "node-offline", Labels: map[string]string{registry.LabelOwnerIDKey: "owner-a", registry.LabelWorkerTypeKey: registry.WorkerTypeSys},
+		NodeID: "node-offline", OwnerID: "owner-a", WorkerType: registry.WorkerTypeSys,
 	}}, now, 15*time.Second)
 	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return now }

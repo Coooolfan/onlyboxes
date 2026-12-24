@@ -109,6 +109,7 @@ func TestConnectRejectsUnknownWorkerID(t *testing.T) {
 
 func TestCreateProvisionedWorkerAllowsDynamicConnect(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "system")
 	svc := NewRegistryService(store, map[string]string{}, 5, 15)
 
 	workerID, workerSecret, err := svc.CreateProvisionedWorkerForOwner("system", registry.WorkerTypeNormal, time.Now(), 15*time.Second)
@@ -134,6 +135,7 @@ func TestCreateProvisionedWorkerAllowsDynamicConnect(t *testing.T) {
 
 func TestCreateProvisionedWorkerForOwnerAllowsMultipleWorkerSys(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	svc := NewRegistryService(store, map[string]string{}, 5, 15)
 	now := time.Now()
 
@@ -153,6 +155,7 @@ func TestCreateProvisionedWorkerForOwnerAllowsMultipleWorkerSys(t *testing.T) {
 
 func TestCreateProvisionedWorkerForOwnerWorkerSysConcurrent(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	svc := NewRegistryService(store, map[string]string{}, 5, 15)
 	now := time.Now()
 
@@ -197,6 +200,7 @@ func TestCreateProvisionedWorkerForOwnerWorkerSysConcurrent(t *testing.T) {
 
 func TestDeleteProvisionedWorkerDisconnectsSessionAndRevokesCredential(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "system")
 	svc := NewRegistryService(store, map[string]string{}, 5, 15)
 
 	workerID, workerSecret, err := svc.CreateProvisionedWorkerForOwner("system", registry.WorkerTypeNormal, time.Now(), 15*time.Second)
@@ -282,14 +286,13 @@ func TestConnectAcceptsHelloWithoutLegacyAuthFields(t *testing.T) {
 
 func TestConnectRejectsWorkerSysNonAllowedCapability(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	now := time.Unix(1_700_000_010, 0)
 	seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
 		{
-			NodeID: "node-sys",
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    "owner-a",
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     "node-sys",
+			OwnerID:    "owner-a",
+			WorkerType: registry.WorkerTypeSys,
 		},
 	}, now, 15*time.Second)
 	if seeded != 1 {
@@ -333,14 +336,13 @@ func TestConnectWorkerSysAllowsSubsetOfAllowedCapabilities(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			store := registrytest.NewStore(t)
+			registrytest.SeedAccount(t, store, "owner-a")
 			now := time.Unix(1_700_000_015, 0)
 			seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
 				{
-					NodeID: "node-sys",
-					Labels: map[string]string{
-						registry.LabelOwnerIDKey:    "owner-a",
-						registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-					},
+					NodeID:     "node-sys",
+					OwnerID:    "owner-a",
+					WorkerType: registry.WorkerTypeSys,
 				},
 			}, now, 15*time.Second)
 			if seeded != 1 {
@@ -372,14 +374,13 @@ func TestConnectWorkerSysAllowsSubsetOfAllowedCapabilities(t *testing.T) {
 
 func TestConnectRejectsWorkerSysWithoutAllowedCapability(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	now := time.Unix(1_700_000_016, 0)
 	seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
 		{
-			NodeID: "node-sys",
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    "owner-a",
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     "node-sys",
+			OwnerID:    "owner-a",
+			WorkerType: registry.WorkerTypeSys,
 		},
 	}, now, 15*time.Second)
 	if seeded != 1 {
@@ -398,14 +399,13 @@ func TestConnectRejectsWorkerSysWithoutAllowedCapability(t *testing.T) {
 
 func TestConnectWorkerSysDefaultsAllowedCapabilityMaxInflight(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	now := time.Unix(1_700_000_020, 0)
 	seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
 		{
-			NodeID: "node-sys",
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    "owner-a",
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     "node-sys",
+			OwnerID:    "owner-a",
+			WorkerType: registry.WorkerTypeSys,
 		},
 	}, now, 15*time.Second)
 	if seeded != 1 {
@@ -752,28 +752,24 @@ func TestDispatchEchoSuccess(t *testing.T) {
 
 func TestSubmitTaskComputerUseRoutesByOwnerAndCapacity(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedAccount(t, store, "owner-b")
 	now := time.Unix(1_700_000_050, 0)
 	seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
 		{
-			NodeID: "node-owner-a",
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    "owner-a",
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     "node-owner-a",
+			OwnerID:    "owner-a",
+			WorkerType: registry.WorkerTypeSys,
 		},
 		{
-			NodeID: "node-owner-b",
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    "owner-b",
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     "node-owner-b",
+			OwnerID:    "owner-b",
+			WorkerType: registry.WorkerTypeSys,
 		},
 		{
-			NodeID: "node-owner-a-spare",
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    "owner-a",
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     "node-owner-a-spare",
+			OwnerID:    "owner-a",
+			WorkerType: registry.WorkerTypeSys,
 		},
 	}, now, 15*time.Second)
 	if seeded != 3 {
@@ -853,21 +849,19 @@ func TestSubmitTaskComputerUseRoutesByOwnerAndCapacity(t *testing.T) {
 
 func TestSubmitTaskReadImageRoutesByOwnerAndCapacity(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedAccount(t, store, "owner-b")
 	now := time.Unix(1_700_000_055, 0)
 	seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
 		{
-			NodeID: "node-owner-a",
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    "owner-a",
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     "node-owner-a",
+			OwnerID:    "owner-a",
+			WorkerType: registry.WorkerTypeSys,
 		},
 		{
-			NodeID: "node-owner-b",
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    "owner-b",
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     "node-owner-b",
+			OwnerID:    "owner-b",
+			WorkerType: registry.WorkerTypeSys,
 		},
 	}, now, 15*time.Second)
 	if seeded != 2 {
@@ -1023,8 +1017,10 @@ func TestDispatchEchoRoundRobin(t *testing.T) {
 }
 
 func TestSubmitTaskTerminalSessionReusedOnSameWorker(t *testing.T) {
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	svc := NewRegistryService(
-		registrytest.NewStore(t),
+		store,
 		map[string]string{
 			"node-a": "secret-a",
 			"node-b": "secret-b",
@@ -1103,8 +1099,10 @@ func TestSubmitTaskTerminalSessionReusedOnSameWorker(t *testing.T) {
 }
 
 func TestSubmitTaskTerminalConcurrentFirstReuseSticksToOneWorker(t *testing.T) {
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	svc := NewRegistryService(
-		registrytest.NewStore(t),
+		store,
 		map[string]string{
 			"node-a": "secret-a",
 			"node-b": "secret-b",
@@ -1373,7 +1371,9 @@ func TestDispatchCommandTerminalSessionCapacityOnlyClearsNewRoute(t *testing.T) 
 }
 
 func TestDispatchCommandTerminalSessionCapacityDoesNotClearConcurrentProvisionalRoute(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	svc := NewRegistryService(store, nil, 5, 15)
 	now := time.Unix(1_700_000_350, 0)
 	svc.nowFn = func() time.Time { return now }
 
@@ -1394,7 +1394,7 @@ func TestDispatchCommandTerminalSessionCapacityDoesNotClearConcurrentProvisional
 		t.Helper()
 		encoded, err := json.Marshal(TerminalExecPayload{
 			Command:         command,
-			SessionID:       "session-shared",
+			SessionID:       "obx:owner-a:session-shared",
 			CreateIfMissing: true,
 		})
 		if err != nil {
@@ -1441,13 +1441,13 @@ func TestDispatchCommandTerminalSessionCapacityDoesNotClearConcurrentProvisional
 	if first.err != nil || !isSessionCapacityCommandError(first.outcome.err) {
 		t.Fatalf("unexpected first result: outcome=%v err=%v", first.outcome.err, first.err)
 	}
-	if nodeID, ok := svc.touchTerminalSessionRoute("session-shared", now.Add(time.Second)); !ok || nodeID != "node-1" {
+	if nodeID, ok := svc.touchTerminalSessionRoute("obx:owner-a:session-shared", now.Add(time.Second)); !ok || nodeID != "node-1" {
 		t.Fatalf("capacity rollback cleared an in-flight route: node=%q ok=%t", nodeID, ok)
 	}
 
 	session.resolvePending(&registryv1.CommandResult{
 		CommandId:       secondDispatch.GetCommandId(),
-		PayloadJson:     []byte(`{"session_id":"session-shared","lease_expires_unix_ms":4102444800000}`),
+		PayloadJson:     []byte(`{"session_id":"obx:owner-a:session-shared","lease_expires_unix_ms":4102444800000}`),
 		CompletedUnixMs: now.UnixMilli(),
 	})
 	second := <-secondDone
@@ -1456,7 +1456,7 @@ func TestDispatchCommandTerminalSessionCapacityDoesNotClearConcurrentProvisional
 	}
 
 	svc.terminalRoutesMu.RLock()
-	route := svc.terminalSessionToNode["session-shared"]
+	route := svc.terminalSessionToNode["obx:owner-a:session-shared"]
 	svc.terminalRoutesMu.RUnlock()
 	if route.NodeID != "node-1" || route.ReservationID != 0 || route.ProvisionalUses != 0 {
 		t.Fatalf("successful concurrent dispatch did not confirm route: %#v", route)
@@ -1752,7 +1752,9 @@ func TestDispatchEchoConcurrentCommandIDs(t *testing.T) {
 }
 
 func TestSubmitTaskSyncSuccess(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	svc := NewRegistryService(store, map[string]string{"node-1": "secret-1"}, 5, 15)
 	client, cleanup := newBufClient(t, svc)
 	defer cleanup()
 
@@ -1849,7 +1851,9 @@ func TestSubmitTaskFailsWhenCapacityIsFull(t *testing.T) {
 }
 
 func TestSubmitTaskRequestIDDedupConcurrent(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	svc := NewRegistryService(store, map[string]string{"node-1": "secret-1"}, 5, 15)
 	client, cleanup := newBufClient(t, svc)
 	defer cleanup()
 
@@ -1922,7 +1926,9 @@ func TestSubmitTaskRequestIDDedupConcurrent(t *testing.T) {
 }
 
 func TestSubmitTaskRequestIDConflictWhileReserved(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	svc := NewRegistryService(store, map[string]string{"node-1": "secret-1"}, 5, 15)
 	client, cleanup := newBufClient(t, svc)
 	defer cleanup()
 
@@ -1995,7 +2001,10 @@ func TestSubmitTaskRequestIDConflictWhileReserved(t *testing.T) {
 }
 
 func TestSubmitTaskRequestIDDedupIsolatedByOwner(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedAccount(t, store, "owner-b")
+	svc := NewRegistryService(store, map[string]string{"node-1": "secret-1"}, 5, 15)
 	client, cleanup := newBufClient(t, svc)
 	defer cleanup()
 
@@ -2034,7 +2043,9 @@ func TestSubmitTaskRequestIDDedupIsolatedByOwner(t *testing.T) {
 }
 
 func TestGetAndCancelTaskAreOwnerScoped(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	svc := NewRegistryService(store, map[string]string{"node-1": "secret-1"}, 5, 15)
 	client, cleanup := newBufClient(t, svc)
 	defer cleanup()
 

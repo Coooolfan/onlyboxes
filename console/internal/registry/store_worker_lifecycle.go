@@ -40,19 +40,16 @@ func (s *Store) Upsert(req *registryv1.ConnectHello, sessionID string, now time.
 		nodeName = existingNode.NodeName
 	}
 
-	labels := cloneMap(req.GetLabels())
+	labels := stripReservedWorkerLabels(req.GetLabels())
 	provisioned := int64(0)
-	if hasExisting && existingNode.Provisioned != 0 {
-		provisioned = 1
-		existingLabels, err := s.queries.ListWorkerLabelsByNode(ctx, nodeID)
-		if err != nil {
-			return err
+	var ownerID sql.NullString
+	workerType := ""
+	if hasExisting {
+		ownerID = existingNode.OwnerID
+		workerType = existingNode.WorkerType
+		if existingNode.Provisioned != 0 {
+			provisioned = 1
 		}
-		base := make(map[string]string, len(existingLabels))
-		for _, row := range existingLabels {
-			base[row.LabelKey] = row.LabelValue
-		}
-		labels = mergeLabelsPreserveKeys(base, labels, LabelOwnerIDKey, LabelWorkerTypeKey)
 	}
 
 	capabilities := cloneProtoCapabilities(req.GetCapabilities())
@@ -63,6 +60,8 @@ func (s *Store) Upsert(req *registryv1.ConnectHello, sessionID string, now time.
 			NodeID:             nodeID,
 			SessionID:          sessionID,
 			Provisioned:        provisioned,
+			OwnerID:            ownerID,
+			WorkerType:         workerType,
 			NodeName:           nodeName,
 			ExecutorKind:       req.GetExecutorKind(),
 			Version:            req.GetVersion(),
@@ -119,13 +118,16 @@ func (s *Store) SeedProvisionedWorkers(workers []ProvisionedWorker, now time.Tim
 		}
 
 		nodeName := fmt.Sprintf("worker-%s", shortNodeID(nodeID))
-
-		labels := cloneMap(worker.Labels)
+		ownerID := nullableOwnerID(worker.OwnerID)
+		workerType := normalizeWorkerType(worker.WorkerType)
+		labels := stripReservedWorkerLabels(worker.Labels)
 
 		inserted := int64(0)
 		err := s.db.WithTx(context.Background(), func(q *sqlc.Queries) error {
 			rows, err := q.InsertProvisionedWorkerNodeIfAbsent(context.Background(), sqlc.InsertProvisionedWorkerNodeIfAbsentParams{
 				NodeID:             nodeID,
+				OwnerID:            ownerID,
+				WorkerType:         workerType,
 				NodeName:           nodeName,
 				RegisteredAtUnixMs: registeredMS,
 				LastSeenAtUnixMs:   lastSeenMS,

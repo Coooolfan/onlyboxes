@@ -248,6 +248,7 @@ func TestEchoCommandLifecycle(t *testing.T) {
 
 func TestTaskLifecycleSync(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
 	const workerID = "node-task-1"
 	const workerSecret = "secret-task-1"
 
@@ -357,6 +358,7 @@ func TestTaskLifecycleSync(t *testing.T) {
 
 func TestMCPLifecycle(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
 	const workerID = "node-mcp-1"
 	const workerSecret = "secret-mcp-1"
 
@@ -547,6 +549,7 @@ func TestMCPLifecycle(t *testing.T) {
 
 func TestTerminalLifecycle(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
 	const workerID = "node-terminal-1"
 	const workerSecret = "secret-terminal-1"
 
@@ -1032,6 +1035,8 @@ func TestTerminalLifecycle(t *testing.T) {
 
 func TestTokenIsolationLifecycle(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
+	registrytest.SeedAccount(t, store, "acc-test-member")
 	const workerID = "node-token-isolation-1"
 	const workerSecret = "secret-token-isolation-1"
 
@@ -1564,20 +1569,19 @@ func TestReadImageComputerUseRoutesByOwner(t *testing.T) {
 	tokenD := "mcp-token-test-d"
 
 	now := time.Unix(1_700_008_000, 0)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
+	registrytest.SeedAccount(t, store, secondAccountID)
+	registrytest.SeedAccount(t, store, thirdAccountID)
 	seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
 		{
-			NodeID: workerAID,
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    testDashboardAccountID,
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     workerAID,
+			OwnerID:    testDashboardAccountID,
+			WorkerType: registry.WorkerTypeSys,
 		},
 		{
-			NodeID: workerBID,
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    secondAccountID,
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     workerBID,
+			OwnerID:    secondAccountID,
+			WorkerType: registry.WorkerTypeSys,
 		},
 	}, now, 15*time.Second)
 	if seeded != 2 {

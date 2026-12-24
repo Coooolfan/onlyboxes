@@ -11,11 +11,11 @@ sql:
       - "db/migrations/00007_proxy_routes.sql"
       - "db/migrations/00009_multiple_worker_sys_per_owner.sql"
       - "db/migrations/00010_persistent_volumes.sql"
+      - "db/migrations/00011_schema_cleanup.sql"
     queries:
       - "db/queries/accounts.sql"
       - "db/queries/workers.sql"
-      - "db/queries/tokens.sql"
-      - "db/queries/api_keys.sql"
+      - "db/queries/access_credentials.sql"
       - "db/queries/tasks.sql"
       - "db/queries/maintenance.sql"
       - "db/queries/terminal_session_routes.sql"

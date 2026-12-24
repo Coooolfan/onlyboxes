@@ -9,6 +9,62 @@ import (
 	"context"
 )
 
+const countActiveProxyRoutesByOwner = `-- name: CountActiveProxyRoutesByOwner :one
+SELECT COUNT(*)
+FROM proxy_routes
+WHERE owner_id = ? AND expires_at_unix_ms > ?
+`
+
+type CountActiveProxyRoutesByOwnerParams struct {
+	OwnerID         string `json:"owner_id"`
+	ExpiresAtUnixMs int64  `json:"expires_at_unix_ms"`
+}
+
+func (q *Queries) CountActiveProxyRoutesByOwner(ctx context.Context, arg CountActiveProxyRoutesByOwnerParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countActiveProxyRoutesByOwner, arg.OwnerID, arg.ExpiresAtUnixMs)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countActiveProxyRoutesByOwnerAndSession = `-- name: CountActiveProxyRoutesByOwnerAndSession :one
+SELECT COUNT(*)
+FROM proxy_routes
+WHERE owner_id = ? AND session_id = ? AND expires_at_unix_ms > ?
+`
+
+type CountActiveProxyRoutesByOwnerAndSessionParams struct {
+	OwnerID         string `json:"owner_id"`
+	SessionID       string `json:"session_id"`
+	ExpiresAtUnixMs int64  `json:"expires_at_unix_ms"`
+}
+
+func (q *Queries) CountActiveProxyRoutesByOwnerAndSession(ctx context.Context, arg CountActiveProxyRoutesByOwnerAndSessionParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countActiveProxyRoutesByOwnerAndSession, arg.OwnerID, arg.SessionID, arg.ExpiresAtUnixMs)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const deleteActiveProxyRouteByKeyAndOwner = `-- name: DeleteActiveProxyRouteByKeyAndOwner :execrows
+DELETE FROM proxy_routes
+WHERE route_key = ? AND owner_id = ? AND expires_at_unix_ms > ?
+`
+
+type DeleteActiveProxyRouteByKeyAndOwnerParams struct {
+	RouteKey        string `json:"route_key"`
+	OwnerID         string `json:"owner_id"`
+	ExpiresAtUnixMs int64  `json:"expires_at_unix_ms"`
+}
+
+func (q *Queries) DeleteActiveProxyRouteByKeyAndOwner(ctx context.Context, arg DeleteActiveProxyRouteByKeyAndOwnerParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteActiveProxyRouteByKeyAndOwner, arg.RouteKey, arg.OwnerID, arg.ExpiresAtUnixMs)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteExpiredProxyRoutes = `-- name: DeleteExpiredProxyRoutes :execrows
 DELETE FROM proxy_routes
 WHERE expires_at_unix_ms <= ?
@@ -22,22 +78,38 @@ func (q *Queries) DeleteExpiredProxyRoutes(ctx context.Context, expiresAtUnixMs 
 	return result.RowsAffected()
 }
 
-const deleteProxyRouteByKeyAndOwner = `-- name: DeleteProxyRouteByKeyAndOwner :execrows
-DELETE FROM proxy_routes
-WHERE route_key = ? AND owner_id = ?
+const getActiveProxyRouteByKey = `-- name: GetActiveProxyRouteByKey :one
+SELECT
+    route_key,
+    owner_id,
+    session_id,
+    node_id,
+    port,
+    created_at_unix_ms,
+    expires_at_unix_ms
+FROM proxy_routes
+WHERE route_key = ? AND expires_at_unix_ms > ?
+LIMIT 1
 `
 
-type DeleteProxyRouteByKeyAndOwnerParams struct {
-	RouteKey string `json:"route_key"`
-	OwnerID  string `json:"owner_id"`
+type GetActiveProxyRouteByKeyParams struct {
+	RouteKey        string `json:"route_key"`
+	ExpiresAtUnixMs int64  `json:"expires_at_unix_ms"`
 }
 
-func (q *Queries) DeleteProxyRouteByKeyAndOwner(ctx context.Context, arg DeleteProxyRouteByKeyAndOwnerParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, deleteProxyRouteByKeyAndOwner, arg.RouteKey, arg.OwnerID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
+func (q *Queries) GetActiveProxyRouteByKey(ctx context.Context, arg GetActiveProxyRouteByKeyParams) (ProxyRoute, error) {
+	row := q.db.QueryRowContext(ctx, getActiveProxyRouteByKey, arg.RouteKey, arg.ExpiresAtUnixMs)
+	var i ProxyRoute
+	err := row.Scan(
+		&i.RouteKey,
+		&i.OwnerID,
+		&i.SessionID,
+		&i.NodeID,
+		&i.Port,
+		&i.CreatedAtUnixMs,
+		&i.ExpiresAtUnixMs,
+	)
+	return i, err
 }
 
 const insertProxyRoute = `-- name: InsertProxyRoute :execrows
@@ -45,12 +117,11 @@ INSERT INTO proxy_routes (
     route_key,
     owner_id,
     session_id,
-    scoped_session_id,
-    worker_id,
+    node_id,
     port,
     created_at_unix_ms,
     expires_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(route_key) DO NOTHING
 `
 
@@ -58,8 +129,7 @@ type InsertProxyRouteParams struct {
 	RouteKey        string `json:"route_key"`
 	OwnerID         string `json:"owner_id"`
 	SessionID       string `json:"session_id"`
-	ScopedSessionID string `json:"scoped_session_id"`
-	WorkerID        string `json:"worker_id"`
+	NodeID          string `json:"node_id"`
 	Port            int64  `json:"port"`
 	CreatedAtUnixMs int64  `json:"created_at_unix_ms"`
 	ExpiresAtUnixMs int64  `json:"expires_at_unix_ms"`
@@ -70,8 +140,7 @@ func (q *Queries) InsertProxyRoute(ctx context.Context, arg InsertProxyRoutePara
 		arg.RouteKey,
 		arg.OwnerID,
 		arg.SessionID,
-		arg.ScopedSessionID,
-		arg.WorkerID,
+		arg.NodeID,
 		arg.Port,
 		arg.CreatedAtUnixMs,
 		arg.ExpiresAtUnixMs,
@@ -87,14 +156,13 @@ SELECT
     route_key,
     owner_id,
     session_id,
-    scoped_session_id,
-    worker_id,
+    node_id,
     port,
     created_at_unix_ms,
     expires_at_unix_ms
 FROM proxy_routes
 WHERE expires_at_unix_ms > ?
-ORDER BY created_at_unix_ms ASC, route_key ASC
+ORDER BY created_at_unix_ms DESC, route_key ASC
 `
 
 func (q *Queries) ListActiveProxyRoutes(ctx context.Context, expiresAtUnixMs int64) ([]ProxyRoute, error) {
@@ -110,8 +178,57 @@ func (q *Queries) ListActiveProxyRoutes(ctx context.Context, expiresAtUnixMs int
 			&i.RouteKey,
 			&i.OwnerID,
 			&i.SessionID,
-			&i.ScopedSessionID,
-			&i.WorkerID,
+			&i.NodeID,
+			&i.Port,
+			&i.CreatedAtUnixMs,
+			&i.ExpiresAtUnixMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveProxyRoutesByOwner = `-- name: ListActiveProxyRoutesByOwner :many
+SELECT
+    route_key,
+    owner_id,
+    session_id,
+    node_id,
+    port,
+    created_at_unix_ms,
+    expires_at_unix_ms
+FROM proxy_routes
+WHERE owner_id = ? AND expires_at_unix_ms > ?
+ORDER BY created_at_unix_ms DESC, route_key ASC
+`
+
+type ListActiveProxyRoutesByOwnerParams struct {
+	OwnerID         string `json:"owner_id"`
+	ExpiresAtUnixMs int64  `json:"expires_at_unix_ms"`
+}
+
+func (q *Queries) ListActiveProxyRoutesByOwner(ctx context.Context, arg ListActiveProxyRoutesByOwnerParams) ([]ProxyRoute, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveProxyRoutesByOwner, arg.OwnerID, arg.ExpiresAtUnixMs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ProxyRoute
+	for rows.Next() {
+		var i ProxyRoute
+		if err := rows.Scan(
+			&i.RouteKey,
+			&i.OwnerID,
+			&i.SessionID,
+			&i.NodeID,
 			&i.Port,
 			&i.CreatedAtUnixMs,
 			&i.ExpiresAtUnixMs,

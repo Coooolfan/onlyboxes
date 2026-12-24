@@ -66,11 +66,11 @@ func (s *RegistryService) CreateProvisionedWorkerForOwner(
 
 		seeded := s.store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
 			{
-				NodeID: workerID,
+				NodeID:     workerID,
+				OwnerID:    normalizedOwnerID,
+				WorkerType: normalizedWorkerType,
 				Labels: map[string]string{
-					"source":                    "console-ui",
-					registry.LabelOwnerIDKey:    normalizedOwnerID,
-					registry.LabelWorkerTypeKey: normalizedWorkerType,
+					"source": "console-ui",
 				},
 			},
 		}, now, offlineTTL)
@@ -135,6 +135,45 @@ func (s *RegistryService) DeleteProvisionedWorker(nodeID string) (bool, error) {
 
 	s.disconnectWorker(trimmedNodeID, "worker credential revoked")
 	return true, nil
+}
+
+// EvictAccountRuntime drops in-memory terminal routes owned by a deleted
+// account and disconnects any active worker sessions whose backing row was
+// removed by foreign-key cascade.
+func (s *RegistryService) EvictAccountRuntime(accountID string) {
+	if s == nil {
+		return
+	}
+	normalizedAccountID := normalizeTaskOwnerID(accountID)
+	if normalizedAccountID == "" {
+		return
+	}
+
+	s.terminalRoutesMu.Lock()
+	for scopedSessionID, route := range s.terminalSessionToNode {
+		ownerID, _, ok := parseScopedTerminalSessionID(scopedSessionID)
+		if ok && ownerID == normalizedAccountID {
+			s.deleteTerminalSessionRouteLocked(scopedSessionID, route)
+		}
+	}
+	s.terminalRoutesMu.Unlock()
+
+	if s.store == nil {
+		return
+	}
+	var orphanedNodes []string
+	s.sessionsMu.RLock()
+	for nodeID := range s.sessions {
+		if _, found := s.store.GetByNodeID(nodeID, s.nowFn(), time.Duration(s.offlineTTLSec)*time.Second); !found {
+			orphanedNodes = append(orphanedNodes, nodeID)
+		}
+	}
+	s.sessionsMu.RUnlock()
+
+	for _, nodeID := range orphanedNodes {
+		s.deleteCredential(nodeID)
+		s.disconnectWorker(nodeID, "owner account deleted")
+	}
 }
 
 func (s *RegistryService) getCredential(nodeID string) (string, bool) {

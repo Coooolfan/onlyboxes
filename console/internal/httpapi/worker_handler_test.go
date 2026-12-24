@@ -252,32 +252,21 @@ func TestCreateWorkerRejectsNormalTypeForNonAdmin(t *testing.T) {
 
 func TestListWorkersScopesToOwnWorkerSysForNonAdmin(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "acc-member-1")
+	registrytest.SeedAccount(t, store, "acc-other-1")
 	now := time.Unix(1_700_000_200, 0)
-	if err := store.Upsert(&registryv1.ConnectHello{
-		NodeId: "node-own-sys",
-		Labels: map[string]string{
-			registry.LabelOwnerIDKey:    "acc-member-1",
-			registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-		},
-	}, "session-own-sys", now); err != nil {
+	store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
+		{NodeID: "node-own-sys", OwnerID: "acc-member-1", WorkerType: registry.WorkerTypeSys},
+		{NodeID: "node-own-normal", OwnerID: "acc-member-1", WorkerType: registry.WorkerTypeNormal},
+		{NodeID: "node-other-sys", OwnerID: "acc-other-1", WorkerType: registry.WorkerTypeSys},
+	}, now, 15*time.Second)
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-sys"}, "session-own-sys", now); err != nil {
 		t.Fatalf("seed own sys worker: %v", err)
 	}
-	if err := store.Upsert(&registryv1.ConnectHello{
-		NodeId: "node-own-normal",
-		Labels: map[string]string{
-			registry.LabelOwnerIDKey:    "acc-member-1",
-			registry.LabelWorkerTypeKey: registry.WorkerTypeNormal,
-		},
-	}, "session-own-normal", now); err != nil {
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-normal"}, "session-own-normal", now); err != nil {
 		t.Fatalf("seed own normal worker: %v", err)
 	}
-	if err := store.Upsert(&registryv1.ConnectHello{
-		NodeId: "node-other-sys",
-		Labels: map[string]string{
-			registry.LabelOwnerIDKey:    "acc-other-1",
-			registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-		},
-	}, "session-other-sys", now); err != nil {
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-other-sys"}, "session-other-sys", now); err != nil {
 		t.Fatalf("seed other sys worker: %v", err)
 	}
 
@@ -310,23 +299,16 @@ func TestListWorkersScopesToOwnWorkerSysForNonAdmin(t *testing.T) {
 
 func TestDeleteWorkerScopesToOwnWorkerSysForNonAdmin(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "acc-member-1")
 	now := time.Unix(1_700_000_250, 0)
-	if err := store.Upsert(&registryv1.ConnectHello{
-		NodeId: "node-own-sys",
-		Labels: map[string]string{
-			registry.LabelOwnerIDKey:    "acc-member-1",
-			registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-		},
-	}, "session-own-sys", now); err != nil {
+	store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
+		{NodeID: "node-own-sys", OwnerID: "acc-member-1", WorkerType: registry.WorkerTypeSys},
+		{NodeID: "node-own-normal", OwnerID: "acc-member-1", WorkerType: registry.WorkerTypeNormal},
+	}, now, 15*time.Second)
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-sys"}, "session-own-sys", now); err != nil {
 		t.Fatalf("seed own sys worker: %v", err)
 	}
-	if err := store.Upsert(&registryv1.ConnectHello{
-		NodeId: "node-own-normal",
-		Labels: map[string]string{
-			registry.LabelOwnerIDKey:    "acc-member-1",
-			registry.LabelWorkerTypeKey: registry.WorkerTypeNormal,
-		},
-	}, "session-own-normal", now); err != nil {
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-normal"}, "session-own-normal", now); err != nil {
 		t.Fatalf("seed own normal worker: %v", err)
 	}
 

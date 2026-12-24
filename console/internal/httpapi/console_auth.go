@@ -80,7 +80,7 @@ type ConsoleAuth struct {
 	db                   *persistence.DB
 	dashboardJITVerifier *jitTokenVerifier
 	registrationEnabled  bool
-	proxyRouteRevoker    *ProxyRouteHandler
+	onAccountDeleted     func(string)
 
 	sessionMu sync.Mutex
 	sessions  map[string]accountSessionState
@@ -170,11 +170,11 @@ func (a *ConsoleAuth) SetPersistenceDB(db *persistence.DB) {
 	a.db = db
 }
 
-func (a *ConsoleAuth) SetProxyRouteRevoker(revoker *ProxyRouteHandler) {
+func (a *ConsoleAuth) SetAccountDeletedHook(fn func(string)) {
 	if a == nil {
 		return
 	}
-	a.proxyRouteRevoker = revoker
+	a.onAccountDeleted = fn
 }
 
 // SetDashboardJITSigningKey enables dashboard JIT authentication.

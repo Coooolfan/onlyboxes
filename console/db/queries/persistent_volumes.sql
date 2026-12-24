@@ -20,12 +20,16 @@ WHERE owner_id = ? AND volume_id = ?;
 -- name: ListPendingVolumeOperations :many
 SELECT * FROM persistent_volumes
 WHERE status IN ('creating', 'deleting') AND operation_until_unix_ms <= ?
-  AND last_error <> 'volume_manual_recovery_required'
 ORDER BY updated_at_unix_ms LIMIT 32;
 
 -- name: UpdatePersistentVolumeOperation :exec
 UPDATE persistent_volumes
 SET operation_node = ?, operation_until_unix_ms = ?, updated_at_unix_ms = ?, last_error = ?
+WHERE owner_id = ? AND volume_id = ?;
+
+-- name: MarkPersistentVolumeRecoveryRequired :exec
+UPDATE persistent_volumes
+SET status = 'recovery_required', updated_at_unix_ms = ?, last_error = ?
 WHERE owner_id = ? AND volume_id = ?;
 
 -- name: CompletePersistentVolumeCreation :exec
@@ -38,7 +42,7 @@ WHERE owner_id = ? AND volume_id = ?;
 DELETE FROM persistent_volumes WHERE owner_id = ? AND volume_id = ?;
 
 -- name: SetPersistentVolumeMount :exec
-UPDATE persistent_volumes SET mount_node = ?, mount_session = ?
+UPDATE persistent_volumes SET mount_node = ?, mount_session = ?, updated_at_unix_ms = ?
 WHERE owner_id = ? AND volume_id = ?;
 
 -- name: CreatePersistentVolumeMountAttempt :exec

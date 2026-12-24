@@ -68,10 +68,15 @@ func TestListSessionsEmpty(t *testing.T) {
 
 func TestAdminSessionHTTPListsAllAndRequiresAccountIDForItem(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
+	registrytest.SeedAccount(t, store, "acc-other")
+	registrytest.SeedWorker(t, store, "node-owned")
+	registrytest.SeedWorker(t, store, "node-other")
 	now := time.Unix(1_701_000_000, 0).UTC()
 	ctx := context.Background()
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:" + testDashboardAccountID + ":sess-owned",
+		OwnerID:            testDashboardAccountID,
+		SessionID:          "sess-owned",
 		NodeID:             "node-owned",
 		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
 		LastUsedUnixMs:     now.UnixMilli(),
@@ -81,7 +86,8 @@ func TestAdminSessionHTTPListsAllAndRequiresAccountIDForItem(t *testing.T) {
 		t.Fatalf("persist owned route: %v", err)
 	}
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:acc-other:sess-other",
+		OwnerID:            "acc-other",
+		SessionID:          "sess-other",
 		NodeID:             "node-other",
 		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
 		LastUsedUnixMs:     now.UnixMilli(),
@@ -166,10 +172,15 @@ func TestAdminSessionHTTPListsAllAndRequiresAccountIDForItem(t *testing.T) {
 
 func TestMemberSessionHTTPIsAccountScoped(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "acc-member-1")
+	registrytest.SeedAccount(t, store, "acc-other")
+	registrytest.SeedWorker(t, store, "node-owned")
+	registrytest.SeedWorker(t, store, "node-other")
 	now := time.Unix(1_701_000_000, 0).UTC()
 	ctx := context.Background()
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:acc-member-1:sess-owned",
+		OwnerID:            "acc-member-1",
+		SessionID:          "sess-owned",
 		NodeID:             "node-owned",
 		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
 		LastUsedUnixMs:     now.UnixMilli(),
@@ -179,7 +190,8 @@ func TestMemberSessionHTTPIsAccountScoped(t *testing.T) {
 		t.Fatalf("persist owned route: %v", err)
 	}
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:acc-other:sess-other",
+		OwnerID:            "acc-other",
+		SessionID:          "sess-other",
 		NodeID:             "node-other",
 		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
 		LastUsedUnixMs:     now.UnixMilli(),
@@ -259,11 +271,14 @@ func TestMemberSessionHTTPIsAccountScoped(t *testing.T) {
 
 func TestListSessionsPagination(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
+	registrytest.SeedWorker(t, store, "node-a")
 	now := time.Unix(1_701_010_000, 0).UTC()
 	ctx := context.Background()
 	for i, sessionID := range []string{"sess-a", "sess-b", "sess-c"} {
 		if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-			ScopedSessionID:    "obx:" + testDashboardAccountID + ":" + sessionID,
+			OwnerID:            testDashboardAccountID,
+			SessionID:          sessionID,
 			NodeID:             "node-a",
 			LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
 			LastUsedUnixMs:     now.UnixMilli(),

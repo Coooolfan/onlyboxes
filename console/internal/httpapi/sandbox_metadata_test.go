@@ -173,12 +173,13 @@ func TestSandboxMetadataRequiresExecutionToken(t *testing.T) {
 func seedWorkerForSandboxMetadata(t *testing.T, store *registry.Store, nodeID string, now time.Time, ownerID string, workerType string, capabilities []registry.CapabilityDeclaration) {
 	t.Helper()
 
-	labels := map[string]string{}
 	if ownerID != "" {
-		labels[registry.LabelOwnerIDKey] = ownerID
+		registrytest.SeedAccount(t, store, ownerID)
 	}
-	if workerType != "" {
-		labels[registry.LabelWorkerTypeKey] = workerType
+	if ownerID != "" || workerType != "" {
+		store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
+			{NodeID: nodeID, OwnerID: ownerID, WorkerType: workerType},
+		}, now, 15*time.Second)
 	}
 
 	protoCapabilities := make([]*registryv1.CapabilityDeclaration, 0, len(capabilities))
@@ -194,7 +195,6 @@ func seedWorkerForSandboxMetadata(t *testing.T, store *registry.Store, nodeID st
 		NodeName:     nodeID,
 		ExecutorKind: "test",
 		Capabilities: protoCapabilities,
-		Labels:       labels,
 		Version:      "test",
 	}, "session-"+nodeID, now); err != nil {
 		t.Fatalf("seed worker %s: %v", nodeID, err)

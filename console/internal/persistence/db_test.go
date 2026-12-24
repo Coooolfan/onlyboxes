@@ -2,12 +2,14 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/console/db/migrations"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/pressly/goose/v3"
 )
@@ -26,6 +28,19 @@ func TestOpenRunsMigrationAndStartupRecovery(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("open first db: %v", err)
+	}
+
+	if err := first.Queries.InsertAccount(ctx, sqlc.InsertAccountParams{
+		AccountID:       "owner-1",
+		Username:        "owner-1",
+		UsernameKey:     "owner-1",
+		PasswordHash:    "test-hash",
+		HashAlgo:        HashAlgorithmHMACSHA256,
+		IsAdmin:         0,
+		CreatedAtUnixMs: nowMS,
+		UpdatedAtUnixMs: nowMS,
+	}); err != nil {
+		t.Fatalf("seed owner account: %v", err)
 	}
 
 	if err := first.Queries.UpsertWorkerNode(ctx, sqlc.UpsertWorkerNodeParams{
@@ -189,21 +204,31 @@ func TestOpenCreatesParentDirectoryWhenMissing(t *testing.T) {
 
 func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(ctx, Options{
-		Path:             filepath.Join(t.TempDir(), "console-rollback.db"),
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
+	dbPath := filepath.Join(t.TempDir(), "console-rollback.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
-		t.Fatalf("open db: %v", err)
+		t.Fatalf("open raw db: %v", err)
 	}
 	defer func() {
-		_ = db.Close()
+		_ = rawDB.Close()
 	}()
+	rawDB.SetMaxOpenConns(1)
+	if err := applyPragmas(ctx, rawDB, 5000); err != nil {
+		t.Fatalf("apply pragmas: %v", err)
+	}
+	gooseSetupOnce.Do(func() {
+		goose.SetBaseFS(migrations.Files)
+		goose.SetVerbose(false)
+	})
+	if err := goose.SetDialect("sqlite3"); err != nil {
+		t.Fatalf("set goose dialect: %v", err)
+	}
+	if err := goose.UpToContext(ctx, rawDB, ".", 9); err != nil {
+		t.Fatalf("migrate up to 9: %v", err)
+	}
 
 	for _, nodeID := range []string{"worker-sys-1", "worker-sys-2"} {
-		if _, err := db.SQL.ExecContext(ctx, `
+		if _, err := rawDB.ExecContext(ctx, `
 			INSERT INTO worker_nodes (
 				node_id, registered_at_unix_ms, last_seen_at_unix_ms
 			) VALUES (?, 1, 1)
@@ -214,7 +239,7 @@ func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.
 			"obx.owner_id":    "owner-1",
 			"obx.worker_type": "worker-sys",
 		} {
-			if _, err := db.SQL.ExecContext(ctx, `
+			if _, err := rawDB.ExecContext(ctx, `
 				INSERT INTO worker_labels (node_id, label_key, label_value)
 				VALUES (?, ?, ?)
 			`, nodeID, key, value); err != nil {
@@ -223,7 +248,7 @@ func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.
 		}
 	}
 
-	rollbackErr := goose.DownToContext(ctx, db.SQL, ".", 8)
+	rollbackErr := goose.DownToContext(ctx, rawDB, ".", 8)
 	if rollbackErr == nil {
 		t.Fatal("expected migration rollback to reject duplicate worker-sys owner")
 	}
@@ -231,7 +256,7 @@ func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.
 		t.Fatalf("expected actionable rollback error, got %v", rollbackErr)
 	}
 
-	version, err := goose.GetDBVersionContext(ctx, db.SQL)
+	version, err := goose.GetDBVersionContext(ctx, rawDB)
 	if err != nil {
 		t.Fatalf("get migration version: %v", err)
 	}
@@ -240,7 +265,7 @@ func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.
 	}
 
 	var claimTableCount int
-	if err := db.SQL.QueryRowContext(ctx, `
+	if err := rawDB.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		FROM sqlite_master
 		WHERE type = 'table' AND name = 'worker_sys_owner_claims'
@@ -249,5 +274,240 @@ func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.
 	}
 	if claimTableCount != 0 {
 		t.Fatal("failed rollback must not recreate worker_sys_owner_claims")
+	}
+}
+
+func TestUpgradeFrom0150ToSchemaCleanup(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "console-upgrade-0150.db")
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	rawDB.SetMaxOpenConns(1)
+	if err := applyPragmas(ctx, rawDB, 5000); err != nil {
+		t.Fatalf("apply pragmas: %v", err)
+	}
+	gooseSetupOnce.Do(func() {
+		goose.SetBaseFS(migrations.Files)
+		goose.SetVerbose(false)
+	})
+	if err := goose.SetDialect("sqlite3"); err != nil {
+		t.Fatalf("set goose dialect: %v", err)
+	}
+	if err := goose.UpToContext(ctx, rawDB, ".", 10); err != nil {
+		t.Fatalf("migrate to 0.15.0 (version 10): %v", err)
+	}
+
+	nowMS := time.Now().UnixMilli()
+	futureMS := time.Now().Add(time.Hour).UnixMilli()
+
+	mustExec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := rawDB.ExecContext(ctx, query, args...); err != nil {
+			t.Fatalf("exec %q: %v", query, err)
+		}
+	}
+
+	// Accounts
+	mustExec(`INSERT INTO accounts (account_id, username, username_key, password_hash, hash_algo, is_admin, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc_admin', 'admin', 'admin', 'h', 'bcrypt', 1, ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO accounts (account_id, username, username_key, password_hash, hash_algo, is_admin, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc_member', 'member', 'member', 'h', 'bcrypt', 0, ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO accounts (account_id, username, username_key, password_hash, hash_algo, is_admin, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc_vol', 'volowner', 'volowner', 'h', 'bcrypt', 0, ?, ?)`, nowMS, nowMS)
+
+	// Legacy dashboard_credentials
+	mustExec(`INSERT INTO dashboard_credentials (singleton_id, username, password_hash, hash_algo, created_at_unix_ms, updated_at_unix_ms) VALUES (1, 'legacy', 'h', 'bcrypt', ?, ?)`, nowMS, nowMS)
+
+	// trusted_tokens + api_keys (including intentional same secret_hash across kinds)
+	mustExec(`INSERT INTO trusted_tokens (token_id, account_id, name, name_key, token_hash, token_masked, generated, created_at_unix_ms, updated_at_unix_ms) VALUES ('tok_admin', 'acc_admin', 'shared-name', 'shared-name', 'hash-shared', 'obx_****', 1, ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO trusted_tokens (token_id, account_id, name, name_key, token_hash, token_masked, generated, created_at_unix_ms, updated_at_unix_ms) VALUES ('tok_member', 'acc_member', 'ci', 'ci', 'hash-member', 'obx_****', 0, ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO api_keys (api_key_id, account_id, name, name_key, key_hash, key_masked, created_at_unix_ms, updated_at_unix_ms) VALUES ('apik_admin', 'acc_admin', 'shared-name', 'shared-name', 'hash-shared', 'obxk****', ?, ?)`, nowMS, nowMS)
+
+	// Workers: owned sys, owned normal, unowned runtime, and orphan owned by deleted account
+	mustExec(`INSERT INTO worker_nodes (node_id, session_id, provisioned, node_name, executor_kind, version, registered_at_unix_ms, last_seen_at_unix_ms) VALUES ('node_sys', 'sess-1', 1, 'sys-1', 'sys', 'v1', ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO worker_labels (node_id, label_key, label_value) VALUES ('node_sys', 'obx.owner_id', 'acc_member'), ('node_sys', 'obx.worker_type', 'worker-sys'), ('node_sys', 'region', 'us-east')`)
+	mustExec(`INSERT INTO worker_capabilities (node_id, capability_name, max_inflight) VALUES ('node_sys', 'computerUse', 2)`)
+	mustExec(`INSERT INTO worker_credentials (node_id, secret_hash, hash_algo, created_at_unix_ms, updated_at_unix_ms) VALUES ('node_sys', 'sh1', 'hmac', ?, ?)`, nowMS, nowMS)
+
+	mustExec(`INSERT INTO worker_nodes (node_id, session_id, provisioned, node_name, executor_kind, version, registered_at_unix_ms, last_seen_at_unix_ms) VALUES ('node_normal', 'sess-2', 1, 'norm-1', 'docker', 'v1', ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO worker_labels (node_id, label_key, label_value) VALUES ('node_normal', 'obx.owner_id', 'acc_admin'), ('node_normal', 'obx.worker_type', 'normal')`)
+	mustExec(`INSERT INTO worker_capabilities (node_id, capability_name, max_inflight) VALUES ('node_normal', 'terminalExec', 4)`)
+
+	mustExec(`INSERT INTO worker_nodes (node_id, session_id, provisioned, node_name, executor_kind, version, registered_at_unix_ms, last_seen_at_unix_ms) VALUES ('node_unowned', 'sess-3', 0, 'rt-1', 'docker', 'v1', ?, ?)`, nowMS, nowMS)
+
+	mustExec(`INSERT INTO worker_nodes (node_id, session_id, provisioned, node_name, executor_kind, version, registered_at_unix_ms, last_seen_at_unix_ms) VALUES ('node_orphan', '', 1, 'orp-1', 'sys', 'v1', ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO worker_labels (node_id, label_key, label_value) VALUES ('node_orphan', 'obx.owner_id', 'acc_deleted'), ('node_orphan', 'obx.worker_type', 'worker-sys')`)
+	mustExec(`INSERT INTO worker_capabilities (node_id, capability_name, max_inflight) VALUES ('node_orphan', 'computerUse', 1)`)
+	mustExec(`INSERT INTO worker_credentials (node_id, secret_hash, hash_algo, created_at_unix_ms, updated_at_unix_ms) VALUES ('node_orphan', 'sh-orp', 'hmac', ?, ?)`, nowMS, nowMS)
+
+	// Terminal session routes (including colon inside session_id + orphan rows)
+	mustExec(`INSERT INTO terminal_session_routes (scoped_session_id, node_id, lease_expires_unix_ms, last_used_unix_ms, created_at_unix_ms, updated_at_unix_ms) VALUES ('obx:acc_member:sess:with:colons', 'node_normal', ?, ?, ?, ?)`, futureMS, nowMS, nowMS, nowMS)
+	mustExec(`INSERT INTO terminal_session_routes (scoped_session_id, node_id, lease_expires_unix_ms, last_used_unix_ms, created_at_unix_ms, updated_at_unix_ms) VALUES ('obx:acc_deleted:sess-orphan', 'node_normal', ?, ?, ?, ?)`, futureMS, nowMS, nowMS, nowMS)
+	mustExec(`INSERT INTO terminal_session_routes (scoped_session_id, node_id, lease_expires_unix_ms, last_used_unix_ms, created_at_unix_ms, updated_at_unix_ms) VALUES ('obx:acc_member:sess-orphan-node', 'node_orphan', ?, ?, ?, ?)`, futureMS, nowMS, nowMS, nowMS)
+
+	// Proxy routes (valid + orphan pointing to orphan worker node)
+	mustExec(`INSERT INTO proxy_routes (route_key, owner_id, session_id, scoped_session_id, worker_id, port, created_at_unix_ms, expires_at_unix_ms) VALUES ('routevalid01', 'acc_member', 'sess:with:colons', 'obx:acc_member:sess:with:colons', 'node_normal', 8080, ?, ?)`, nowMS, futureMS)
+	mustExec(`INSERT INTO proxy_routes (route_key, owner_id, session_id, scoped_session_id, worker_id, port, created_at_unix_ms, expires_at_unix_ms) VALUES ('routeorphan1', 'acc_member', 'sess-orphan-node', 'obx:acc_member:sess-orphan-node', 'node_orphan', 8080, ?, ?)`, nowMS, futureMS)
+
+	// Tasks (valid + orphan)
+	mustExec(`INSERT INTO tasks (task_id, owner_id, request_id, capability, input_json, status, created_at_unix_ms, updated_at_unix_ms, deadline_at_unix_ms) VALUES ('task_valid', 'acc_member', 'req-1', 'echo', '{}', 'succeeded', ?, ?, ?)`, nowMS, nowMS, futureMS)
+	mustExec(`INSERT INTO tasks (task_id, owner_id, request_id, capability, input_json, status, created_at_unix_ms, updated_at_unix_ms, deadline_at_unix_ms) VALUES ('task_orphan', 'acc_deleted', 'req-2', 'echo', '{}', 'succeeded', ?, ?, ?)`, nowMS, nowMS, futureMS)
+
+	// Persistent volumes (ready, manual recovery backfill, orphan)
+	mustExec(`INSERT INTO persistent_volumes (owner_id, volume_id, status, size_bytes, backend, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc_vol', 'vol_ready', 'ready', 1024, 's3', ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO persistent_volumes (owner_id, volume_id, status, last_error, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc_vol', 'vol_recover', 'creating', 'volume_manual_recovery_required', ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO persistent_volumes (owner_id, volume_id, status, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc_deleted', 'vol_orphan', 'creating', ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO persistent_volume_mount_attempts (owner_id, volume_id, command_id, expires_at_unix_ms) VALUES ('acc_deleted', 'vol_orphan', 'cmd-orphan', ?)`, futureMS)
+
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close 0.15.0 db: %v", err)
+	}
+
+	// Reopen via persistence.Open — runs migration 00011 and startup recovery.
+	upgraded, err := Open(ctx, Options{
+		Path:             dbPath,
+		BusyTimeoutMS:    5000,
+		HashKey:          "test-hash-key",
+		TaskRetentionDay: 30,
+	})
+	if err != nil {
+		t.Fatalf("upgrade 0.15.0 db via Open: %v", err)
+	}
+	defer func() {
+		_ = upgraded.Close()
+	}()
+
+	// Foreign keys must be enabled and pass foreign_key_check with 0 violations.
+	var fkEnabled int
+	if err := upgraded.SQL.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fkEnabled); err != nil || fkEnabled != 1 {
+		t.Fatalf("expected foreign_keys=1 after upgrade, got %d err=%v", fkEnabled, err)
+	}
+	fkRows, err := upgraded.SQL.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		t.Fatalf("pragma foreign_key_check: %v", err)
+	}
+	defer fkRows.Close()
+	if fkRows.Next() {
+		t.Fatal("PRAGMA foreign_key_check reported foreign key violations after 00011 upgrade")
+	}
+
+	// Legacy tables removed.
+	for _, table := range []string{"dashboard_credentials", "trusted_tokens", "api_keys"} {
+		var count int
+		if err := upgraded.SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&count); err != nil {
+			t.Fatalf("check removed table %s: %v", table, err)
+		}
+		if count != 0 {
+			t.Fatalf("expected legacy table %s to be dropped", table)
+		}
+	}
+
+	// access_credentials preserved all non-orphan credentials across kinds.
+	adminTokens, err := upgraded.Queries.ListAccessCredentialsByAccountAndKind(ctx, sqlc.ListAccessCredentialsByAccountAndKindParams{AccountID: "acc_admin", Kind: "mcp_token"})
+	if err != nil || len(adminTokens) != 1 || adminTokens[0].CredentialID != "tok_admin" {
+		t.Fatalf("unexpected admin mcp_tokens: %#v err=%v", adminTokens, err)
+	}
+	adminKeys, err := upgraded.Queries.ListAccessCredentialsByAccountAndKind(ctx, sqlc.ListAccessCredentialsByAccountAndKindParams{AccountID: "acc_admin", Kind: "api_key"})
+	if err != nil || len(adminKeys) != 1 || adminKeys[0].CredentialID != "apik_admin" {
+		t.Fatalf("unexpected admin api_keys: %#v err=%v", adminKeys, err)
+	}
+
+	// worker_nodes promoted owner_id & worker_type, removed orphan, kept non-reserved labels.
+	sysNode, err := upgraded.Queries.GetWorkerNodeByID(ctx, "node_sys")
+	if err != nil || !sysNode.OwnerID.Valid || sysNode.OwnerID.String != "acc_member" || sysNode.WorkerType != "worker-sys" {
+		t.Fatalf("unexpected migrated node_sys: %#v err=%v", sysNode, err)
+	}
+	unownedNode, err := upgraded.Queries.GetWorkerNodeByID(ctx, "node_unowned")
+	if err != nil || unownedNode.OwnerID.Valid || unownedNode.WorkerType != "" {
+		t.Fatalf("unexpected migrated node_unowned: %#v err=%v", unownedNode, err)
+	}
+	if _, err := upgraded.Queries.GetWorkerNodeByID(ctx, "node_orphan"); err == nil {
+		t.Fatal("expected orphan worker_nodes row to be deleted")
+	}
+	sysLabels, err := upgraded.Queries.ListWorkerLabelsByNode(ctx, "node_sys")
+	if err != nil || len(sysLabels) != 1 || sysLabels[0].LabelKey != "region" || sysLabels[0].LabelValue != "us-east" {
+		t.Fatalf("expected only non-reserved worker labels to remain, got %#v err=%v", sysLabels, err)
+	}
+
+	// terminal_session_routes preserved session_id containing colons.
+	termRoute, err := upgraded.Queries.GetTerminalSessionRouteByOwnerAndSession(ctx, sqlc.GetTerminalSessionRouteByOwnerAndSessionParams{
+		OwnerID:   "acc_member",
+		SessionID: "sess:with:colons",
+	})
+	if err != nil || termRoute.NodeID != "node_normal" {
+		t.Fatalf("unexpected migrated terminal session route: %#v err=%v", termRoute, err)
+	}
+
+	// proxy_routes preserved valid row and dropped orphan.
+	proxyRoutes, err := upgraded.Queries.ListActiveProxyRoutes(ctx, 0)
+	if err != nil || len(proxyRoutes) != 1 || proxyRoutes[0].RouteKey != "routevalid01" || proxyRoutes[0].SessionID != "sess:with:colons" || proxyRoutes[0].NodeID != "node_normal" {
+		t.Fatalf("unexpected migrated proxy routes: %#v err=%v", proxyRoutes, err)
+	}
+
+	// tasks preserved valid row and dropped orphan.
+	if _, err := upgraded.Queries.GetTaskByID(ctx, "task_valid"); err != nil {
+		t.Fatalf("expected task_valid to survive: %v", err)
+	}
+	if _, err := upgraded.Queries.GetTaskByID(ctx, "task_orphan"); err == nil {
+		t.Fatal("expected task_orphan to be deleted")
+	}
+
+	// persistent_volumes migrated manual recovery rows to explicit recovery_required status.
+	volRecover, err := upgraded.Queries.GetPersistentVolume(ctx, sqlc.GetPersistentVolumeParams{OwnerID: "acc_vol", VolumeID: "vol_recover"})
+	if err != nil || volRecover.Status != "recovery_required" {
+		t.Fatalf("expected vol_recover status recovery_required, got %#v err=%v", volRecover, err)
+	}
+	pendingOps, err := upgraded.Queries.ListPendingVolumeOperations(ctx, futureMS)
+	if err != nil || len(pendingOps) != 0 {
+		t.Fatalf("expected no pending ops for recovery_required/ready volumes, got %#v err=%v", pendingOps, err)
+	}
+
+	// Deleting acc_vol must fail due to ON DELETE RESTRICT on persistent_volumes.
+	if _, err := upgraded.Queries.DeleteNonAdminAccountByID(ctx, "acc_vol"); err == nil {
+		t.Fatal("expected deleting account with persistent volumes to be blocked by FK RESTRICT")
+	}
+
+	// Deleting acc_member must cascade across credentials, workers, tasks, terminal_session_routes, and proxy_routes.
+	if deleted, err := upgraded.Queries.DeleteNonAdminAccountByID(ctx, "acc_member"); err != nil || deleted != 1 {
+		t.Fatalf("delete acc_member: deleted=%d err=%v", deleted, err)
+	}
+	if _, err := upgraded.Queries.GetWorkerNodeByID(ctx, "node_sys"); err == nil {
+		t.Fatal("expected node_sys to cascade-delete with acc_member")
+	}
+	if _, err := upgraded.Queries.GetTaskByID(ctx, "task_valid"); err == nil {
+		t.Fatal("expected task_valid to cascade-delete with acc_member")
+	}
+	remainingProxyRoutes, err := upgraded.Queries.ListActiveProxyRoutes(ctx, 0)
+	if err != nil || len(remainingProxyRoutes) != 0 {
+		t.Fatalf("expected proxy routes to cascade-delete with acc_member, got %#v err=%v", remainingProxyRoutes, err)
+	}
+
+	// Verify LOWER(capability_name) expression index is used by query planner.
+	planRows, err := upgraded.SQL.QueryContext(ctx, `
+		EXPLAIN QUERY PLAN
+		SELECT wn.node_id
+		FROM worker_nodes wn
+		JOIN worker_capabilities wc ON wc.node_id = wn.node_id
+		WHERE LOWER(wc.capability_name) = 'terminalexec'
+		  AND wn.last_seen_at_unix_ms >= 0
+		  AND wn.session_id <> ''
+	`)
+	if err != nil {
+		t.Fatalf("explain query plan: %v", err)
+	}
+	defer planRows.Close()
+	usedCapIdx := false
+	for planRows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := planRows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan query plan: %v", err)
+		}
+		if strings.Contains(detail, "idx_worker_caps_lookup") {
+			usedCapIdx = true
+		}
+	}
+	if !usedCapIdx {
+		t.Fatal("expected LOWER(capability_name) query to use idx_worker_caps_lookup")
 	}
 }

@@ -227,14 +227,13 @@ func TestInflightStatsExposeTerminalCapacityPresence(t *testing.T) {
 
 func TestResolveWorkerSysHelloDropsTerminalCapacity(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	now := time.Unix(1_700_200_400, 0)
 	if seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
 		{
-			NodeID: "node-sys",
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    "owner-a",
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     "node-sys",
+			OwnerID:    "owner-a",
+			WorkerType: registry.WorkerTypeSys,
 		},
 	}, now, 15*time.Second); seeded != 1 {
 		t.Fatalf("expected one seeded worker, got %d", seeded)

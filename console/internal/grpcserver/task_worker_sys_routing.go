@@ -125,8 +125,7 @@ func (s *RegistryService) validateWorkerSysTarget(ownerID string, workerID strin
 		return status.Error(codes.Unavailable, "worker registry is unavailable")
 	}
 	worker, found := s.store.GetByNodeID(workerID, s.nowFn(), time.Duration(s.offlineTTLSec)*time.Second)
-	if !found || strings.TrimSpace(worker.Labels[registry.LabelOwnerIDKey]) != strings.TrimSpace(ownerID) ||
-		strings.ToLower(strings.TrimSpace(worker.Labels[registry.LabelWorkerTypeKey])) != registry.WorkerTypeSys {
+	if !found || worker.OwnerID != strings.TrimSpace(ownerID) || worker.WorkerType != registry.WorkerTypeSys {
 		return status.Error(codes.InvalidArgument, "worker_id is invalid")
 	}
 	return nil

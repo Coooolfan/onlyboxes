@@ -94,7 +94,10 @@ func (a *APIKeyAuth) ListAPIKeys(c *gin.Context) {
 		return
 	}
 
-	records, err := a.queries.ListAPIKeysByAccount(c.Request.Context(), account.AccountID)
+	records, err := a.queries.ListAccessCredentialsByAccountAndKind(c.Request.Context(), sqlc.ListAccessCredentialsByAccountAndKindParams{
+		AccountID: account.AccountID,
+		Kind:      credentialKindAPIKey,
+	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list api keys"})
 		return
@@ -103,9 +106,9 @@ func (a *APIKeyAuth) ListAPIKeys(c *gin.Context) {
 	items := make([]apiKeyItem, 0, len(records))
 	for _, record := range records {
 		items = append(items, apiKeyItem{
-			ID:        record.ApiKeyID,
+			ID:        record.CredentialID,
 			Name:      record.Name,
-			KeyMasked: record.KeyMasked,
+			KeyMasked: record.SecretMasked,
 			CreatedAt: time.UnixMilli(record.CreatedAtUnixMs),
 			UpdatedAt: time.UnixMilli(record.UpdatedAtUnixMs),
 		})
@@ -172,7 +175,7 @@ func (a *APIKeyAuth) DeleteAPIKey(c *gin.Context) {
 		return
 	}
 
-	err := a.deleteAPIKey(c.Request.Context(), apiKeyID, account.AccountID)
+	err := deleteAccessCredential(c.Request.Context(), a.queries, credentialKindAPIKey, apiKeyID, account.AccountID, errAPIKeyNotFound)
 	if err != nil {
 		if errors.Is(err, errAPIKeyNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "api key not found"})
@@ -184,22 +187,11 @@ func (a *APIKeyAuth) DeleteAPIKey(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-func (a *APIKeyAuth) lookupAPIKey(ctx context.Context, token string) (sqlc.ApiKey, bool) {
-	if a == nil || a.queries == nil || a.hasher == nil {
-		return sqlc.ApiKey{}, false
+func (a *APIKeyAuth) lookupAPIKey(ctx context.Context, token string) (sqlc.AccessCredential, bool) {
+	if a == nil {
+		return sqlc.AccessCredential{}, false
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	keyHash := a.hasher.Hash(strings.TrimSpace(token))
-	record, err := a.queries.GetAPIKeyByHash(ctx, keyHash)
-	if err != nil {
-		return sqlc.ApiKey{}, false
-	}
-	if strings.TrimSpace(record.AccountID) == "" {
-		return sqlc.ApiKey{}, false
-	}
-	return record, true
+	return lookupAccessCredentialByHash(ctx, a.queries, a.hasher, credentialKindAPIKey, token)
 }
 
 func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name string, keyOverride string) (apiKeyRecord, error) {
@@ -249,13 +241,15 @@ func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name st
 			UpdatedAt: now,
 		}
 
-		err = a.queries.InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{
-			ApiKeyID:        record.ID,
+		err = a.queries.InsertAccessCredential(ctx, sqlc.InsertAccessCredentialParams{
+			CredentialID:    record.ID,
+			Kind:            credentialKindAPIKey,
 			AccountID:       record.AccountID,
 			Name:            record.Name,
 			NameKey:         record.NameKey,
-			KeyHash:         record.KeyHash,
-			KeyMasked:       record.KeyMasked,
+			SecretHash:      record.KeyHash,
+			SecretMasked:    record.KeyMasked,
+			Generated:       1,
 			CreatedAtUnixMs: record.CreatedAt.UnixMilli(),
 			UpdatedAtUnixMs: record.UpdatedAt.UnixMilli(),
 		})
@@ -264,8 +258,10 @@ func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name st
 		}
 
 		if isSQLiteConstraintError(err) {
-			conflict, classifyErr := a.classifyAPIKeyInsertConflict(
+			conflict, classifyErr := classifyAccessCredentialInsertConflict(
 				ctx,
+				a.queries,
+				credentialKindAPIKey,
 				record.AccountID,
 				record.NameKey,
 				record.KeyHash,
@@ -275,9 +271,9 @@ func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name st
 				return apiKeyRecord{}, classifyErr
 			}
 			switch conflict {
-			case apiKeyInsertConflictName:
+			case accessCredentialInsertConflictName:
 				return apiKeyRecord{}, errAPIKeyNameConflict
-			case apiKeyInsertConflictKeyHash, apiKeyInsertConflictKeyID:
+			case accessCredentialInsertConflictSecretHash, accessCredentialInsertConflictID:
 				continue
 			default:
 				return apiKeyRecord{}, err
@@ -287,71 +283,4 @@ func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name st
 	}
 
 	return apiKeyRecord{}, errAPIKeyGenerateFailed
-}
-
-func (a *APIKeyAuth) deleteAPIKey(ctx context.Context, apiKeyID string, accountID string) error {
-	if a == nil || a.queries == nil {
-		return errors.New("api key store is unavailable")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	rows, err := a.queries.DeleteAPIKeyByIDAndAccount(ctx, sqlc.DeleteAPIKeyByIDAndAccountParams{
-		ApiKeyID:  apiKeyID,
-		AccountID: strings.TrimSpace(accountID),
-	})
-	if err != nil {
-		return err
-	}
-	if rows == 0 {
-		return errAPIKeyNotFound
-	}
-	return nil
-}
-
-type apiKeyInsertConflict int
-
-const (
-	apiKeyInsertConflictUnknown apiKeyInsertConflict = iota
-	apiKeyInsertConflictName
-	apiKeyInsertConflictKeyHash
-	apiKeyInsertConflictKeyID
-)
-
-func (a *APIKeyAuth) classifyAPIKeyInsertConflict(
-	ctx context.Context,
-	accountID string,
-	nameKey string,
-	keyHash string,
-	keyID string,
-) (apiKeyInsertConflict, error) {
-	if a == nil || a.queries == nil {
-		return apiKeyInsertConflictUnknown, nil
-	}
-
-	_, err := a.queries.GetAPIKeyByAccountAndNameKey(ctx, sqlc.GetAPIKeyByAccountAndNameKeyParams{
-		AccountID: accountID,
-		NameKey:   nameKey,
-	})
-	if exists, checkErr := rowExists(err); checkErr != nil {
-		return apiKeyInsertConflictUnknown, checkErr
-	} else if exists {
-		return apiKeyInsertConflictName, nil
-	}
-
-	_, err = a.queries.GetAPIKeyByHash(ctx, keyHash)
-	if exists, checkErr := rowExists(err); checkErr != nil {
-		return apiKeyInsertConflictUnknown, checkErr
-	} else if exists {
-		return apiKeyInsertConflictKeyHash, nil
-	}
-
-	_, err = a.queries.GetAPIKeyByID(ctx, keyID)
-	if exists, checkErr := rowExists(err); checkErr != nil {
-		return apiKeyInsertConflictUnknown, checkErr
-	} else if exists {
-		return apiKeyInsertConflictKeyID, nil
-	}
-
-	return apiKeyInsertConflictUnknown, nil
 }

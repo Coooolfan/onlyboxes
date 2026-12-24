@@ -7,6 +7,7 @@ package sqlc
 
 import (
 	"context"
+	"database/sql"
 )
 
 const clearAllWorkerSessions = `-- name: ClearAllWorkerSessions :execrows
@@ -146,6 +147,8 @@ SELECT
     node_id,
     session_id,
     provisioned,
+    owner_id,
+    worker_type,
     node_name,
     executor_kind,
     version,
@@ -163,6 +166,8 @@ func (q *Queries) GetWorkerNodeByID(ctx context.Context, nodeID string) (WorkerN
 		&i.NodeID,
 		&i.SessionID,
 		&i.Provisioned,
+		&i.OwnerID,
+		&i.WorkerType,
 		&i.NodeName,
 		&i.ExecutorKind,
 		&i.Version,
@@ -177,25 +182,31 @@ INSERT INTO worker_nodes (
     node_id,
     session_id,
     provisioned,
+    owner_id,
+    worker_type,
     node_name,
     executor_kind,
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, '', 1, ?, '', '', ?, ?)
+) VALUES (?, '', 1, ?, ?, ?, '', '', ?, ?)
 ON CONFLICT(node_id) DO NOTHING
 `
 
 type InsertProvisionedWorkerNodeIfAbsentParams struct {
-	NodeID             string `json:"node_id"`
-	NodeName           string `json:"node_name"`
-	RegisteredAtUnixMs int64  `json:"registered_at_unix_ms"`
-	LastSeenAtUnixMs   int64  `json:"last_seen_at_unix_ms"`
+	NodeID             string         `json:"node_id"`
+	OwnerID            sql.NullString `json:"owner_id"`
+	WorkerType         string         `json:"worker_type"`
+	NodeName           string         `json:"node_name"`
+	RegisteredAtUnixMs int64          `json:"registered_at_unix_ms"`
+	LastSeenAtUnixMs   int64          `json:"last_seen_at_unix_ms"`
 }
 
 func (q *Queries) InsertProvisionedWorkerNodeIfAbsent(ctx context.Context, arg InsertProvisionedWorkerNodeIfAbsentParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, insertProvisionedWorkerNodeIfAbsent,
 		arg.NodeID,
+		arg.OwnerID,
+		arg.WorkerType,
 		arg.NodeName,
 		arg.RegisteredAtUnixMs,
 		arg.LastSeenAtUnixMs,
@@ -324,15 +335,9 @@ SELECT wn.node_id
 FROM worker_nodes wn
 JOIN worker_capabilities wc
   ON wc.node_id = wn.node_id
-JOIN worker_labels owner_label
-  ON owner_label.node_id = wn.node_id
-  AND owner_label.label_key = 'obx.owner_id'
-JOIN worker_labels type_label
-  ON type_label.node_id = wn.node_id
-  AND type_label.label_key = 'obx.worker_type'
 WHERE LOWER(wc.capability_name) = ?
-  AND owner_label.label_value = ?
-  AND type_label.label_value = ?
+  AND wn.owner_id = ?
+  AND wn.worker_type = ?
   AND wn.last_seen_at_unix_ms >= ?
   AND wn.session_id <> ''
 ORDER BY wn.node_id ASC
@@ -340,16 +345,16 @@ ORDER BY wn.node_id ASC
 
 type ListOnlineWorkerNodeIDsByOwnerTypeAndCapabilityParams struct {
 	CapabilityName   string `json:"capability_name"`
-	LabelValue       string `json:"label_value"`
-	LabelValue_2     string `json:"label_value_2"`
+	OwnerID          string `json:"owner_id"`
+	WorkerType       string `json:"worker_type"`
 	LastSeenAtUnixMs int64  `json:"last_seen_at_unix_ms"`
 }
 
 func (q *Queries) ListOnlineWorkerNodeIDsByOwnerTypeAndCapability(ctx context.Context, arg ListOnlineWorkerNodeIDsByOwnerTypeAndCapabilityParams) ([]string, error) {
 	rows, err := q.db.QueryContext(ctx, listOnlineWorkerNodeIDsByOwnerTypeAndCapability,
 		arg.CapabilityName,
-		arg.LabelValue,
-		arg.LabelValue_2,
+		arg.OwnerID,
+		arg.WorkerType,
 		arg.LastSeenAtUnixMs,
 	)
 	if err != nil {
@@ -552,26 +557,20 @@ func (q *Queries) ListWorkerLabelsByNode(ctx context.Context, nodeID string) ([]
 }
 
 const listWorkerNodeIDsByOwnerAndType = `-- name: ListWorkerNodeIDsByOwnerAndType :many
-SELECT wn.node_id
-FROM worker_nodes wn
-JOIN worker_labels owner_label
-  ON owner_label.node_id = wn.node_id
-  AND owner_label.label_key = 'obx.owner_id'
-JOIN worker_labels type_label
-  ON type_label.node_id = wn.node_id
-  AND type_label.label_key = 'obx.worker_type'
-WHERE owner_label.label_value = ?
-  AND type_label.label_value = ?
-ORDER BY wn.node_id ASC
+SELECT node_id
+FROM worker_nodes
+WHERE owner_id = ?
+  AND worker_type = ?
+ORDER BY node_id ASC
 `
 
 type ListWorkerNodeIDsByOwnerAndTypeParams struct {
-	LabelValue   string `json:"label_value"`
-	LabelValue_2 string `json:"label_value_2"`
+	OwnerID    string `json:"owner_id"`
+	WorkerType string `json:"worker_type"`
 }
 
 func (q *Queries) ListWorkerNodeIDsByOwnerAndType(ctx context.Context, arg ListWorkerNodeIDsByOwnerAndTypeParams) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, listWorkerNodeIDsByOwnerAndType, arg.LabelValue, arg.LabelValue_2)
+	rows, err := q.db.QueryContext(ctx, listWorkerNodeIDsByOwnerAndType, arg.OwnerID, arg.WorkerType)
 	if err != nil {
 		return nil, err
 	}
@@ -598,6 +597,8 @@ SELECT
     node_id,
     session_id,
     provisioned,
+    owner_id,
+    worker_type,
     node_name,
     executor_kind,
     version,
@@ -620,6 +621,8 @@ func (q *Queries) ListWorkerNodesOrdered(ctx context.Context) ([]WorkerNode, err
 			&i.NodeID,
 			&i.SessionID,
 			&i.Provisioned,
+			&i.OwnerID,
+			&i.WorkerType,
 			&i.NodeName,
 			&i.ExecutorKind,
 			&i.Version,
@@ -664,15 +667,19 @@ INSERT INTO worker_nodes (
     node_id,
     session_id,
     provisioned,
+    owner_id,
+    worker_type,
     node_name,
     executor_kind,
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(node_id) DO UPDATE SET
     session_id = excluded.session_id,
     provisioned = excluded.provisioned,
+    owner_id = excluded.owner_id,
+    worker_type = excluded.worker_type,
     node_name = excluded.node_name,
     executor_kind = excluded.executor_kind,
     version = excluded.version,
@@ -681,14 +688,16 @@ ON CONFLICT(node_id) DO UPDATE SET
 `
 
 type UpsertWorkerNodeParams struct {
-	NodeID             string `json:"node_id"`
-	SessionID          string `json:"session_id"`
-	Provisioned        int64  `json:"provisioned"`
-	NodeName           string `json:"node_name"`
-	ExecutorKind       string `json:"executor_kind"`
-	Version            string `json:"version"`
-	RegisteredAtUnixMs int64  `json:"registered_at_unix_ms"`
-	LastSeenAtUnixMs   int64  `json:"last_seen_at_unix_ms"`
+	NodeID             string         `json:"node_id"`
+	SessionID          string         `json:"session_id"`
+	Provisioned        int64          `json:"provisioned"`
+	OwnerID            sql.NullString `json:"owner_id"`
+	WorkerType         string         `json:"worker_type"`
+	NodeName           string         `json:"node_name"`
+	ExecutorKind       string         `json:"executor_kind"`
+	Version            string         `json:"version"`
+	RegisteredAtUnixMs int64          `json:"registered_at_unix_ms"`
+	LastSeenAtUnixMs   int64          `json:"last_seen_at_unix_ms"`
 }
 
 func (q *Queries) UpsertWorkerNode(ctx context.Context, arg UpsertWorkerNodeParams) error {
@@ -696,6 +705,8 @@ func (q *Queries) UpsertWorkerNode(ctx context.Context, arg UpsertWorkerNodePara
 		arg.NodeID,
 		arg.SessionID,
 		arg.Provisioned,
+		arg.OwnerID,
+		arg.WorkerType,
 		arg.NodeName,
 		arg.ExecutorKind,
 		arg.Version,

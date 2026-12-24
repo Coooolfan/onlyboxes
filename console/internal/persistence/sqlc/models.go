@@ -4,6 +4,23 @@
 
 package sqlc
 
+import (
+	"database/sql"
+)
+
+type AccessCredential struct {
+	CredentialID    string `json:"credential_id"`
+	Kind            string `json:"kind"`
+	AccountID       string `json:"account_id"`
+	Name            string `json:"name"`
+	NameKey         string `json:"name_key"`
+	SecretHash      string `json:"secret_hash"`
+	SecretMasked    string `json:"secret_masked"`
+	Generated       int64  `json:"generated"`
+	CreatedAtUnixMs int64  `json:"created_at_unix_ms"`
+	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
+}
+
 type Account struct {
 	AccountID       string `json:"account_id"`
 	Username        string `json:"username"`
@@ -11,17 +28,6 @@ type Account struct {
 	PasswordHash    string `json:"password_hash"`
 	HashAlgo        string `json:"hash_algo"`
 	IsAdmin         int64  `json:"is_admin"`
-	CreatedAtUnixMs int64  `json:"created_at_unix_ms"`
-	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
-}
-
-type ApiKey struct {
-	ApiKeyID        string `json:"api_key_id"`
-	AccountID       string `json:"account_id"`
-	Name            string `json:"name"`
-	NameKey         string `json:"name_key"`
-	KeyHash         string `json:"key_hash"`
-	KeyMasked       string `json:"key_masked"`
 	CreatedAtUnixMs int64  `json:"created_at_unix_ms"`
 	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
 }
@@ -45,8 +51,7 @@ type ProxyRoute struct {
 	RouteKey        string `json:"route_key"`
 	OwnerID         string `json:"owner_id"`
 	SessionID       string `json:"session_id"`
-	ScopedSessionID string `json:"scoped_session_id"`
-	WorkerID        string `json:"worker_id"`
+	NodeID          string `json:"node_id"`
 	Port            int64  `json:"port"`
 	CreatedAtUnixMs int64  `json:"created_at_unix_ms"`
 	ExpiresAtUnixMs int64  `json:"expires_at_unix_ms"`
@@ -71,24 +76,13 @@ type Task struct {
 }
 
 type TerminalSessionRoute struct {
-	ScopedSessionID    string `json:"scoped_session_id"`
+	OwnerID            string `json:"owner_id"`
+	SessionID          string `json:"session_id"`
 	NodeID             string `json:"node_id"`
 	LeaseExpiresUnixMs int64  `json:"lease_expires_unix_ms"`
 	LastUsedUnixMs     int64  `json:"last_used_unix_ms"`
 	CreatedAtUnixMs    int64  `json:"created_at_unix_ms"`
 	UpdatedAtUnixMs    int64  `json:"updated_at_unix_ms"`
-}
-
-type TrustedToken struct {
-	TokenID         string `json:"token_id"`
-	AccountID       string `json:"account_id"`
-	Name            string `json:"name"`
-	NameKey         string `json:"name_key"`
-	TokenHash       string `json:"token_hash"`
-	TokenMasked     string `json:"token_masked"`
-	Generated       int64  `json:"generated"`
-	CreatedAtUnixMs int64  `json:"created_at_unix_ms"`
-	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
 }
 
 type WorkerCapability struct {
@@ -112,12 +106,14 @@ type WorkerLabel struct {
 }
 
 type WorkerNode struct {
-	NodeID             string `json:"node_id"`
-	SessionID          string `json:"session_id"`
-	Provisioned        int64  `json:"provisioned"`
-	NodeName           string `json:"node_name"`
-	ExecutorKind       string `json:"executor_kind"`
-	Version            string `json:"version"`
-	RegisteredAtUnixMs int64  `json:"registered_at_unix_ms"`
-	LastSeenAtUnixMs   int64  `json:"last_seen_at_unix_ms"`
+	NodeID             string         `json:"node_id"`
+	SessionID          string         `json:"session_id"`
+	Provisioned        int64          `json:"provisioned"`
+	OwnerID            sql.NullString `json:"owner_id"`
+	WorkerType         string         `json:"worker_type"`
+	NodeName           string         `json:"node_name"`
+	ExecutorKind       string         `json:"executor_kind"`
+	Version            string         `json:"version"`
+	RegisteredAtUnixMs int64          `json:"registered_at_unix_ms"`
+	LastSeenAtUnixMs   int64          `json:"last_seen_at_unix_ms"`
 }

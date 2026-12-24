@@ -21,6 +21,8 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "alice")
+	registrytest.SeedAccount(t, store, "bob")
 	svc := NewRegistryService(store, nil, 5, 15)
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	hello := &registryv1.ConnectHello{
@@ -193,6 +195,8 @@ func TestVolumeCheckAfterWorkerRetirement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "alice")
+	registrytest.SeedAccount(t, store, "bob")
 	svc := NewRegistryService(store, nil, 5, 15)
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	worker := addVolumeWorker(t, svc, "replacement", true)
@@ -268,6 +272,8 @@ func TestVolumeCreateRetriesOnAnotherWorkerOnlyBeforeNBDMount(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "alice")
+	registrytest.SeedAccount(t, store, "bob")
 	svc := NewRegistryService(store, nil, 5, 15)
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	available := addVolumeWorker(t, svc, "a-available", true)
@@ -320,6 +326,7 @@ func TestVolumeOperationsPauseWhenAssignedWorkerIsRemoved(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			ctx := context.Background()
 			store := registrytest.NewStore(t)
+			registrytest.SeedAccount(t, store, "alice")
 			svc := NewRegistryService(store, nil, 5, 15)
 			svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 			addVolumeWorker(t, svc, "original", false)
@@ -367,7 +374,7 @@ func TestVolumeOperationsPauseWhenAssignedWorkerIsRemoved(t *testing.T) {
 			}
 			svc.runVolumeOperation(ctx, pending[0])
 			blocked, err := svc.GetVolume(ctx, "alice", "project")
-			if err != nil || blocked.Status != state || blocked.OperationNode != "original" ||
+			if err != nil || blocked.Status != "recovery_required" || blocked.OperationNode != "original" ||
 				blocked.OperationUntilUnixMs != offline.OperationUntilUnixMs || blocked.LastError != volumeManualRecoveryCode {
 				t.Fatalf("operation did not pause for manual recovery: %#v, %v", blocked, err)
 			}
@@ -442,6 +449,7 @@ func TestVolumeMountChecksPreviousWriter(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			store := registrytest.NewStore(t)
+			registrytest.SeedAccount(t, store, "alice")
 			svc := NewRegistryService(store, nil, 5, 15)
 			svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 			old := addVolumeWorker(t, svc, "old", true)

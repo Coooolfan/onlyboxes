@@ -3,6 +3,8 @@ SELECT
     node_id,
     session_id,
     provisioned,
+    owner_id,
+    worker_type,
     node_name,
     executor_kind,
     version,
@@ -17,6 +19,8 @@ SELECT
     node_id,
     session_id,
     provisioned,
+    owner_id,
+    worker_type,
     node_name,
     executor_kind,
     version,
@@ -30,15 +34,19 @@ INSERT INTO worker_nodes (
     node_id,
     session_id,
     provisioned,
+    owner_id,
+    worker_type,
     node_name,
     executor_kind,
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(node_id) DO UPDATE SET
     session_id = excluded.session_id,
     provisioned = excluded.provisioned,
+    owner_id = excluded.owner_id,
+    worker_type = excluded.worker_type,
     node_name = excluded.node_name,
     executor_kind = excluded.executor_kind,
     version = excluded.version,
@@ -50,12 +58,14 @@ INSERT INTO worker_nodes (
     node_id,
     session_id,
     provisioned,
+    owner_id,
+    worker_type,
     node_name,
     executor_kind,
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, '', 1, ?, '', '', ?, ?)
+) VALUES (?, '', 1, ?, ?, ?, '', '', ?, ?)
 ON CONFLICT(node_id) DO NOTHING;
 
 -- name: DeleteWorkerNodeByID :execrows
@@ -150,32 +160,20 @@ WHERE LOWER(wc.capability_name) = ?
 ORDER BY wn.node_id ASC;
 
 -- name: ListWorkerNodeIDsByOwnerAndType :many
-SELECT wn.node_id
-FROM worker_nodes wn
-JOIN worker_labels owner_label
-  ON owner_label.node_id = wn.node_id
-  AND owner_label.label_key = 'obx.owner_id'
-JOIN worker_labels type_label
-  ON type_label.node_id = wn.node_id
-  AND type_label.label_key = 'obx.worker_type'
-WHERE owner_label.label_value = ?
-  AND type_label.label_value = ?
-ORDER BY wn.node_id ASC;
+SELECT node_id
+FROM worker_nodes
+WHERE owner_id = ?
+  AND worker_type = ?
+ORDER BY node_id ASC;
 
 -- name: ListOnlineWorkerNodeIDsByOwnerTypeAndCapability :many
 SELECT wn.node_id
 FROM worker_nodes wn
 JOIN worker_capabilities wc
   ON wc.node_id = wn.node_id
-JOIN worker_labels owner_label
-  ON owner_label.node_id = wn.node_id
-  AND owner_label.label_key = 'obx.owner_id'
-JOIN worker_labels type_label
-  ON type_label.node_id = wn.node_id
-  AND type_label.label_key = 'obx.worker_type'
 WHERE LOWER(wc.capability_name) = ?
-  AND owner_label.label_value = ?
-  AND type_label.label_value = ?
+  AND wn.owner_id = ?
+  AND wn.worker_type = ?
   AND wn.last_seen_at_unix_ms >= ?
   AND wn.session_id <> ''
 ORDER BY wn.node_id ASC;

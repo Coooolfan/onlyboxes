@@ -15,6 +15,8 @@ import (
 func TestRenewTerminalSessionLeaseDispatchesToBoundWorkerAndPersists(t *testing.T) {
 	now := time.UnixMilli(1_730_000_000_000)
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "worker-1")
 	service := NewRegistryService(store, nil, 5, 15)
 	service.nowFn = func() time.Time { return now }
 	scopedSessionID := scopeTerminalSessionID("owner-a", "session-a")

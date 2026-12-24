@@ -17,7 +17,7 @@ import (
 type terminalSessionRouteStore interface {
 	LoadActiveTerminalSessionRoutes(context.Context, int64) ([]registry.TerminalSessionRoute, error)
 	UpsertConfirmedTerminalSessionRoute(context.Context, registry.TerminalSessionRoute) error
-	DeleteTerminalSessionRoute(context.Context, string, string) (bool, error)
+	DeleteTerminalSessionRoute(context.Context, string, string, string) (bool, error)
 	DeleteTerminalSessionRoutes(context.Context, []registry.TerminalSessionRouteRef) error
 	DeleteTerminalSessionRoutesByNode(context.Context, string) (int64, error)
 	DeleteExpiredTerminalSessionRoutes(context.Context, int64) (int64, error)
@@ -85,12 +85,13 @@ func (s *RegistryService) RestoreTerminalSessionRoutes(ctx context.Context, now 
 	routes := make(map[string]terminalSessionRoute, len(persisted))
 	index := make(map[string]map[string]struct{})
 	for _, route := range persisted {
-		sessionID := strings.TrimSpace(route.ScopedSessionID)
+		ownerID := strings.TrimSpace(route.OwnerID)
+		externalSessionID := strings.TrimSpace(route.SessionID)
 		nodeID := strings.TrimSpace(route.NodeID)
-		_, _, validSessionID := parseScopedTerminalSessionID(sessionID)
-		if !validSessionID || nodeID == "" || route.LeaseExpiresUnixMs <= nowUnixMs {
+		if ownerID == "" || externalSessionID == "" || nodeID == "" || route.LeaseExpiresUnixMs <= nowUnixMs {
 			return errors.New("persisted terminal session route is invalid")
 		}
+		sessionID := scopeTerminalSessionID(ownerID, externalSessionID)
 		if _, duplicate := routes[sessionID]; duplicate {
 			return errors.New("persisted terminal session route is duplicated")
 		}
@@ -259,9 +260,14 @@ func (s *RegistryService) commitConfirmedTerminalSessionRoute(
 		route.CreatedAtUnixMs = nowUnixMs
 	}
 	if s.terminalRouteStore != nil {
+		ownerID, externalSessionID, ok := parseScopedTerminalSessionID(normalizedSessionID)
+		if !ok {
+			return false, errors.New("terminal session route identity is invalid")
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), terminalRouteStoreTimeout)
 		err := s.terminalRouteStore.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-			ScopedSessionID:    normalizedSessionID,
+			OwnerID:            ownerID,
+			SessionID:          externalSessionID,
 			NodeID:             normalizedNodeID,
 			LeaseExpiresUnixMs: route.LeaseExpiresUnixMs,
 			LastUsedUnixMs:     nowUnixMs,
@@ -301,12 +307,14 @@ func (s *RegistryService) terminalSessionRouteSnapshot(sessionID string, now tim
 	}
 	if route.LeaseExpiresUnixMs > 0 && route.LeaseExpiresUnixMs <= nowUnixMs {
 		if s.terminalRouteStore != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), terminalRouteStoreTimeout)
-			_, err := s.terminalRouteStore.DeleteTerminalSessionRoute(ctx, normalizedSessionID, route.NodeID)
-			cancel()
-			if err != nil {
-				slog.Error("failed to delete expired terminal session route", "node_id", route.NodeID, "error", err)
-				return terminalSessionRoute{}, false
+			if ownerID, externalSessionID, valid := parseScopedTerminalSessionID(normalizedSessionID); valid {
+				ctx, cancel := context.WithTimeout(context.Background(), terminalRouteStoreTimeout)
+				_, err := s.terminalRouteStore.DeleteTerminalSessionRoute(ctx, ownerID, externalSessionID, route.NodeID)
+				cancel()
+				if err != nil {
+					slog.Error("failed to delete expired terminal session route", "node_id", route.NodeID, "error", err)
+					return terminalSessionRoute{}, false
+				}
 			}
 		}
 		s.deleteTerminalSessionRouteLocked(normalizedSessionID, route)
@@ -340,7 +348,9 @@ func (s *RegistryService) beginTerminalSessionRecoveryWithError(nodeID string, n
 		}
 		if route.ReservationID != 0 || leaseExpiresUnixMs <= nowUnixMs {
 			if route.LeaseExpiresUnixMs > 0 {
-				expired = append(expired, registry.TerminalSessionRouteRef{ScopedSessionID: sessionID, NodeID: route.NodeID})
+				if ownerID, externalSessionID, valid := parseScopedTerminalSessionID(sessionID); valid {
+					expired = append(expired, registry.TerminalSessionRouteRef{OwnerID: ownerID, SessionID: externalSessionID, NodeID: route.NodeID})
+				}
 			}
 			continue
 		}
@@ -358,8 +368,9 @@ func (s *RegistryService) beginTerminalSessionRecoveryWithError(nodeID string, n
 		}
 	}
 	for _, ref := range expired {
-		if route, ok := s.terminalSessionToNode[ref.ScopedSessionID]; ok && route.NodeID == ref.NodeID {
-			s.deleteTerminalSessionRouteLocked(ref.ScopedSessionID, route)
+		scopedID := scopeTerminalSessionID(ref.OwnerID, ref.SessionID)
+		if route, ok := s.terminalSessionToNode[scopedID]; ok && route.NodeID == ref.NodeID {
+			s.deleteTerminalSessionRouteLocked(scopedID, route)
 		}
 	}
 	for _, candidate := range candidates {
@@ -449,7 +460,9 @@ func (s *RegistryService) applyTerminalSessionRecoveryReport(session *activeSess
 		}
 		if results[sessionID] != registryv1.TerminalSessionRecoveryResult_RECOVERED || (leaseExpiresUnixMs > 0 && leaseExpiresUnixMs <= nowUnixMs) {
 			if route.LeaseExpiresUnixMs > 0 {
-				deleteRefs = append(deleteRefs, registry.TerminalSessionRouteRef{ScopedSessionID: sessionID, NodeID: route.NodeID})
+				if ownerID, externalSessionID, valid := parseScopedTerminalSessionID(sessionID); valid {
+					deleteRefs = append(deleteRefs, registry.TerminalSessionRouteRef{OwnerID: ownerID, SessionID: externalSessionID, NodeID: route.NodeID})
+				}
 			}
 		}
 	}
@@ -550,11 +563,13 @@ func (s *RegistryService) clearTerminalSessionRoute(sessionID string, expectedNo
 		return nil
 	}
 	if route.LeaseExpiresUnixMs > 0 && s.terminalRouteStore != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), terminalRouteStoreTimeout)
-		_, err := s.terminalRouteStore.DeleteTerminalSessionRoute(ctx, normalizedSessionID, route.NodeID)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("delete terminal session route: %w", err)
+		if ownerID, externalSessionID, valid := parseScopedTerminalSessionID(normalizedSessionID); valid {
+			ctx, cancel := context.WithTimeout(context.Background(), terminalRouteStoreTimeout)
+			_, err := s.terminalRouteStore.DeleteTerminalSessionRoute(ctx, ownerID, externalSessionID, route.NodeID)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("delete terminal session route: %w", err)
+			}
 		}
 	}
 
@@ -594,9 +609,6 @@ func (s *RegistryService) deleteTerminalSessionRoutesByNode(nodeID string) (int,
 
 func (s *RegistryService) deleteTerminalSessionRouteLocked(sessionID string, route terminalSessionRoute) {
 	delete(s.terminalSessionToNode, sessionID)
-	if s.proxyRouteSessionRevoker != nil {
-		s.proxyRouteSessionRevoker.RevokeSessionRoutes(sessionID)
-	}
 	index := s.terminalNodeToSessionIDIndex[route.NodeID]
 	if index == nil {
 		return
@@ -716,10 +728,13 @@ func (s *RegistryService) ListTerminalSessions(ownerID string, now time.Time) []
 	views := make([]TerminalSessionView, 0)
 	for scopedSessionID, route := range s.terminalSessionToNode {
 		if route.LeaseExpiresUnixMs > 0 && route.LeaseExpiresUnixMs <= nowUnixMs {
-			expired = append(expired, registry.TerminalSessionRouteRef{
-				ScopedSessionID: scopedSessionID,
-				NodeID:          route.NodeID,
-			})
+			if ownerID, externalSessionID, valid := parseScopedTerminalSessionID(scopedSessionID); valid {
+				expired = append(expired, registry.TerminalSessionRouteRef{
+					OwnerID:   ownerID,
+					SessionID: externalSessionID,
+					NodeID:    route.NodeID,
+				})
+			}
 			continue
 		}
 		if !isConfirmedActiveTerminalSessionRoute(route, nowUnixMs) {
@@ -747,8 +762,9 @@ func (s *RegistryService) ListTerminalSessions(ownerID string, now time.Time) []
 		}
 		if deleteInMemory {
 			for _, ref := range expired {
-				if route, ok := s.terminalSessionToNode[ref.ScopedSessionID]; ok && route.NodeID == ref.NodeID {
-					s.deleteTerminalSessionRouteLocked(ref.ScopedSessionID, route)
+				scopedID := scopeTerminalSessionID(ref.OwnerID, ref.SessionID)
+				if route, ok := s.terminalSessionToNode[scopedID]; ok && route.NodeID == ref.NodeID {
+					s.deleteTerminalSessionRouteLocked(scopedID, route)
 				}
 			}
 		}

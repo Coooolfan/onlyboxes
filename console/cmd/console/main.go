@@ -136,13 +136,6 @@ func main() {
 		if err != nil {
 			fatal("failed to initialize proxy routes", "error", err)
 		}
-		restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if err := proxyRouteHandler.Restore(restoreCtx, time.Now()); err != nil {
-			restoreCancel()
-			fatal("failed to restore proxy routes", "error", err)
-		}
-		restoreCancel()
-		registryService.SetProxyRouteSessionRevoker(proxyRouteHandler)
 		httpHandler.SetProxyRouteHandler(proxyRouteHandler)
 	}
 	if cfg.ExportFileEnabled() {
@@ -169,9 +162,7 @@ func main() {
 		fatal("failed to initialize console auth", "error", err)
 	}
 	consoleAuth.SetPersistenceDB(db)
-	if proxyRouteHandler != nil {
-		consoleAuth.SetProxyRouteRevoker(proxyRouteHandler)
-	}
+	consoleAuth.SetAccountDeletedHook(registryService.EvictAccountRuntime)
 	if trimmedDashboardKey := strings.TrimSpace(cfg.DashboardJITSigningKey); trimmedDashboardKey != "" {
 		if trimmedDashboardKey == strings.TrimSpace(cfg.JITSigningKey) {
 			fatal("CONSOLE_DASHBOARD_JIT_SIGNING_KEY must differ from CONSOLE_JIT_SIGNING_KEY")

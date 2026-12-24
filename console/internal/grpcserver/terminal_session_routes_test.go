@@ -33,18 +33,6 @@ type fakeTerminalSessionRouteStore struct {
 	lastDeleteNodeID   string
 }
 
-type recordingProxyRouteSessionRevoker struct {
-	mu         sync.Mutex
-	sessionIDs []string
-}
-
-func (r *recordingProxyRouteSessionRevoker) RevokeSessionRoutes(sessionIDs ...string) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.sessionIDs = append(r.sessionIDs, sessionIDs...)
-	return len(sessionIDs)
-}
-
 func (f *fakeTerminalSessionRouteStore) LoadActiveTerminalSessionRoutes(ctx context.Context, nowUnixMs int64) ([]registry.TerminalSessionRoute, error) {
 	f.mu.Lock()
 	f.loadCallCount++
@@ -68,7 +56,7 @@ func (f *fakeTerminalSessionRouteStore) UpsertConfirmedTerminalSessionRoute(ctx 
 	return f.inner.UpsertConfirmedTerminalSessionRoute(ctx, route)
 }
 
-func (f *fakeTerminalSessionRouteStore) DeleteTerminalSessionRoute(ctx context.Context, scopedSessionID string, expectedNodeID string) (bool, error) {
+func (f *fakeTerminalSessionRouteStore) DeleteTerminalSessionRoute(ctx context.Context, ownerID string, sessionID string, expectedNodeID string) (bool, error) {
 	f.mu.Lock()
 	f.deleteCallCount++
 	err := f.deleteErr
@@ -76,7 +64,7 @@ func (f *fakeTerminalSessionRouteStore) DeleteTerminalSessionRoute(ctx context.C
 	if err != nil {
 		return false, err
 	}
-	return f.inner.DeleteTerminalSessionRoute(ctx, scopedSessionID, expectedNodeID)
+	return f.inner.DeleteTerminalSessionRoute(ctx, ownerID, sessionID, expectedNodeID)
 }
 
 func (f *fakeTerminalSessionRouteStore) DeleteTerminalSessionRoutes(ctx context.Context, routes []registry.TerminalSessionRouteRef) error {
@@ -149,19 +137,21 @@ func newFakeRouteStore(t testing.TB) *fakeTerminalSessionRouteStore {
 
 func TestCommitConfirmedRouteFailsOnStoreError(t *testing.T) {
 	store := newFakeRouteStore(t)
+	registrytest.SeedAccount(t, store.inner, "owner-a")
+	registrytest.SeedWorker(t, store.inner, "node-a")
 	svc := NewRegistryService(store.inner, nil, 5, 15)
 	svc.terminalRouteStore = store
 	base := time.Unix(1_700_700_000, 0)
 	svc.nowFn = func() time.Time { return base }
 
-	nodeID, reservationID := svc.reserveTerminalSessionRoute("session-fault", "node-a", base)
+	nodeID, reservationID := svc.reserveTerminalSessionRoute("obx:owner-a:session-fault", "node-a", base)
 	if reservationID == 0 {
 		t.Fatal("expected non-zero reservation ID")
 	}
 
 	store.setUpsertErr(errors.New("disk full"))
 	confirmed, err := svc.commitConfirmedTerminalSessionRoute(
-		"session-fault",
+		"obx:owner-a:session-fault",
 		nodeID,
 		reservationID,
 		base.Add(10*time.Minute).UnixMilli(),
@@ -175,7 +165,7 @@ func TestCommitConfirmedRouteFailsOnStoreError(t *testing.T) {
 	}
 
 	svc.terminalRoutesMu.RLock()
-	route := svc.terminalSessionToNode["session-fault"]
+	route := svc.terminalSessionToNode["obx:owner-a:session-fault"]
 	svc.terminalRoutesMu.RUnlock()
 	if route.ReservationID == 0 {
 		t.Fatal("reservation must not be cleared when persistence fails")
@@ -190,13 +180,15 @@ func TestCommitConfirmedRouteFailsOnStoreError(t *testing.T) {
 
 func TestRecoveryReportFailsOnStoreError(t *testing.T) {
 	store := newFakeRouteStore(t)
+	registrytest.SeedAccount(t, store.inner, "owner-a")
+	registrytest.SeedWorker(t, store.inner, "node-a")
 	svc := NewRegistryService(store.inner, nil, 5, 15)
 	svc.terminalRouteStore = store
 	base := time.Unix(1_700_710_000, 0)
 	svc.nowFn = func() time.Time { return base }
 
-	svc.bindTerminalSessionRoute("session-recovery-fault", "node-a", base)
-	svc.updateTerminalSessionRouteLease("session-recovery-fault", "node-a", base.Add(time.Minute).UnixMilli(), base)
+	svc.bindTerminalSessionRoute("obx:owner-a:session-recovery-fault", "node-a", base)
+	svc.updateTerminalSessionRouteLease("obx:owner-a:session-recovery-fault", "node-a", base.Add(time.Minute).UnixMilli(), base)
 	candidates := svc.beginTerminalSessionRecovery("node-a", base)
 	session := newActiveSessionAt("node-a", "worker-session-a", &registryv1.ConnectHello{
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec, MaxInflight: 1}},
@@ -206,7 +198,7 @@ func TestRecoveryReportFailsOnStoreError(t *testing.T) {
 	store.setDeleteErr(errors.New("disk full"))
 	err := svc.applyTerminalSessionRecoveryReport(session, &registryv1.TerminalSessionRecoveryReport{
 		Results: []*registryv1.TerminalSessionRecoveryResult{
-			{SessionId: "session-recovery-fault", Status: registryv1.TerminalSessionRecoveryResult_MISSING},
+			{SessionId: "obx:owner-a:session-recovery-fault", Status: registryv1.TerminalSessionRecoveryResult_MISSING},
 		},
 	}, base.Add(time.Second))
 	if err == nil {
@@ -214,7 +206,7 @@ func TestRecoveryReportFailsOnStoreError(t *testing.T) {
 	}
 
 	svc.terminalRoutesMu.RLock()
-	_, stillExists := svc.terminalSessionToNode["session-recovery-fault"]
+	_, stillExists := svc.terminalSessionToNode["obx:owner-a:session-recovery-fault"]
 	svc.terminalRoutesMu.RUnlock()
 	if !stillExists {
 		t.Fatal("in-memory route must not be deleted when persistence fails")
@@ -260,18 +252,21 @@ func TestLateCommandResultDoesNotConfirmReassignedRoute(t *testing.T) {
 }
 
 func TestStaleReservationClearDoesNotDeleteConfirmedRoute(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-a")
+	svc := NewRegistryService(store, nil, 5, 15)
 	base := time.Unix(1_700_730_000, 0)
 	svc.nowFn = func() time.Time { return base }
 
-	nodeID, reservationID := svc.reserveTerminalSessionRoute("session-stale", "node-a", base)
+	nodeID, reservationID := svc.reserveTerminalSessionRoute("obx:owner-a:session-stale", "node-a", base)
 	if reservationID == 0 {
 		t.Fatal("expected non-zero reservation ID")
 	}
 
 	// Confirm the route via durable commit.
 	confirmed, err := svc.commitConfirmedTerminalSessionRoute(
-		"session-stale",
+		"obx:owner-a:session-stale",
 		nodeID,
 		reservationID,
 		base.Add(10*time.Minute).UnixMilli(),
@@ -282,13 +277,13 @@ func TestStaleReservationClearDoesNotDeleteConfirmedRoute(t *testing.T) {
 	}
 
 	// A late dispatch sharing the old reservation tries to roll back.
-	result := svc.clearTerminalSessionRouteReservation("session-stale", nodeID, reservationID)
+	result := svc.clearTerminalSessionRouteReservation("obx:owner-a:session-stale", nodeID, reservationID)
 	if result != routeReservationNotOwned {
 		t.Fatalf("stale reservation clear should be not-owned, got %v", result)
 	}
 
 	svc.terminalRoutesMu.RLock()
-	_, ok := svc.terminalSessionToNode["session-stale"]
+	_, ok := svc.terminalSessionToNode["obx:owner-a:session-stale"]
 	svc.terminalRoutesMu.RUnlock()
 	if !ok {
 		t.Fatal("confirmed route must not be deleted by stale reservation clear")
@@ -363,6 +358,8 @@ func TestSessionNotFoundDeletesOnlyMatchingNode(t *testing.T) {
 
 func TestRestoreTerminalSessionRoutesLoadsActiveRoutes(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-a")
 	base := time.Unix(1_700_800_000, 0)
 	lease := base.Add(30 * time.Minute).UnixMilli()
 
@@ -371,7 +368,8 @@ func TestRestoreTerminalSessionRoutesLoadsActiveRoutes(t *testing.T) {
 	svc1.nowFn = func() time.Time { return base }
 	ctx := context.Background()
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:owner-a:session-restart",
+		OwnerID:            "owner-a",
+		SessionID:          "session-restart",
 		NodeID:             "node-a",
 		LeaseExpiresUnixMs: lease,
 		LastUsedUnixMs:     base.UnixMilli(),
@@ -413,12 +411,15 @@ func TestRestoreTerminalSessionRoutesLoadsActiveRoutes(t *testing.T) {
 
 func TestRestoreTerminalSessionRoutesDeletesExpiredRoutes(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-a")
 	base := time.Unix(1_700_810_000, 0)
 	ctx := context.Background()
 
 	// Persist an already-expired route.
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:owner-a:session-expired",
+		OwnerID:            "owner-a",
+		SessionID:          "session-expired",
 		NodeID:             "node-a",
 		LeaseExpiresUnixMs: base.Add(-time.Minute).UnixMilli(),
 		LastUsedUnixMs:     base.Add(-2 * time.Minute).UnixMilli(),
@@ -447,7 +448,7 @@ func TestRestoreTerminalSessionRoutesDeletesExpiredRoutes(t *testing.T) {
 		t.Fatalf("load active routes: %v", err)
 	}
 	for _, r := range routes {
-		if r.ScopedSessionID == "obx:owner-a:session-expired" {
+		if r.OwnerID == "owner-a" && r.SessionID == "session-expired" {
 			t.Fatal("expired route must be deleted from database")
 		}
 	}
@@ -470,13 +471,16 @@ func TestRestoreTerminalSessionRoutesRejectsAlreadyInitialized(t *testing.T) {
 
 func TestConsoleRestartRecoveryRoundTrip(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-a")
 	base := time.Unix(1_700_830_000, 0)
 	lease := base.Add(30 * time.Minute).UnixMilli()
 	ctx := context.Background()
 
 	// First service: persist a confirmed route, then simulate crash.
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:owner-a:session-restart-rt",
+		OwnerID:            "owner-a",
+		SessionID:          "session-restart-rt",
 		NodeID:             "node-a",
 		LeaseExpiresUnixMs: lease,
 		LastUsedUnixMs:     base.UnixMilli(),
@@ -542,12 +546,15 @@ func TestConsoleRestartRecoveryRoundTrip(t *testing.T) {
 
 func TestConsoleRestartExpiredLeaseNotOfferedForRecovery(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-a")
 	base := time.Unix(1_700_840_000, 0)
 	ctx := context.Background()
 
 	// Persist a route whose lease expires during the console offline period.
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:owner-a:session-offline-expired",
+		OwnerID:            "owner-a",
+		SessionID:          "session-offline-expired",
 		NodeID:             "node-a",
 		LeaseExpiresUnixMs: base.Add(time.Minute).UnixMilli(),
 		LastUsedUnixMs:     base.UnixMilli(),
@@ -574,12 +581,15 @@ func TestConsoleRestartExpiredLeaseNotOfferedForRecovery(t *testing.T) {
 
 func TestDeleteProvisionedWorkerRemovesPersistedRoutes(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-delete")
 	base := time.Unix(1_700_850_000, 0)
 	ctx := context.Background()
 
 	// Persist a route for the worker that will be deleted.
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:owner-a:session-delete-worker",
+		OwnerID:            "owner-a",
+		SessionID:          "session-delete-worker",
 		NodeID:             "node-delete",
 		LeaseExpiresUnixMs: base.Add(30 * time.Minute).UnixMilli(),
 		LastUsedUnixMs:     base.UnixMilli(),
@@ -626,16 +636,17 @@ func TestDeleteProvisionedWorkerRemovesPersistedRoutes(t *testing.T) {
 
 func TestPruneExpiredTerminalSessionRoutesDeletesFromPersistence(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-a")
 	svc := NewRegistryService(store, nil, 5, 15)
-	revoker := &recordingProxyRouteSessionRevoker{}
-	svc.SetProxyRouteSessionRevoker(revoker)
 	base := time.Unix(1_700_860_000, 0)
 	svc.nowFn = func() time.Time { return base }
 	ctx := context.Background()
 
 	// Persist a route with a short lease.
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:owner-a:session-prune",
+		OwnerID:            "owner-a",
+		SessionID:          "session-prune",
 		NodeID:             "node-a",
 		LeaseExpiresUnixMs: base.Add(time.Minute).UnixMilli(),
 		LastUsedUnixMs:     base.UnixMilli(),
@@ -643,6 +654,17 @@ func TestPruneExpiredTerminalSessionRoutesDeletesFromPersistence(t *testing.T) {
 		UpdatedAtUnixMs:    base.UnixMilli(),
 	}); err != nil {
 		t.Fatalf("persist route: %v", err)
+	}
+	if inserted, err := store.InsertProxyRoute(ctx, registry.ProxyRoute{
+		RouteKey:        "pruneroute01",
+		OwnerID:         "owner-a",
+		SessionID:       "session-prune",
+		NodeID:          "node-a",
+		Port:            8080,
+		CreatedAtUnixMs: base.UnixMilli(),
+		ExpiresAtUnixMs: base.Add(time.Hour).UnixMilli(),
+	}, 16, 2); err != nil || !inserted {
+		t.Fatalf("seed proxy route: inserted=%v err=%v", inserted, err)
 	}
 
 	// Load it into memory via restore.
@@ -656,25 +678,32 @@ func TestPruneExpiredTerminalSessionRoutesDeletesFromPersistence(t *testing.T) {
 		t.Fatalf("removed=%d, want 1", removed)
 	}
 
-	// Verify it's gone from the database.
+	// Verify it's gone from the database and cascaded to proxy routes.
 	routes, err := store.LoadActiveTerminalSessionRoutes(ctx, base.Add(2*time.Minute).UnixMilli())
 	if err != nil {
 		t.Fatalf("load active routes: %v", err)
 	}
 	for _, r := range routes {
-		if r.ScopedSessionID == "obx:owner-a:session-prune" {
+		if r.OwnerID == "owner-a" && r.SessionID == "session-prune" {
 			t.Fatal("expired route should be pruned from database")
 		}
 	}
-	revoker.mu.Lock()
-	defer revoker.mu.Unlock()
-	if len(revoker.sessionIDs) != 1 || revoker.sessionIDs[0] != "obx:owner-a:session-prune" {
-		t.Fatalf("unexpected revoked proxy route sessions: %#v", revoker.sessionIDs)
+	proxyRoutes, err := store.ListActiveProxyRoutes(ctx, "", base.Add(2*time.Minute).UnixMilli())
+	if err != nil {
+		t.Fatalf("list active proxy routes: %v", err)
+	}
+	if len(proxyRoutes) != 0 {
+		t.Fatalf("expired terminal session must cascade-delete proxy routes: %#v", proxyRoutes)
 	}
 }
 
 func TestListTerminalSessionsScopesByOwnerAndSkipsProvisional(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedAccount(t, store, "owner-b")
+	registrytest.SeedWorker(t, store, "node-a")
+	registrytest.SeedWorker(t, store, "node-b")
+	registrytest.SeedWorker(t, store, "node-c")
 	svc := NewRegistryService(store, nil, 5, 15)
 	base := time.Unix(1_700_900_000, 0)
 	svc.nowFn = func() time.Time { return base }
@@ -682,7 +711,8 @@ func TestListTerminalSessionsScopesByOwnerAndSkipsProvisional(t *testing.T) {
 
 	for _, route := range []registry.TerminalSessionRoute{
 		{
-			ScopedSessionID:    "obx:owner-a:session-newer",
+			OwnerID:            "owner-a",
+			SessionID:          "session-newer",
 			NodeID:             "node-a",
 			LeaseExpiresUnixMs: base.Add(time.Hour).UnixMilli(),
 			LastUsedUnixMs:     base.Add(2 * time.Minute).UnixMilli(),
@@ -690,7 +720,8 @@ func TestListTerminalSessionsScopesByOwnerAndSkipsProvisional(t *testing.T) {
 			UpdatedAtUnixMs:    base.UnixMilli(),
 		},
 		{
-			ScopedSessionID:    "obx:owner-a:session-older",
+			OwnerID:            "owner-a",
+			SessionID:          "session-older",
 			NodeID:             "node-b",
 			LeaseExpiresUnixMs: base.Add(time.Hour).UnixMilli(),
 			LastUsedUnixMs:     base.UnixMilli(),
@@ -698,7 +729,8 @@ func TestListTerminalSessionsScopesByOwnerAndSkipsProvisional(t *testing.T) {
 			UpdatedAtUnixMs:    base.UnixMilli(),
 		},
 		{
-			ScopedSessionID:    "obx:owner-b:session-other",
+			OwnerID:            "owner-b",
+			SessionID:          "session-other",
 			NodeID:             "node-c",
 			LeaseExpiresUnixMs: base.Add(time.Hour).UnixMilli(),
 			LastUsedUnixMs:     base.UnixMilli(),
@@ -707,7 +739,7 @@ func TestListTerminalSessionsScopesByOwnerAndSkipsProvisional(t *testing.T) {
 		},
 	} {
 		if err := store.UpsertConfirmedTerminalSessionRoute(ctx, route); err != nil {
-			t.Fatalf("persist route %s: %v", route.ScopedSessionID, err)
+			t.Fatalf("persist route %s/%s: %v", route.OwnerID, route.SessionID, err)
 		}
 	}
 	if err := svc.RestoreTerminalSessionRoutes(ctx, base); err != nil {
@@ -739,6 +771,8 @@ func TestListTerminalSessionsScopesByOwnerAndSkipsProvisional(t *testing.T) {
 
 func TestTerminalSessionManagementHidesRouteUntilLeaseIsConfirmed(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-a")
 	svc := NewRegistryService(store, nil, 5, 15)
 	base := time.Unix(1_700_905_000, 0)
 	scopedSessionID := "obx:owner-a:session-canceled"
@@ -780,14 +814,15 @@ func TestTerminalSessionManagementHidesRouteUntilLeaseIsConfirmed(t *testing.T) 
 
 func TestGetAndDeleteTerminalSessionOwnerIsolation(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-a")
 	svc := NewRegistryService(store, nil, 5, 15)
-	revoker := &recordingProxyRouteSessionRevoker{}
-	svc.SetProxyRouteSessionRevoker(revoker)
 	base := time.Unix(1_700_910_000, 0)
 	svc.nowFn = func() time.Time { return base }
 	ctx := context.Background()
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:owner-a:session-a",
+		OwnerID:            "owner-a",
+		SessionID:          "session-a",
 		NodeID:             "node-a",
 		LeaseExpiresUnixMs: base.Add(time.Hour).UnixMilli(),
 		LastUsedUnixMs:     base.UnixMilli(),
@@ -795,6 +830,17 @@ func TestGetAndDeleteTerminalSessionOwnerIsolation(t *testing.T) {
 		UpdatedAtUnixMs:    base.UnixMilli(),
 	}); err != nil {
 		t.Fatalf("persist route: %v", err)
+	}
+	if inserted, err := store.InsertProxyRoute(ctx, registry.ProxyRoute{
+		RouteKey:        "delroute0001",
+		OwnerID:         "owner-a",
+		SessionID:       "session-a",
+		NodeID:          "node-a",
+		Port:            8080,
+		CreatedAtUnixMs: base.UnixMilli(),
+		ExpiresAtUnixMs: base.Add(time.Hour).UnixMilli(),
+	}, 16, 2); err != nil || !inserted {
+		t.Fatalf("seed proxy route: inserted=%v err=%v", inserted, err)
 	}
 	if err := svc.RestoreTerminalSessionRoutes(ctx, base); err != nil {
 		t.Fatalf("restore routes: %v", err)
@@ -828,21 +874,26 @@ func TestGetAndDeleteTerminalSessionOwnerIsolation(t *testing.T) {
 	if _, ok := svc.GetTerminalSession("owner-a", "session-a", base); ok {
 		t.Fatal("deleted session must not be readable")
 	}
-	revoker.mu.Lock()
-	defer revoker.mu.Unlock()
-	if len(revoker.sessionIDs) != 1 || revoker.sessionIDs[0] != "obx:owner-a:session-a" {
-		t.Fatalf("unexpected revoked proxy route sessions: %#v", revoker.sessionIDs)
+	proxyRoutes, err := store.ListActiveProxyRoutes(ctx, "", base.UnixMilli())
+	if err != nil {
+		t.Fatalf("list active proxy routes: %v", err)
+	}
+	if len(proxyRoutes) != 0 {
+		t.Fatalf("deleted terminal session must cascade-delete proxy routes: %#v", proxyRoutes)
 	}
 }
 
 func TestListTerminalSessionsOmitsExpiredRoutes(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-a")
 	svc := NewRegistryService(store, nil, 5, 15)
 	base := time.Unix(1_700_920_000, 0)
 	svc.nowFn = func() time.Time { return base }
 	ctx := context.Background()
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:owner-a:session-live",
+		OwnerID:            "owner-a",
+		SessionID:          "session-live",
 		NodeID:             "node-a",
 		LeaseExpiresUnixMs: base.Add(2 * time.Minute).UnixMilli(),
 		LastUsedUnixMs:     base.UnixMilli(),

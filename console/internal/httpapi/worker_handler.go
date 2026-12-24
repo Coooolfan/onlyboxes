@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -255,12 +256,22 @@ func (h *WorkerHandler) ListWorkers(c *gin.Context) {
 	}
 	items := make([]workerItem, 0, len(workers))
 	for _, worker := range workers {
+		labels := maps.Clone(worker.Labels)
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		if worker.OwnerID != "" {
+			labels[registry.LabelOwnerIDKey] = worker.OwnerID
+		}
+		if worker.WorkerType != "" {
+			labels[registry.LabelWorkerTypeKey] = worker.WorkerType
+		}
 		items = append(items, workerItem{
 			NodeID:       worker.NodeID,
 			NodeName:     worker.NodeName,
 			ExecutorKind: worker.ExecutorKind,
 			Capabilities: worker.Capabilities,
-			Labels:       worker.Labels,
+			Labels:       labels,
 			Version:      worker.Version,
 			Status:       worker.Status,
 			RegisteredAt: worker.RegisteredAt,
@@ -333,8 +344,7 @@ func (h *WorkerHandler) DeleteWorker(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "worker not found"})
 			return
 		}
-		if strings.TrimSpace(worker.Labels[registry.LabelOwnerIDKey]) != ownerID ||
-			strings.TrimSpace(strings.ToLower(worker.Labels[registry.LabelWorkerTypeKey])) != registry.WorkerTypeSys {
+		if worker.OwnerID != ownerID || worker.WorkerType != registry.WorkerTypeSys {
 			c.JSON(http.StatusNotFound, gin.H{"error": "worker not found"})
 			return
 		}

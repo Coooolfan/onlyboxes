@@ -214,7 +214,9 @@ func TestTerminalCapacityDoesNotAffectOtherCapabilities(t *testing.T) {
 
 func TestDispatchCommandRetriesTerminalCapacityOnAnotherWorker(t *testing.T) {
 	now := time.Unix(1_700_100_300, 0)
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(2, 0))
 	workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
@@ -229,7 +231,7 @@ func TestDispatchCommandRetriesTerminalCapacityOnAnotherWorker(t *testing.T) {
 		return id, nil
 	}
 
-	payload := []byte(`{"command":"pwd","session_id":"session-retry","create_if_missing":true}`)
+	payload := []byte(`{"command":"pwd","session_id":"obx:owner-a:session-retry","create_if_missing":true}`)
 	type result struct {
 		outcome commandOutcome
 		err     error
@@ -270,7 +272,7 @@ func TestDispatchCommandRetriesTerminalCapacityOnAnotherWorker(t *testing.T) {
 	}
 	workerB.resolvePending(&registryv1.CommandResult{
 		CommandId:       dispatchB.GetCommandId(),
-		PayloadJson:     []byte(`{"session_id":"session-retry","stdout":"ok","lease_expires_unix_ms":4102444800000}`),
+		PayloadJson:     []byte(`{"session_id":"obx:owner-a:session-retry","stdout":"ok","lease_expires_unix_ms":4102444800000}`),
 		CompletedUnixMs: now.UnixMilli(),
 	})
 
@@ -286,7 +288,7 @@ func TestDispatchCommandRetriesTerminalCapacityOnAnotherWorker(t *testing.T) {
 	}
 
 	svc.terminalRoutesMu.RLock()
-	route := svc.terminalSessionToNode["session-retry"]
+	route := svc.terminalSessionToNode["obx:owner-a:session-retry"]
 	svc.terminalRoutesMu.RUnlock()
 	if route.NodeID != workerB.nodeID || route.ReservationID != 0 || route.ProvisionalUses != 0 {
 		t.Fatalf("retry did not confirm route on worker B: %#v", route)
@@ -295,8 +297,10 @@ func TestDispatchCommandRetriesTerminalCapacityOnAnotherWorker(t *testing.T) {
 
 func TestSubmitTaskSkipsReportedFullConnectedWorker(t *testing.T) {
 	now := time.Unix(1_700_100_325, 0)
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	svc := NewRegistryService(
-		registrytest.NewStore(t),
+		store,
 		map[string]string{"node-a": "secret-a", "node-b": "secret-b"},
 		5,
 		15,
@@ -399,8 +403,10 @@ func TestSubmitTaskSkipsReportedFullConnectedWorker(t *testing.T) {
 
 func TestSubmitTaskRetriesCapacityAcrossConnectedWorkers(t *testing.T) {
 	now := time.Unix(1_700_100_350, 0)
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	svc := NewRegistryService(
-		registrytest.NewStore(t),
+		store,
 		map[string]string{"node-a": "secret-a", "node-b": "secret-b"},
 		5,
 		15,
@@ -578,7 +584,9 @@ func TestTerminalCapacityRetryWorksForAllTaskModes(t *testing.T) {
 	for _, mode := range modes {
 		t.Run(string(mode), func(t *testing.T) {
 			now := time.Unix(1_700_100_360, 0)
-			svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+			store := registrytest.NewStore(t)
+			registrytest.SeedAccount(t, store, "owner-a")
+			svc := NewRegistryService(store, nil, 5, 15)
 			svc.nowFn = func() time.Time { return now }
 			svc.newTaskIDFn = func() (string, error) { return "task-mode-" + string(mode), nil }
 			svc.newTerminalSessionIDFn = func() (string, error) { return "session-mode-" + string(mode), nil }
@@ -721,11 +729,13 @@ func TestDispatchCommandDoesNotRetryNonCapacityOrAmbiguousFailures(t *testing.T)
 
 func TestConcurrentProvisionalCapacityOnlyLastRollbackRetries(t *testing.T) {
 	now := time.Unix(1_700_100_390, 0)
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(2, 0))
 	workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
-	payload := []byte(`{"command":"pwd","session_id":"session-shared-retry","create_if_missing":true}`)
+	payload := []byte(`{"command":"pwd","session_id":"obx:owner-a:session-shared-retry","create_if_missing":true}`)
 	type result struct {
 		outcome commandOutcome
 		err     error
@@ -776,7 +786,7 @@ func TestConcurrentProvisionalCapacityOnlyLastRollbackRetries(t *testing.T) {
 	retryDispatch := receiveCommandDispatch(t, workerB)
 	workerB.resolvePending(&registryv1.CommandResult{
 		CommandId:       retryDispatch.GetCommandId(),
-		PayloadJson:     []byte(`{"session_id":"session-shared-retry","stdout":"ok","lease_expires_unix_ms":4102444800000}`),
+		PayloadJson:     []byte(`{"session_id":"obx:owner-a:session-shared-retry","stdout":"ok","lease_expires_unix_ms":4102444800000}`),
 		CompletedUnixMs: now.UnixMilli(),
 	})
 	second := <-secondDone
@@ -785,7 +795,7 @@ func TestConcurrentProvisionalCapacityOnlyLastRollbackRetries(t *testing.T) {
 	}
 
 	svc.terminalRoutesMu.RLock()
-	route := svc.terminalSessionToNode["session-shared-retry"]
+	route := svc.terminalSessionToNode["obx:owner-a:session-shared-retry"]
 	svc.terminalRoutesMu.RUnlock()
 	if route.NodeID != workerB.nodeID || route.ReservationID != 0 || route.ProvisionalUses != 0 {
 		t.Fatalf("shared retry did not confirm worker B route: %#v", route)

@@ -24,14 +24,13 @@ func TestSysCapabilityMaxInflightFallsBackToOne(t *testing.T) {
 // the worker's own configuration and must survive the hello rewrite.
 func TestResolveHelloByWorkerTypeKeepsSysDeclaredMaxInflight(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	now := time.Unix(1_700_000_100, 0)
 	seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
 		{
-			NodeID: "node-sys",
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    "owner-a",
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     "node-sys",
+			OwnerID:    "owner-a",
+			WorkerType: registry.WorkerTypeSys,
 		},
 	}, now, 15*time.Second)
 	if seeded != 1 {
@@ -65,14 +64,13 @@ func TestResolveHelloByWorkerTypeKeepsSysDeclaredMaxInflight(t *testing.T) {
 
 func TestResolveHelloByWorkerTypeDefaultsSysMaxInflight(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
 	now := time.Unix(1_700_000_110, 0)
 	store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
 		{
-			NodeID: "node-sys",
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    "owner-a",
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     "node-sys",
+			OwnerID:    "owner-a",
+			WorkerType: registry.WorkerTypeSys,
 		},
 	}, now, 15*time.Second)
 

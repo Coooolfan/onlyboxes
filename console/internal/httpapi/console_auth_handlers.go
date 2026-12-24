@@ -259,6 +259,10 @@ func (a *ConsoleAuth) DeleteAccount(c *gin.Context) {
 
 	deletedRows, err := a.queries.DeleteNonAdminAccountByID(c.Request.Context(), targetAccountID)
 	if err != nil {
+		if isSQLiteForeignKeyError(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": "account still owns persistent volumes"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete account"})
 		return
 	}
@@ -280,8 +284,8 @@ func (a *ConsoleAuth) DeleteAccount(c *gin.Context) {
 		return
 	}
 
-	if a.proxyRouteRevoker != nil {
-		a.proxyRouteRevoker.RevokeOwnerRoutes(targetAccountID)
+	if a.onAccountDeleted != nil {
+		a.onAccountDeleted(targetAccountID)
 	}
 	a.deleteSessionsByAccountID(targetAccountID)
 	c.Status(http.StatusNoContent)

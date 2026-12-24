@@ -11,7 +11,8 @@ import (
 var ErrTerminalSessionRouteNodeConflict = errors.New("terminal session route belongs to another worker")
 
 type TerminalSessionRoute struct {
-	ScopedSessionID    string
+	OwnerID            string
+	SessionID          string
 	NodeID             string
 	LeaseExpiresUnixMs int64
 	LastUsedUnixMs     int64
@@ -20,8 +21,9 @@ type TerminalSessionRoute struct {
 }
 
 type TerminalSessionRouteRef struct {
-	ScopedSessionID string
-	NodeID          string
+	OwnerID   string
+	SessionID string
+	NodeID    string
 }
 
 func (s *Store) LoadActiveTerminalSessionRoutes(ctx context.Context, nowUnixMs int64) ([]TerminalSessionRoute, error) {
@@ -43,13 +45,15 @@ func (s *Store) UpsertConfirmedTerminalSessionRoute(ctx context.Context, route T
 	if s == nil || s.queries == nil {
 		return ErrPersistenceDBRequired
 	}
-	route.ScopedSessionID = strings.TrimSpace(route.ScopedSessionID)
+	route.OwnerID = strings.TrimSpace(route.OwnerID)
+	route.SessionID = strings.TrimSpace(route.SessionID)
 	route.NodeID = strings.TrimSpace(route.NodeID)
-	if route.ScopedSessionID == "" || route.NodeID == "" || route.LeaseExpiresUnixMs <= 0 {
+	if route.OwnerID == "" || route.SessionID == "" || route.NodeID == "" || route.LeaseExpiresUnixMs <= 0 {
 		return errors.New("invalid terminal session route")
 	}
 	rows, err := s.queries.UpsertTerminalSessionRoute(ctx, sqlc.UpsertTerminalSessionRouteParams{
-		ScopedSessionID:    route.ScopedSessionID,
+		OwnerID:            route.OwnerID,
+		SessionID:          route.SessionID,
 		NodeID:             route.NodeID,
 		LeaseExpiresUnixMs: route.LeaseExpiresUnixMs,
 		LastUsedUnixMs:     route.LastUsedUnixMs,
@@ -65,13 +69,14 @@ func (s *Store) UpsertConfirmedTerminalSessionRoute(ctx context.Context, route T
 	return nil
 }
 
-func (s *Store) DeleteTerminalSessionRoute(ctx context.Context, scopedSessionID string, expectedNodeID string) (bool, error) {
+func (s *Store) DeleteTerminalSessionRoute(ctx context.Context, ownerID string, sessionID string, expectedNodeID string) (bool, error) {
 	if s == nil || s.queries == nil {
 		return false, ErrPersistenceDBRequired
 	}
 	rows, err := s.queries.DeleteTerminalSessionRouteBySessionAndNode(ctx, sqlc.DeleteTerminalSessionRouteBySessionAndNodeParams{
-		ScopedSessionID: strings.TrimSpace(scopedSessionID),
-		NodeID:          strings.TrimSpace(expectedNodeID),
+		OwnerID:   strings.TrimSpace(ownerID),
+		SessionID: strings.TrimSpace(sessionID),
+		NodeID:    strings.TrimSpace(expectedNodeID),
 	})
 	return rows > 0, err
 }
@@ -83,8 +88,9 @@ func (s *Store) DeleteTerminalSessionRoutes(ctx context.Context, routes []Termin
 	return s.db.WithTx(ctx, func(q *sqlc.Queries) error {
 		for _, route := range routes {
 			if _, err := q.DeleteTerminalSessionRouteBySessionAndNode(ctx, sqlc.DeleteTerminalSessionRouteBySessionAndNodeParams{
-				ScopedSessionID: strings.TrimSpace(route.ScopedSessionID),
-				NodeID:          strings.TrimSpace(route.NodeID),
+				OwnerID:   strings.TrimSpace(route.OwnerID),
+				SessionID: strings.TrimSpace(route.SessionID),
+				NodeID:    strings.TrimSpace(route.NodeID),
 			}); err != nil {
 				return err
 			}
@@ -109,7 +115,8 @@ func (s *Store) DeleteExpiredTerminalSessionRoutes(ctx context.Context, nowUnixM
 
 func terminalSessionRouteFromSQL(row sqlc.TerminalSessionRoute) TerminalSessionRoute {
 	return TerminalSessionRoute{
-		ScopedSessionID:    row.ScopedSessionID,
+		OwnerID:            row.OwnerID,
+		SessionID:          row.SessionID,
 		NodeID:             row.NodeID,
 		LeaseExpiresUnixMs: row.LeaseExpiresUnixMs,
 		LastUsedUnixMs:     row.LastUsedUnixMs,

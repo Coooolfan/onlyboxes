@@ -92,6 +92,8 @@ func (s *Store) listFilteredViews(
 			NodeID:       node.NodeID,
 			SessionID:    node.SessionID,
 			Provisioned:  node.Provisioned != 0,
+			OwnerID:      node.OwnerID.String,
+			WorkerType:   node.WorkerType,
 			NodeName:     node.NodeName,
 			ExecutorKind: node.ExecutorKind,
 			Capabilities: cloneCapabilities(capabilityByNode[node.NodeID]),
@@ -105,10 +107,10 @@ func (s *Store) listFilteredViews(
 			continue
 		}
 		if normalizedOwnerID != "" {
-			if strings.TrimSpace(worker.Labels[LabelOwnerIDKey]) != normalizedOwnerID {
+			if worker.OwnerID != normalizedOwnerID {
 				continue
 			}
-			if normalizedWorkerType != "" && resolveWorkerType(worker.Labels) != normalizedWorkerType {
+			if normalizedWorkerType != "" && worker.WorkerType != normalizedWorkerType {
 				continue
 			}
 		}
@@ -156,6 +158,8 @@ func (s *Store) GetByNodeID(nodeID string, now time.Time, offlineTTL time.Durati
 		NodeID:       node.NodeID,
 		SessionID:    node.SessionID,
 		Provisioned:  node.Provisioned != 0,
+		OwnerID:      node.OwnerID.String,
+		WorkerType:   node.WorkerType,
 		NodeName:     node.NodeName,
 		ExecutorKind: node.ExecutorKind,
 		Capabilities: capabilities,
@@ -188,7 +192,15 @@ func (s *Store) LabelsByNodeID(nodeID string) map[string]string {
 }
 
 func (s *Store) WorkerTypeByNodeID(nodeID string) string {
-	return resolveWorkerType(s.LabelsByNodeID(nodeID))
+	trimmedNodeID := strings.TrimSpace(nodeID)
+	if trimmedNodeID == "" || s == nil || s.queries == nil {
+		return ""
+	}
+	node, err := s.queries.GetWorkerNodeByID(context.Background(), trimmedNodeID)
+	if err != nil {
+		return ""
+	}
+	return node.WorkerType
 }
 
 func (s *Store) StatsScoped(
@@ -222,8 +234,8 @@ func (s *Store) ListNodeIDsByOwnerAndType(ownerID string, workerType string) []s
 	}
 
 	nodeIDs, err := s.queries.ListWorkerNodeIDsByOwnerAndType(context.Background(), sqlc.ListWorkerNodeIDsByOwnerAndTypeParams{
-		LabelValue:   trimmedOwnerID,
-		LabelValue_2: normalizedWorkerType,
+		OwnerID:    trimmedOwnerID,
+		WorkerType: normalizedWorkerType,
 	})
 	if err != nil {
 		return []string{}
@@ -249,8 +261,8 @@ func (s *Store) ListOnlineNodeIDsByOwnerTypeAndCapability(
 		context.Background(),
 		sqlc.ListOnlineWorkerNodeIDsByOwnerTypeAndCapabilityParams{
 			CapabilityName:   normalizedCapability,
-			LabelValue:       trimmedOwnerID,
-			LabelValue_2:     normalizedWorkerType,
+			OwnerID:          trimmedOwnerID,
+			WorkerType:       normalizedWorkerType,
 			LastSeenAtUnixMs: now.Add(-offlineTTL).UnixMilli(),
 		},
 	)

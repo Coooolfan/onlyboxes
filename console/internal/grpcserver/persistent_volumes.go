@@ -201,7 +201,7 @@ func (s *RegistryService) reserveVolumeMount(ctx context.Context, owner, id, ses
 	}
 	err = s.store.Persistence().WithTx(ctx, func(q *sqlc.Queries) error {
 		if err := q.SetPersistentVolumeMount(ctx, sqlc.SetPersistentVolumeMountParams{
-			OwnerID: record.OwnerID, VolumeID: record.VolumeID, MountNode: node, MountSession: session,
+			OwnerID: record.OwnerID, VolumeID: record.VolumeID, MountNode: node, MountSession: session, UpdatedAtUnixMs: s.nowFn().UnixMilli(),
 		}); err != nil {
 			return err
 		}
@@ -380,7 +380,12 @@ func (s *RegistryService) runVolumeOperation(ctx context.Context, record sqlc.Pe
 	}
 	if removed {
 		// Registration removal does not establish that the operation stopped.
-		retry(volumeManualRecoveryCode, time.UnixMilli(record.OperationUntilUnixMs))
+		if err := q.MarkPersistentVolumeRecoveryRequired(ctx, sqlc.MarkPersistentVolumeRecoveryRequiredParams{
+			OwnerID: record.OwnerID, VolumeID: record.VolumeID,
+			UpdatedAtUnixMs: s.nowFn().UnixMilli(), LastError: volumeManualRecoveryCode,
+		}); err != nil {
+			slog.Warn("failed to mark volume recovery required", "error", err)
+		}
 		return
 	}
 	op := volumeproto.OpCreate

@@ -13,6 +13,7 @@ import (
 
 func insertQueuedTaskForTest(t *testing.T, svc *RegistryService, taskID string, ownerID string, capability string, now time.Time) {
 	t.Helper()
+	registrytest.SeedAccount(t, svc.store, ownerID)
 	queries := svc.taskQueries()
 	if queries == nil {
 		t.Fatalf("task queries must be available")

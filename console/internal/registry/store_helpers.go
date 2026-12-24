@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"database/sql"
 	"maps"
 	"slices"
 	"strings"
@@ -59,28 +60,30 @@ func cloneMap(input map[string]string) map[string]string {
 	return maps.Clone(input)
 }
 
-func mergeLabels(base map[string]string, override map[string]string) map[string]string {
-	merged := cloneMap(base)
-	for key, value := range override {
-		merged[key] = value
-	}
-	return merged
+func stripReservedWorkerLabels(input map[string]string) map[string]string {
+	labels := cloneMap(input)
+	delete(labels, LabelOwnerIDKey)
+	delete(labels, LabelWorkerTypeKey)
+	return labels
 }
 
-func mergeLabelsPreserveKeys(base map[string]string, override map[string]string, protectedKeys ...string) map[string]string {
-	merged := mergeLabels(base, override)
-	for _, key := range protectedKeys {
-		trimmedKey := strings.TrimSpace(key)
-		if trimmedKey == "" {
-			continue
-		}
-		baseValue, ok := base[trimmedKey]
-		if !ok {
-			continue
-		}
-		merged[trimmedKey] = baseValue
+func nullableOwnerID(ownerID string) sql.NullString {
+	trimmed := strings.TrimSpace(ownerID)
+	if trimmed == "" {
+		return sql.NullString{}
 	}
-	return merged
+	return sql.NullString{String: trimmed, Valid: true}
+}
+
+func normalizeWorkerType(workerType string) string {
+	switch normalizeLower(workerType) {
+	case WorkerTypeNormal:
+		return WorkerTypeNormal
+	case WorkerTypeSys:
+		return WorkerTypeSys
+	default:
+		return ""
+	}
 }
 
 func shortNodeID(nodeID string) string {
@@ -92,11 +95,4 @@ func shortNodeID(nodeID string) string {
 
 func normalizeLower(value string) string {
 	return strings.TrimSpace(strings.ToLower(value))
-}
-
-func resolveWorkerType(labels map[string]string) string {
-	if labels == nil {
-		return ""
-	}
-	return normalizeLower(labels[LabelWorkerTypeKey])
 }

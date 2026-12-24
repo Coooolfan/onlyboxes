@@ -14,6 +14,7 @@ import (
 
 	"github.com/onlyboxes/onlyboxes/console/internal/buildinfo"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
@@ -143,7 +144,10 @@ func TestInitializeAdminAccountPersistsOnFirstRun(t *testing.T) {
 	if !compareDashboardPassword(stored.PasswordHash, result.PasswordPlaintext) {
 		t.Fatalf("expected stored hash to match initialized password")
 	}
-	keys, err := db.Queries.ListAPIKeysByAccount(ctx, result.AccountID)
+	keys, err := db.Queries.ListAccessCredentialsByAccountAndKind(ctx, sqlc.ListAccessCredentialsByAccountAndKindParams{
+		AccountID: result.AccountID,
+		Kind:      credentialKindAPIKey,
+	})
 	if err != nil {
 		t.Fatalf("list api keys: %v", err)
 	}
@@ -177,7 +181,10 @@ func TestInitializeAdminAccountCreatesInitialAPIKeyOnFirstRun(t *testing.T) {
 		t.Fatalf("expected api key to be the provided value %q, got %q", testInitialKey, result.APIKeyPlaintext)
 	}
 
-	keys, err := db.Queries.ListAPIKeysByAccount(ctx, result.AccountID)
+	keys, err := db.Queries.ListAccessCredentialsByAccountAndKind(ctx, sqlc.ListAccessCredentialsByAccountAndKindParams{
+		AccountID: result.AccountID,
+		Kind:      credentialKindAPIKey,
+	})
 	if err != nil {
 		t.Fatalf("list api keys: %v", err)
 	}
@@ -187,7 +194,7 @@ func TestInitializeAdminAccountCreatesInitialAPIKeyOnFirstRun(t *testing.T) {
 	if keys[0].Name != initialAdminAPIKeyName {
 		t.Fatalf("expected stored api key name %q, got %q", initialAdminAPIKeyName, keys[0].Name)
 	}
-	if keys[0].KeyMasked == "" || keys[0].KeyMasked == result.APIKeyPlaintext {
+	if keys[0].SecretMasked == "" || keys[0].SecretMasked == result.APIKeyPlaintext {
 		t.Fatalf("expected masked key distinct from plaintext, got %#v", keys[0])
 	}
 
@@ -252,7 +259,10 @@ func TestInitializeAdminAccountLoadsPersistedAndIgnoresEnv(t *testing.T) {
 	if second.APIKeyInitialized || second.APIKeyName != "" || second.APIKeyPlaintext != "" {
 		t.Fatalf("expected no api key bootstrap data for loaded account, got %#v", second)
 	}
-	keys, err := db.Queries.ListAPIKeysByAccount(ctx, first.AccountID)
+	keys, err := db.Queries.ListAccessCredentialsByAccountAndKind(ctx, sqlc.ListAccessCredentialsByAccountAndKindParams{
+		AccountID: first.AccountID,
+		Kind:      credentialKindAPIKey,
+	})
 	if err != nil {
 		t.Fatalf("list api keys: %v", err)
 	}
@@ -713,7 +723,6 @@ func TestConsoleAuthDeleteAccountGuardsAndCascade(t *testing.T) {
 	now := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
 	proxyHandler := newProxyRouteHandlerWithStoreForTest(t, &proxyRouteResolverStub{}, store, now, time.Hour)
 	handler.SetProxyRouteHandler(proxyHandler)
-	auth.SetProxyRouteRevoker(proxyHandler)
 	mcpAuth, err := NewMCPAuthWithPersistence(db)
 	if err != nil {
 		t.Fatalf("new mcp auth: %v", err)
@@ -755,8 +764,8 @@ func TestConsoleAuthDeleteAccountGuardsAndCascade(t *testing.T) {
 	if deleteSelfRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for deleting self, got %d body=%s", deleteSelfRec.Code, deleteSelfRec.Body.String())
 	}
-	if _, ok := proxyHandler.getRoute(adminRouteKey, now); !ok {
-		t.Fatal("rejected self-deletion revoked account proxy route")
+	if _, found, err := store.GetActiveProxyRoute(ctx, adminRouteKey, now.UnixMilli()); err != nil || !found {
+		t.Fatalf("rejected self-deletion revoked account proxy route: found=%v err=%v", found, err)
 	}
 
 	deleteAdminReq := httptest.NewRequest(http.MethodDelete, "/api/v1/accounts/acc-admin-second", nil)
@@ -774,8 +783,8 @@ func TestConsoleAuthDeleteAccountGuardsAndCascade(t *testing.T) {
 	if deleteMissingRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for deleting missing account, got %d body=%s", deleteMissingRec.Code, deleteMissingRec.Body.String())
 	}
-	if _, ok := proxyHandler.getRoute(memberRouteKey, now); !ok {
-		t.Fatal("rejected account deletion changed unrelated proxy route")
+	if _, found, err := store.GetActiveProxyRoute(ctx, memberRouteKey, now.UnixMilli()); err != nil || !found {
+		t.Fatalf("rejected account deletion changed unrelated proxy route: found=%v err=%v", found, err)
 	}
 
 	deleteMemberReq := httptest.NewRequest(http.MethodDelete, "/api/v1/accounts/"+memberID, nil)
@@ -785,11 +794,11 @@ func TestConsoleAuthDeleteAccountGuardsAndCascade(t *testing.T) {
 	if deleteMemberRec.Code != http.StatusNoContent {
 		t.Fatalf("expected 204 for deleting member account, got %d body=%s", deleteMemberRec.Code, deleteMemberRec.Body.String())
 	}
-	if _, ok := proxyHandler.getRoute(memberRouteKey, now); ok {
-		t.Fatal("deleted member proxy route remained in memory")
+	if _, found, err := store.GetActiveProxyRoute(ctx, memberRouteKey, now.UnixMilli()); err != nil || found {
+		t.Fatalf("deleted member proxy route remained in db: found=%v err=%v", found, err)
 	}
-	if _, ok := proxyHandler.getRoute(adminRouteKey, now); !ok {
-		t.Fatal("deleting member revoked another account's proxy route")
+	if _, found, err := store.GetActiveProxyRoute(ctx, adminRouteKey, now.UnixMilli()); err != nil || !found {
+		t.Fatalf("deleting member revoked another account's proxy route: found=%v err=%v", found, err)
 	}
 
 	memberSessionReq := httptest.NewRequest(http.MethodGet, "/api/v1/tokens", nil)
@@ -808,68 +817,80 @@ func TestConsoleAuthDeleteAccountGuardsAndCascade(t *testing.T) {
 		t.Fatalf("expected deleted member login to fail, got %d body=%s", memberLoginRec.Code, memberLoginRec.Body.String())
 	}
 
-	remainingTokens, err := db.Queries.ListTrustedTokensByAccount(ctx, memberID)
+	remainingTokens, err := db.Queries.ListAccessCredentialsByAccountAndKind(ctx, sqlc.ListAccessCredentialsByAccountAndKindParams{
+		AccountID: memberID,
+		Kind:      credentialKindMCPToken,
+	})
 	if err != nil {
 		t.Fatalf("list member tokens after delete: %v", err)
 	}
 	if len(remainingTokens) != 0 {
 		t.Fatalf("expected member tokens to be deleted by cascade, got %d", len(remainingTokens))
 	}
-	persistedRoutes, err := store.LoadActiveProxyRoutes(ctx, 0)
+	persistedRoutes, err := store.ListActiveProxyRoutes(ctx, "", 0)
 	if err != nil {
 		t.Fatalf("load proxy routes after account delete: %v", err)
 	}
 	if len(persistedRoutes) != 1 || persistedRoutes[0].RouteKey != adminRouteKey {
 		t.Fatalf("unexpected proxy routes after account delete: %#v", persistedRoutes)
 	}
-	restored := newProxyRouteHandlerWithStoreForTest(t, &proxyRouteResolverStub{}, store, now.Add(time.Minute), time.Hour)
-	if _, ok := restored.getRoute(memberRouteKey, now.Add(time.Minute)); ok {
-		t.Fatal("deleted member proxy route was restored")
+
+	// Deleting an account that still owns a persistent volume must fail with 409 Conflict.
+	seedTestAccount(t, db.Queries, "acc-vol-owner", "vol-owner", "vol-pass", false)
+	if err := db.Queries.CreatePersistentVolume(ctx, sqlc.CreatePersistentVolumeParams{
+		OwnerID:         "acc-vol-owner",
+		VolumeID:        "vol-guard",
+		CreatedAtUnixMs: now.UnixMilli(),
+		UpdatedAtUnixMs: now.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed persistent volume: %v", err)
 	}
-	if _, ok := restored.getRoute(adminRouteKey, now.Add(time.Minute)); !ok {
-		t.Fatal("another account's proxy route was not restored")
+	deleteVolOwnerReq := httptest.NewRequest(http.MethodDelete, "/api/v1/accounts/acc-vol-owner", nil)
+	deleteVolOwnerReq.AddCookie(adminCookie)
+	deleteVolOwnerRec := httptest.NewRecorder()
+	router.ServeHTTP(deleteVolOwnerRec, deleteVolOwnerReq)
+	if deleteVolOwnerRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for deleting account with persistent volumes, got %d body=%s", deleteVolOwnerRec.Code, deleteVolOwnerRec.Body.String())
 	}
 }
 
 func seedProxyRouteForAccount(
 	t *testing.T,
 	store *registry.Store,
-	handler *ProxyRouteHandler,
+	_ *ProxyRouteHandler,
 	routeKey string,
 	ownerID string,
 	now time.Time,
 ) {
 	t.Helper()
-	record := proxyRouteRecord{
-		RouteKey:        routeKey,
-		OwnerID:         ownerID,
-		SessionID:       "session-" + ownerID,
-		ScopedSessionID: "scoped-" + ownerID,
-		WorkerID:        "worker-1",
-		Port:            8080,
-		CreatedAt:       now,
-		ExpiresAt:       now.Add(time.Hour),
-	}
+	registrytest.SeedWorker(t, store, "worker-1")
+	sessionID := "session-" + ownerID
 	if err := store.UpsertConfirmedTerminalSessionRoute(context.Background(), registry.TerminalSessionRoute{
-		ScopedSessionID:    record.ScopedSessionID,
-		NodeID:             record.WorkerID,
-		LeaseExpiresUnixMs: record.ExpiresAt.UnixMilli(),
-		LastUsedUnixMs:     record.CreatedAt.UnixMilli(),
-		CreatedAtUnixMs:    record.CreatedAt.UnixMilli(),
-		UpdatedAtUnixMs:    record.CreatedAt.UnixMilli(),
+		OwnerID:            ownerID,
+		SessionID:          sessionID,
+		NodeID:             "worker-1",
+		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
+		LastUsedUnixMs:     now.UnixMilli(),
+		CreatedAtUnixMs:    now.UnixMilli(),
+		UpdatedAtUnixMs:    now.UnixMilli(),
 	}); err != nil {
 		t.Fatalf("insert terminal session route: %v", err)
 	}
-	inserted, err := store.InsertProxyRoute(context.Background(), proxyRouteRecordToStore(record))
+	inserted, err := store.InsertProxyRoute(context.Background(), registry.ProxyRoute{
+		RouteKey:        routeKey,
+		OwnerID:         ownerID,
+		SessionID:       sessionID,
+		NodeID:          "worker-1",
+		Port:            8080,
+		CreatedAtUnixMs: now.UnixMilli(),
+		ExpiresAtUnixMs: now.Add(time.Hour).UnixMilli(),
+	}, testProxyRouteMaxPerAccount, testProxyRouteMaxPerSession)
 	if err != nil {
 		t.Fatalf("insert proxy route: %v", err)
 	}
 	if !inserted {
 		t.Fatalf("proxy route %q was not inserted", routeKey)
 	}
-	handler.mu.Lock()
-	handler.routes[routeKey] = record
-	handler.mu.Unlock()
 }
 
 func loginSessionCookieFor(t *testing.T, router http.Handler, username string, password string) *http.Cookie {
