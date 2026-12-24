@@ -1,63 +1,36 @@
 import { useEffect, useState } from 'react'
-import { Check, Copy } from 'lucide-react'
+import { CopyButton } from '../site/CopyButton'
+import { useSiteContext } from '../site/SiteContext'
 
 interface GitHubTag {
   name: string
 }
 
-interface TagSelectorProps {
-  locale?: 'en' | 'zh-CN'
-  repo?: string
-  limit?: number
-  defaultTag?: string
-}
-
-const buildDefaultTag =
-  typeof import.meta.env.VITE_DEFAULT_TAG === 'string'
-    ? import.meta.env.VITE_DEFAULT_TAG.trim()
-    : ''
+const REPO = 'Coooolfan/onlyboxes'
+const DEFAULT_TAG =
+  (typeof import.meta.env.VITE_DEFAULT_TAG === 'string' ? import.meta.env.VITE_DEFAULT_TAG.trim() : '') || 'latest'
 
 const copy = {
-  en: {
-    label: 'Version',
-    loading: 'loading…',
-    failed: 'failed to load',
-    copy: 'Copy',
-    copied: 'Copied',
-    releases: 'Browse all releases',
-  },
-  'zh-CN': {
-    label: '版本',
-    loading: '加载中…',
-    failed: '加载失败',
-    copy: '复制',
-    copied: '已复制',
-    releases: '查看全部发行版',
-  },
+  en: { label: 'Version', loading: 'loading…', failed: 'failed to load', copy: 'Copy', releases: 'Browse all releases' },
+  'zh-CN': { label: '版本', loading: '加载中…', failed: '加载失败', copy: '复制', releases: '查看全部发行版' },
 } as const
 
 function buildCommand(tag: string) {
-  if (!tag || tag === 'latest') {
-    return `curl -fsSL https://onlybox.es/install.sh | bash`
-  }
-  return `curl -fsSL https://onlybox.es/install.sh | bash -s -- --tag ${tag}`
+  return !tag || tag === 'latest'
+    ? 'curl -fsSL https://onlybox.es/install.sh | bash'
+    : `curl -fsSL https://onlybox.es/install.sh | bash -s -- --tag ${tag}`
 }
 
-export function TagSelector({
-  locale = 'en',
-  repo = 'Coooolfan/onlyboxes',
-  limit = 20,
-  defaultTag = buildDefaultTag || 'latest',
-}: TagSelectorProps) {
+export function TagSelector() {
+  const { locale } = useSiteContext()
   const t = copy[locale]
   const [tags, setTags] = useState<string[] | null>(null)
   const [loadFailed, setLoadFailed] = useState(false)
-  const [selected, setSelected] = useState(defaultTag)
-  const [copied, setCopied] = useState(false)
+  const [selected, setSelected] = useState(DEFAULT_TAG)
 
   useEffect(() => {
     let cancelled = false
-    fetch(`https://api.github.com/repos/${repo}/tags?per_page=${limit}`, {
+    fetch(`https://api.github.com/repos/${REPO}/tags?per_page=20`, {
       headers: { Accept: 'application/vnd.github+json' },
     })
       .then((res) => {
@@ -68,7 +41,7 @@ export function TagSelector({
         if (cancelled) return
         const names = data.map((tag) => tag.name)
         setTags(names)
-        if (names.length > 0 && !names.includes(defaultTag)) {
+        if (names.length > 0 && !names.includes(DEFAULT_TAG)) {
           setSelected(names[0])
         }
       })
@@ -78,16 +51,10 @@ export function TagSelector({
     return () => {
       cancelled = true
     }
-  }, [repo, limit, defaultTag])
+  }, [])
 
-  const handleCopy = () => {
-    navigator.clipboard.writeText(buildCommand(selected))
-    setCopied(true)
-    window.setTimeout(() => setCopied(false), 2000)
-  }
-
-  const options = tags ?? [defaultTag]
-  const releasesUrl = `https://github.com/${repo}/releases`
+  const command = buildCommand(selected)
+  const options = tags ?? [DEFAULT_TAG]
 
   return (
     <div className="mt-6">
@@ -111,7 +78,7 @@ export function TagSelector({
           {tags === null && !loadFailed ? t.loading : null}
           {loadFailed ? (
             <a
-              href={releasesUrl}
+              href={`https://github.com/${REPO}/releases`}
               target="_blank"
               rel="noreferrer"
               className="underline decoration-(--ob-line) underline-offset-4 hover:decoration-(--ob-ink)"
@@ -123,16 +90,13 @@ export function TagSelector({
       </div>
       <div className="group relative">
         <pre className="overflow-x-auto rounded border border-(--ob-line) bg-(--ob-pre-bg) px-5 py-4 text-sm leading-7 text-(--ob-pre-text)">
-          <code>{buildCommand(selected)}</code>
+          <code>{command}</code>
         </pre>
-        <button
-          type="button"
-          onClick={handleCopy}
-          aria-label={t.copy}
+        <CopyButton
+          getText={() => command}
+          ariaLabel={t.copy}
           className="absolute top-2.5 right-2.5 rounded bg-(--ob-pre-bg) p-1.5 text-(--ob-pre-text) opacity-0 transition-opacity group-hover:opacity-70"
-        >
-          {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-        </button>
+        />
       </div>
     </div>
   )

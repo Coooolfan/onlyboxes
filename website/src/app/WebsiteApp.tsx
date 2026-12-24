@@ -1,14 +1,18 @@
-import { SiteProvider } from '../features/site/SiteContext'
+import { useEffect } from 'react'
 import { useLocation } from 'react-router-dom'
-import { SeoManager } from './SeoManager'
+import { SiteProvider } from '../features/site/SiteContext'
 import { WebsiteRoutes } from './routes'
+import { applySeoToDocument, getSeoForPath } from './seo'
 
 export function WebsiteApp() {
-  const location = useLocation()
+  const { pathname } = useLocation()
+
+  useEffect(() => {
+    applySeoToDocument(getSeoForPath(pathname))
+  }, [pathname])
 
   return (
-    <SiteProvider pathname={location.pathname}>
-      <SeoManager />
+    <SiteProvider pathname={pathname}>
       <WebsiteRoutes />
     </SiteProvider>
   )

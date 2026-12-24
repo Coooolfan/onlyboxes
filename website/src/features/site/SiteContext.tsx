@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react'
 import type { DocsLocale } from '../docs/registry'
-import { resolveSiteLocale, shouldUseStoredLocale } from '../../app/routing'
+import { resolveSiteLocale, normalizePathname } from '../../app/routing'
 
 const LOCALE_KEY = 'ob-locale'
 
@@ -63,7 +63,7 @@ export function SiteProvider({ children, pathname }: { children: ReactNode; path
   useEffect(() => {
     const routeLocale = resolveSiteLocale(pathname)
 
-    if (shouldUseStoredLocale(pathname)) {
+    if (normalizePathname(pathname) === '/') {
       setLocaleRaw(readStoredLocale() ?? routeLocale)
       return
     }

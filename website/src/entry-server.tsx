@@ -4,25 +4,7 @@ import { WebsiteApp } from './app/WebsiteApp'
 import { getLegacyRedirect, listPrerenderPaths } from './app/routing'
 import { getSeoForPath } from './app/seo'
 
-export interface RenderedPage {
-  appHtml: string
-  pathname: string
-  seo: ReturnType<typeof getSeoForPath>
-}
-
-export interface RedirectPage {
-  kind: 'redirect'
-  pathname: string
-  redirectTo: string
-  seo: ReturnType<typeof getSeoForPath>
-}
-
-export interface StaticPage {
-  kind: 'page'
-  pathname: string
-}
-
-export function getPrerenderPages(): Array<RedirectPage | StaticPage> {
+export function getPrerenderPages() {
   return listPrerenderPaths().map((pathname) => {
     const redirect = getLegacyRedirect(pathname)
 
@@ -42,7 +24,7 @@ export function getPrerenderPages(): Array<RedirectPage | StaticPage> {
   })
 }
 
-export function renderPage(pathname: string): RenderedPage {
+export function renderPage(pathname: string) {
   return {
     appHtml: renderToString(
       <StaticRouter location={pathname}>

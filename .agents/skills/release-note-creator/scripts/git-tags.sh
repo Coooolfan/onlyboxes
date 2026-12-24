@@ -39,56 +39,21 @@ normalize_one_line() {
 }
 
 build_sort_key() {
-  local tag="$1"
-  local major minor patch prerelease_num stage_rank created_at
+  local tag="$1" stage_rank=3 prerelease_num=0 created_at
 
-  if [[ "$tag" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-    major="${BASH_REMATCH[1]}"
-    minor="${BASH_REMATCH[2]}"
-    patch="${BASH_REMATCH[3]}"
-    stage_rank=3
-    prerelease_num=0
+  if [[ "$tag" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-(alpha|beta|rc)-([0-9]+))?$ ]]; then
+    case "${BASH_REMATCH[5]}" in
+      rc) stage_rank=2; prerelease_num="${BASH_REMATCH[6]}" ;;
+      beta) stage_rank=1; prerelease_num="${BASH_REMATCH[6]}" ;;
+      alpha) stage_rank=0; prerelease_num="${BASH_REMATCH[6]}" ;;
+    esac
     printf '1\t%09d\t%09d\t%09d\t%02d\t%09d\t%010d' \
-      "$major" "$minor" "$patch" "$stage_rank" "$prerelease_num" 0
-    return
-  fi
-
-  if [[ "$tag" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)-rc-([0-9]+)$ ]]; then
-    major="${BASH_REMATCH[1]}"
-    minor="${BASH_REMATCH[2]}"
-    patch="${BASH_REMATCH[3]}"
-    prerelease_num="${BASH_REMATCH[4]}"
-    stage_rank=2
-    printf '1\t%09d\t%09d\t%09d\t%02d\t%09d\t%010d' \
-      "$major" "$minor" "$patch" "$stage_rank" "$prerelease_num" 0
-    return
-  fi
-
-  if [[ "$tag" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)-beta-([0-9]+)$ ]]; then
-    major="${BASH_REMATCH[1]}"
-    minor="${BASH_REMATCH[2]}"
-    patch="${BASH_REMATCH[3]}"
-    prerelease_num="${BASH_REMATCH[4]}"
-    stage_rank=1
-    printf '1\t%09d\t%09d\t%09d\t%02d\t%09d\t%010d' \
-      "$major" "$minor" "$patch" "$stage_rank" "$prerelease_num" 0
-    return
-  fi
-
-  if [[ "$tag" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)-alpha-([0-9]+)$ ]]; then
-    major="${BASH_REMATCH[1]}"
-    minor="${BASH_REMATCH[2]}"
-    patch="${BASH_REMATCH[3]}"
-    prerelease_num="${BASH_REMATCH[4]}"
-    stage_rank=0
-    printf '1\t%09d\t%09d\t%09d\t%02d\t%09d\t%010d' \
-      "$major" "$minor" "$patch" "$stage_rank" "$prerelease_num" 0
+      "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "$stage_rank" "$prerelease_num" 0
     return
   fi
 
   created_at="$(git for-each-ref --format='%(creatordate:unix)' "refs/tags/$tag")"
-  [[ -n "$created_at" ]] || created_at=0
-  printf '0\t%09d\t%09d\t%09d\t%02d\t%09d\t%010d' 0 0 0 0 0 "$created_at"
+  printf '0\t%09d\t%09d\t%09d\t%02d\t%09d\t%010d' 0 0 0 0 0 "${created_at:-0}"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -162,18 +127,15 @@ fi
 output() {
   printf 'tag_name\ttag_type\ttag_description\ttag_time\tcommit_time\n'
 
-  local tag raw_type tag_type tag_time commit_time desc commit_id
+  local tag raw_type tagger_time creator_time raw_desc tag_type tag_time commit_time desc commit_id
   for tag in "${slice[@]}"; do
-    raw_type="$(git cat-file -t "refs/tags/$tag")"
-
+    IFS=$'\x1f' read -r raw_type tagger_time creator_time raw_desc < <(
+      git for-each-ref --format=$'%(objecttype)\x1f%(taggerdate:iso-strict)\x1f%(creatordate:iso-strict)\x1f%(subject)' "refs/tags/$tag"
+    )
     if [[ "$raw_type" == "tag" ]]; then
-      tag_type="annotated"
-      tag_time="$(git for-each-ref --format='%(taggerdate:iso-strict)' "refs/tags/$tag")"
-      desc="$(git for-each-ref --format='%(subject)' "refs/tags/$tag")"
+      tag_type="annotated"; tag_time="$tagger_time"; desc="$(normalize_one_line "$raw_desc")"
     else
-      tag_type="lightweight"
-      tag_time="$(git for-each-ref --format='%(creatordate:iso-strict)' "refs/tags/$tag")"
-      desc=""
+      tag_type="lightweight"; tag_time="$creator_time"; desc=""
     fi
 
     if commit_id="$(git rev-parse -q --verify "${tag}^{commit}" 2>/dev/null)"; then
@@ -182,11 +144,7 @@ output() {
       commit_time="-"
     fi
 
-    desc="$(normalize_one_line "$desc")"
-    [[ -n "$tag_time" ]] || tag_time="-"
-
-    printf '%s\t%s\t%s\t%s\t%s\n' \
-      "$tag" "$tag_type" "$desc" "$tag_time" "$commit_time"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$tag" "$tag_type" "$desc" "${tag_time:--}" "$commit_time"
   done
 }
 

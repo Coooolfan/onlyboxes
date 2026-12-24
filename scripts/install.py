@@ -39,25 +39,22 @@ LATEST_RELEASE_URL = "https://github.com/{repo}/releases/latest"
 # and the code that fills it always ship together.
 COMPOSE_TEMPLATE = """services:
   console:
-    image: coolfan1024/onlyboxes:{{IMAGE_TAG}}
+    image: coolfan1024/onlyboxes:{image_tag}
     container_name: onlyboxes-console
     restart: unless-stopped
     environment:
-      CONSOLE_HASH_KEY: "{{HASH_KEY}}"
+      CONSOLE_HASH_KEY: "{hash_key}"
       CONSOLE_ENABLE_REGISTRATION: "true"
       CONSOLE_DASHBOARD_USERNAME: "admin"     # only for first run
-      CONSOLE_DASHBOARD_PASSWORD: "{{ADMIN_PASSWORD}}" # only for first run
-      CONSOLE_INITIAL_ADMIN_API_KEY: "{{INITIAL_API_KEY}}" # explicit initial admin API key, only for first run
+      CONSOLE_DASHBOARD_PASSWORD: "{admin_password}" # only for first run
+      CONSOLE_INITIAL_ADMIN_API_KEY: "{initial_api_key}" # explicit initial admin API key, only for first run
     ports:
-      - "{{HTTP_PORT}}:8089"
-      - "{{GRPC_PORT}}:50051"
+      - "{http_port}:8089"
+      - "{grpc_port}:50051"
     volumes:
       - ./db:/app/db
 """
-RELEASE_ASSET_URL = (
-    "https://github.com/{repo}/releases/download/{tag}/{filename}"
-)
-PLACEHOLDERS = ["{{IMAGE_TAG}}", "{{HASH_KEY}}", "{{ADMIN_PASSWORD}}", "{{INITIAL_API_KEY}}", "{{HTTP_PORT}}", "{{GRPC_PORT}}"]
+RELEASE_ASSET_URL = "https://github.com/{repo}/releases/download/{tag}/{filename}"
 ARCH_MAP = {
     "x86_64": "amd64",
     "amd64": "amd64",
@@ -69,12 +66,8 @@ CONSOLE_READY_TIMEOUT = 60
 WORKER_ONLINE_TIMEOUT = 60
 
 CONSOLE_SERVICE_NAME = "onlyboxes-console"
-
 PLATFORM_NAME = "macos" if platform.system() == "Darwin" else "linux"
 
-CONSOLE_ASSET_TEMPLATE = f"onlyboxes-console_{{version_safe}}_{PLATFORM_NAME}_{{arch}}.zip"
-WORKER_DOCKER_ASSET_TEMPLATE = f"onlyboxes-worker-docker_{{version_safe}}_{PLATFORM_NAME}_{{arch}}.zip"
-WORKER_BOXLITE_ASSET_TEMPLATE = f"onlyboxes-worker-boxlite_{{version_safe}}_{PLATFORM_NAME}_{{arch}}.zip"
 
 # ---------------------------------------------------------------------------
 # Deployment plan
@@ -88,18 +81,8 @@ class DeploymentPlan:
         self.worker_start = worker_start        # "systemd" | "foreground"
 
     @property
-    def worker_service_name(self) -> str:
+    def worker_name(self) -> str:
         return f"onlyboxes-worker-{self.worker_runtime}"
-
-    @property
-    def worker_binary_name(self) -> str:
-        return f"onlyboxes-worker-{self.worker_runtime}"
-
-    @property
-    def worker_asset_template(self) -> str:
-        if self.worker_runtime == "docker":
-            return WORKER_DOCKER_ASSET_TEMPLATE
-        return WORKER_BOXLITE_ASSET_TEMPLATE
 
     @property
     def has_foreground(self) -> bool:
@@ -111,7 +94,6 @@ class DeploymentPlan:
 # ---------------------------------------------------------------------------
 
 _fg_processes: List[subprocess.Popen] = []
-_fg_compose_workdir: Optional[str] = None
 
 
 def _cleanup_foreground():
@@ -126,30 +108,9 @@ def _cleanup_foreground():
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-    if _fg_compose_workdir:
-        subprocess.run(
-            ["docker", "compose", "down"],
-            cwd=_fg_compose_workdir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
 
 
 atexit.register(_cleanup_foreground)
-
-
-# ---------------------------------------------------------------------------
-# Step counter
-# ---------------------------------------------------------------------------
-
-
-class StepCounter:
-    def __init__(self):
-        self._n = 0
-
-    def next(self, title: str) -> None:
-        self._n += 1
-        step(self._n, title)
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +118,7 @@ class StepCounter:
 # ---------------------------------------------------------------------------
 
 USE_COLOR = sys.stdout.isatty() and sys.stderr.isatty()
+_step_num = 0
 
 
 def print_banner() -> None:
@@ -183,17 +145,15 @@ def info(message: str) -> None:
     print(f"  {message}")
 
 
-def step(number: int, title: str) -> None:
-    print(f"\n{_c('36', '●')} Step {number}: {_c('1', title)}")
+def next_step(title: str) -> None:
+    global _step_num
+    _step_num += 1
+    print(f"\n{_c('36', '●')} Step {_step_num}: {_c('1', title)}")
 
 
 def generate_password(length: int = 24) -> str:
     alphabet = string.ascii_letters + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(length))
-
-
-def generate_hash_key(length: int = 64) -> str:
-    return secrets.token_hex(length)
 
 
 def sanitize_version(tag: str) -> str:
@@ -272,27 +232,8 @@ def api_request(
 # ---------------------------------------------------------------------------
 
 
-def has_docker() -> bool:
-    if shutil.which("docker") is None:
-        return False
-    result = run_cmd(["docker", "info"], check=False)
-    return result.returncode == 0
-
-
-def has_docker_compose() -> bool:
-    result = run_cmd(["docker", "compose", "version"], check=False)
-    return result.returncode == 0
-
-
-def has_systemd() -> bool:
-    if shutil.which("systemctl") is None:
-        return False
-    result = run_cmd(["systemctl", "--version"], check=False)
-    return result.returncode == 0
-
-
-def can_write_systemd() -> bool:
-    return os.access("/etc/systemd/system", os.W_OK)
+def cmd_ok(args: List[str]) -> bool:
+    return shutil.which(args[0]) is not None and run_cmd(args, check=False).returncode == 0
 
 
 def detect_environment(args: argparse.Namespace) -> DeploymentPlan:
@@ -303,9 +244,9 @@ def detect_environment(args: argparse.Namespace) -> DeploymentPlan:
     if ARCH_MAP.get(machine) is None:
         fatal("environment", f"Unsupported architecture: {machine}")
 
-    docker_ok = has_docker()
-    compose_ok = docker_ok and has_docker_compose()
-    systemd_ok = has_systemd() and can_write_systemd()
+    docker_ok = cmd_ok(["docker", "info"])
+    compose_ok = docker_ok and cmd_ok(["docker", "compose", "version"])
+    systemd_ok = cmd_ok(["systemctl", "--version"]) and os.access("/etc/systemd/system", os.W_OK)
 
     info(f"Docker available:         {'yes' if docker_ok else 'no'}")
     info(f"Docker Compose v2:        {'yes' if compose_ok else 'no'}")
@@ -396,14 +337,9 @@ def prepare_workdir(workdir: Path, plan: DeploymentPlan) -> None:
     info(f"Working directory ready: {workdir}")
 
 
-def download_and_extract_release(workdir: Path, tag: str, asset_template: str, binary_name: str) -> Path:
-    machine = platform.machine()
-    arch = ARCH_MAP.get(machine)
-    if arch is None:
-        fatal("arch", f"Unsupported architecture: {machine}")
-
-    version_safe = sanitize_version(tag)
-    filename = asset_template.format(version_safe=version_safe, arch=arch)
+def download_and_extract_release(workdir: Path, tag: str, binary_name: str) -> Path:
+    arch = ARCH_MAP[platform.machine()]
+    filename = f"{binary_name}_{sanitize_version(tag)}_{PLATFORM_NAME}_{arch}.zip"
     url = RELEASE_ASSET_URL.format(repo=GITHUB_REPO, tag=tag, filename=filename)
 
     zip_path = workdir / "install-artifacts" / f"{binary_name}-release.zip"
@@ -452,23 +388,14 @@ def render_compose(
     workdir: Path, tag: str, hash_key: str, admin_password: str,
     initial_api_key: str, http_port: int, grpc_port: int,
 ) -> None:
-    # Guards against editing the template without updating the substitutions below.
-    for ph in PLACEHOLDERS:
-        if ph not in COMPOSE_TEMPLATE:
-            fatal("template", f"Placeholder {ph} not found in compose template.")
-
-    rendered = COMPOSE_TEMPLATE
-    rendered = rendered.replace("{{IMAGE_TAG}}", tag)
-    rendered = rendered.replace("{{HASH_KEY}}", hash_key)
-    rendered = rendered.replace("{{ADMIN_PASSWORD}}", admin_password)
-    rendered = rendered.replace("{{INITIAL_API_KEY}}", initial_api_key)
-    rendered = rendered.replace("{{HTTP_PORT}}", str(http_port))
-    rendered = rendered.replace("{{GRPC_PORT}}", str(grpc_port))
-
-    leftover = re.findall(r"\{\{.*?\}\}", rendered)
-    if leftover:
-        fatal("template", f"Unreplaced placeholders remain: {leftover}")
-
+    rendered = COMPOSE_TEMPLATE.format(
+        image_tag=tag,
+        hash_key=hash_key,
+        admin_password=admin_password,
+        initial_api_key=initial_api_key,
+        http_port=http_port,
+        grpc_port=grpc_port,
+    )
     compose_path = workdir / "docker-compose.yml"
     compose_path.write_text(rendered)
     info(f"Compose file written to {compose_path}")
@@ -480,25 +407,20 @@ def wait_console_ready(http_port: int, admin_password: str) -> None:
     deadline = time.monotonic() + CONSOLE_READY_TIMEOUT
     while time.monotonic() < deadline:
         try:
-            req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=5):
+            with urllib.request.urlopen(urllib.request.Request(url), timeout=5):
                 pass
-            _print_console_ready(http_port, admin_password)
-            return
         except urllib.error.HTTPError:
-            _print_console_ready(http_port, admin_password)
-            return
+            pass
         except (urllib.error.URLError, OSError):
             time.sleep(POLL_INTERVAL)
+            continue
+        info("Console is ready.")
+        info(f"Console:  http://127.0.0.1:{http_port}")
+        info("Username: admin")
+        info(f"Password: {admin_password}")
+        return
 
     fatal("console", f"Console did not become ready within {CONSOLE_READY_TIMEOUT}s.")
-
-
-def _print_console_ready(http_port: int, admin_password: str) -> None:
-    info("Console is ready.")
-    info(f"Console:  http://127.0.0.1:{http_port}")
-    info(f"Username: admin")
-    info(f"Password: {admin_password}")
 
 
 
@@ -543,101 +465,68 @@ def install_systemd_service(service_name: str, unit_content: str) -> None:
     info(f"Service {service_name} enabled and started.")
 
 
-def generate_console_binary_unit(workdir: Path, hash_key: str, admin_password: str,
-                                  initial_api_key: str, http_port: int, grpc_port: int) -> str:
-    bin_path = workdir / "bin" / "onlyboxes-console"
-    return f"""\
-[Unit]
-Description=Onlyboxes Console
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory={workdir}
-ExecStart={bin_path}
-Restart=always
-RestartSec=3
-Environment=CONSOLE_HASH_KEY={hash_key}
-Environment=CONSOLE_DASHBOARD_USERNAME=admin
-Environment=CONSOLE_DASHBOARD_PASSWORD={admin_password}
-Environment=CONSOLE_INITIAL_ADMIN_API_KEY={initial_api_key}
-Environment=CONSOLE_ENABLE_REGISTRATION=true
-Environment=CONSOLE_HTTP_ADDR=:{http_port}
-Environment=CONSOLE_GRPC_ADDR=:{grpc_port}
-Environment=CONSOLE_DB_PATH={workdir}/db/onlyboxes-console.db
-
-[Install]
-WantedBy=multi-user.target
-"""
+def console_env_vars(
+    workdir: Path, hash_key: str, admin_password: str,
+    initial_api_key: str, http_port: int, grpc_port: int,
+) -> Dict[str, str]:
+    return {
+        "CONSOLE_HASH_KEY": hash_key,
+        "CONSOLE_DASHBOARD_USERNAME": "admin",
+        "CONSOLE_DASHBOARD_PASSWORD": admin_password,
+        "CONSOLE_INITIAL_ADMIN_API_KEY": initial_api_key,
+        "CONSOLE_ENABLE_REGISTRATION": "true",
+        "CONSOLE_HTTP_ADDR": f":{http_port}",
+        "CONSOLE_GRPC_ADDR": f":{grpc_port}",
+        "CONSOLE_DB_PATH": str(workdir / "db" / "onlyboxes-console.db"),
+    }
 
 
-def generate_worker_unit(plan: DeploymentPlan, workdir: Path, grpc_port: int,
-                          worker_id: str, worker_secret: str) -> str:
-    bin_path = workdir / "bin" / plan.worker_binary_name
+def worker_env_vars(
+    plan: DeploymentPlan, workdir: Path, grpc_port: int,
+    worker_id: str, worker_secret: str,
+) -> Dict[str, str]:
+    env = {
+        "WORKER_CONSOLE_INSECURE": "true",
+        "WORKER_CONSOLE_GRPC_TARGET": f"127.0.0.1:{grpc_port}",
+        "WORKER_ID": worker_id,
+        "WORKER_SECRET": worker_secret,
+    }
+    if plan.worker_runtime == "boxlite":
+        env["WORKER_BOXLITE_HOME"] = str(workdir / "data" / "boxlite")
+    return env
 
-    if plan.worker_runtime == "docker":
-        after = "network-online.target docker.service"
-        requires = "Requires=docker.service\n"
-        extra_env = ""
-        description = "Onlyboxes Worker Docker"
-    else:
-        after = "network-online.target"
-        requires = ""
-        extra_env = f"Environment=WORKER_BOXLITE_HOME={workdir}/data/boxlite\n"
-        description = "Onlyboxes Worker Boxlite"
 
-    return f"""\
-[Unit]
-Description={description}
-After={after}
-Wants=network-online.target
-{requires}
-[Service]
-Type=simple
-WorkingDirectory={workdir}
-ExecStart={bin_path}
-Restart=always
-RestartSec=3
-Environment=WORKER_CONSOLE_INSECURE=true
-Environment=WORKER_CONSOLE_GRPC_TARGET=127.0.0.1:{grpc_port}
-Environment=WORKER_ID={worker_id}
-Environment=WORKER_SECRET={worker_secret}
-{extra_env}
-[Install]
-WantedBy=multi-user.target
-"""
+def generate_systemd_unit(
+    description: str,
+    workdir: Path,
+    bin_path: Path,
+    env_vars: Dict[str, str],
+    after: str = "network-online.target",
+    requires: str = "",
+) -> str:
+    requires_line = f"Requires={requires}\n" if requires else ""
+    env_lines = "\n".join(f"Environment={k}={v}" for k, v in env_vars.items())
+    return (
+        f"[Unit]\n"
+        f"Description={description}\n"
+        f"After={after}\n"
+        f"Wants=network-online.target\n"
+        f"{requires_line}\n"
+        f"[Service]\n"
+        f"Type=simple\n"
+        f"WorkingDirectory={workdir}\n"
+        f"ExecStart={bin_path}\n"
+        f"Restart=always\n"
+        f"RestartSec=3\n"
+        f"{env_lines}\n\n"
+        f"[Install]\n"
+        f"WantedBy=multi-user.target\n"
+    )
 
 
 # ---------------------------------------------------------------------------
 # Foreground loop
 # ---------------------------------------------------------------------------
-
-
-def build_console_env(workdir: Path, hash_key: str, admin_password: str,
-                      initial_api_key: str, http_port: int, grpc_port: int) -> Dict[str, str]:
-    env = os.environ.copy()
-    env["CONSOLE_HASH_KEY"] = hash_key
-    env["CONSOLE_DASHBOARD_USERNAME"] = "admin"
-    env["CONSOLE_DASHBOARD_PASSWORD"] = admin_password
-    env["CONSOLE_INITIAL_ADMIN_API_KEY"] = initial_api_key
-    env["CONSOLE_ENABLE_REGISTRATION"] = "true"
-    env["CONSOLE_HTTP_ADDR"] = f":{http_port}"
-    env["CONSOLE_GRPC_ADDR"] = f":{grpc_port}"
-    env["CONSOLE_DB_PATH"] = str(workdir / "db" / "onlyboxes-console.db")
-    return env
-
-
-def build_worker_env(plan: DeploymentPlan, workdir: Path, grpc_port: int,
-                     worker_id: str, worker_secret: str) -> Dict[str, str]:
-    env = os.environ.copy()
-    env["WORKER_CONSOLE_INSECURE"] = "true"
-    env["WORKER_CONSOLE_GRPC_TARGET"] = f"127.0.0.1:{grpc_port}"
-    env["WORKER_ID"] = worker_id
-    env["WORKER_SECRET"] = worker_secret
-    if plan.worker_runtime == "boxlite":
-        env["WORKER_BOXLITE_HOME"] = str(workdir / "data" / "boxlite")
-    return env
 
 
 def enter_foreground_loop() -> None:
@@ -686,8 +575,8 @@ def wait_worker_online(
 
     if plan.worker_start == "systemd":
         hint = (
-            f"  Check status:  systemctl status {plan.worker_service_name}\n"
-            f"  Check logs:    journalctl -u {plan.worker_service_name} -n 200 --no-pager"
+            f"  Check status:  systemctl status {plan.worker_name}\n"
+            f"  Check logs:    journalctl -u {plan.worker_name} -n 200 --no-pager"
         )
     else:
         hint = "  Check the terminal output above for errors."
@@ -731,7 +620,7 @@ def print_summary(
     if plan.console_start == "systemd":
         systemd_services.append(CONSOLE_SERVICE_NAME)
     if plan.worker_start == "systemd":
-        systemd_services.append(plan.worker_service_name)
+        systemd_services.append(plan.worker_name)
 
     if systemd_services:
         lines.append("")
@@ -809,12 +698,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    global _fg_compose_workdir
-
     args = parse_args()
 
-    workdir = Path(args.workdir) if args.workdir else Path.cwd() / "onlyboxes"
-    workdir = workdir.resolve()
+    workdir = (Path(args.workdir) if args.workdir else Path.cwd() / "onlyboxes").resolve()
 
     tag = args.tag
     if not tag:
@@ -825,15 +711,13 @@ def main() -> None:
     grpc_port = args.console_grpc_port
 
     admin_password = generate_password()
-    hash_key = generate_hash_key()
+    hash_key = secrets.token_hex(64)
     api_key = "obxk_" + secrets.token_hex(32)
-
-    sc = StepCounter()
 
     print_banner()
 
     # --- Step: Environment detection ---
-    sc.next("Environment detection")
+    next_step("Environment detection")
     plan = detect_environment(args)
 
     # --- Execution plan summary ---
@@ -863,69 +747,65 @@ def main() -> None:
             sys.exit(0)
 
     # --- Step: Prepare working directory ---
-    sc.next("Prepare working directory")
+    next_step("Prepare working directory")
     prepare_workdir(workdir, plan)
 
     # --- Step: Download releases ---
+    next_step("Download releases")
     if plan.console_start == "docker":
-        sc.next("Download releases")
         render_compose(workdir, tag, hash_key, admin_password, api_key, http_port, grpc_port)
-        download_and_extract_release(workdir, tag, plan.worker_asset_template, plan.worker_binary_name)
     else:
-        sc.next("Download releases")
-        download_and_extract_release(workdir, tag, CONSOLE_ASSET_TEMPLATE, "onlyboxes-console")
-        download_and_extract_release(workdir, tag, plan.worker_asset_template, plan.worker_binary_name)
+        download_and_extract_release(workdir, tag, "onlyboxes-console")
+    download_and_extract_release(workdir, tag, plan.worker_name)
 
     # --- Step: Deploy console ---
     if plan.console_start == "docker":
-        sc.next("Start console (Docker Compose)")
+        next_step("Start console (Docker Compose)")
         run_cmd(["docker", "compose", "up", "-d"], cwd=str(workdir))
-        # Track for cleanup only when the script will stay alive (foreground worker)
-        if plan.has_foreground:
-            _fg_compose_workdir = str(workdir)
-    elif plan.console_start == "systemd":
-        sc.next("Setup console systemd service")
-        unit = generate_console_binary_unit(workdir, hash_key, admin_password, api_key, http_port, grpc_port)
-        install_systemd_service(CONSOLE_SERVICE_NAME, unit)
-    else:  # foreground
-        sc.next("Start console (foreground)")
-        console_env = build_console_env(workdir, hash_key, admin_password, api_key, http_port, grpc_port)
+    else:
+        c_env = console_env_vars(workdir, hash_key, admin_password, api_key, http_port, grpc_port)
         console_bin = workdir / "bin" / "onlyboxes-console"
-        proc = subprocess.Popen(
-            [str(console_bin)],
-            cwd=str(workdir),
-            env=console_env,
-        )
-        _fg_processes.append(proc)
-        info(f"Console started (pid={proc.pid})")
+        if plan.console_start == "systemd":
+            next_step("Setup console systemd service")
+            unit = generate_systemd_unit("Onlyboxes Console", workdir, console_bin, c_env)
+            install_systemd_service(CONSOLE_SERVICE_NAME, unit)
+        else:  # foreground
+            next_step("Start console (foreground)")
+            proc = subprocess.Popen([str(console_bin)], cwd=str(workdir), env={**os.environ, **c_env})
+            _fg_processes.append(proc)
+            info(f"Console started (pid={proc.pid})")
 
     # --- Step: Wait for console ready ---
-    sc.next("Wait for console to become ready")
+    next_step("Wait for console to become ready")
     wait_console_ready(http_port, admin_password)
 
     # --- Step: Create worker ---
-    sc.next("Create worker")
+    next_step("Create worker")
     worker_id, worker_secret = create_worker(http_port, api_key)
 
     # --- Step: Start worker ---
+    w_env = worker_env_vars(plan, workdir, grpc_port, worker_id, worker_secret)
+    worker_bin = workdir / "bin" / plan.worker_name
     if plan.worker_start == "systemd":
-        sc.next(f"Setup {plan.worker_service_name} systemd service")
-        unit = generate_worker_unit(plan, workdir, grpc_port, worker_id, worker_secret)
-        install_systemd_service(plan.worker_service_name, unit)
-    else:  # foreground
-        sc.next(f"Start worker-{plan.worker_runtime} (foreground)")
-        worker_env = build_worker_env(plan, workdir, grpc_port, worker_id, worker_secret)
-        worker_bin = workdir / "bin" / plan.worker_binary_name
-        proc = subprocess.Popen(
-            [str(worker_bin)],
-            cwd=str(workdir),
-            env=worker_env,
+        next_step(f"Setup {plan.worker_name} systemd service")
+        is_docker = plan.worker_runtime == "docker"
+        unit = generate_systemd_unit(
+            f"Onlyboxes Worker {plan.worker_runtime.capitalize()}",
+            workdir,
+            worker_bin,
+            w_env,
+            after="network-online.target docker.service" if is_docker else "network-online.target",
+            requires="docker.service" if is_docker else "",
         )
+        install_systemd_service(plan.worker_name, unit)
+    else:  # foreground
+        next_step(f"Start worker-{plan.worker_runtime} (foreground)")
+        proc = subprocess.Popen([str(worker_bin)], cwd=str(workdir), env={**os.environ, **w_env})
         _fg_processes.append(proc)
         info(f"Worker started (pid={proc.pid})")
 
     # --- Step: Wait worker online ---
-    sc.next("Waiting for worker to come online")
+    next_step("Waiting for worker to come online")
     wait_worker_online(http_port, worker_id, api_key, plan)
 
     # Cleanup

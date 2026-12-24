@@ -1,16 +1,9 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import {
-  BookOpen,
-  Check,
-  Copy,
-  Github,
-  Languages,
-  Moon,
-  Sun,
-} from 'lucide-react'
+import { BookOpen, Github, Languages, Moon, Sun } from 'lucide-react'
 import { useSiteContext } from '../features/site/SiteContext'
-import { ArchitectureDiagram } from '../features/site/ArchitectureDiagram'
+import { CopyButton } from '../features/site/CopyButton'
+import { ArchitectureDiagram } from '../features/site/Diagrams'
 import { docsLocaleLabels, getDocsRootHref, getOtherDocsLocale } from '../features/docs/registry'
 
 const INSTALL_CMD = 'curl -fsSL https://onlybox.es/install.sh | bash'
@@ -67,35 +60,24 @@ const RotatingText = ({ texts }: { texts: readonly string[] }) => {
   )
 }
 
-const InstallCommand = ({ isDark }: { isDark: boolean }) => {
-  const [copied, setCopied] = useState(false)
-
-  const handleCopy = async () => {
-    await navigator.clipboard.writeText(INSTALL_CMD)
-    setCopied(true)
-    window.setTimeout(() => setCopied(false), 2000)
-  }
-
-  return (
-    <div
-      className={`mt-6 flex w-fit max-w-full items-center rounded-lg border px-3 py-2.5 font-mono text-sm ${
-        isDark ? 'border-neutral-800 bg-neutral-900/60 text-neutral-300' : 'border-neutral-200 bg-neutral-50 text-neutral-600'
-      } transition-colors duration-300`}
-    >
-      <span className={`mr-1.5 select-none ${isDark ? 'text-neutral-600' : 'text-neutral-400'}`}>$</span>
-      <code className="min-w-0 overflow-x-auto whitespace-nowrap">{INSTALL_CMD}</code>
-      <button
-        onClick={handleCopy}
-        className={`ml-2 shrink-0 rounded p-1 ${
-          isDark ? 'text-neutral-500 hover:bg-neutral-800 hover:text-white' : 'text-neutral-400 hover:bg-neutral-200 hover:text-black'
-        } transition-colors`}
-        aria-label="Copy command"
-      >
-        {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
-      </button>
-    </div>
-  )
-}
+const InstallCommand = ({ isDark }: { isDark: boolean }) => (
+  <div
+    className={`mt-6 flex w-fit max-w-full items-center rounded-lg border px-3 py-2.5 font-mono text-sm ${
+      isDark ? 'border-neutral-800 bg-neutral-900/60 text-neutral-300' : 'border-neutral-200 bg-neutral-50 text-neutral-600'
+    } transition-colors duration-300`}
+  >
+    <span className={`mr-1.5 select-none ${isDark ? 'text-neutral-600' : 'text-neutral-400'}`}>$</span>
+    <code className="min-w-0 overflow-x-auto whitespace-nowrap">{INSTALL_CMD}</code>
+    <CopyButton
+      getText={() => INSTALL_CMD}
+      ariaLabel="Copy command"
+      iconClassName="h-4 w-4"
+      className={`ml-2 shrink-0 rounded p-1 ${
+        isDark ? 'text-neutral-500 hover:bg-neutral-800 hover:text-white' : 'text-neutral-400 hover:bg-neutral-200 hover:text-black'
+      } transition-colors`}
+    />
+  </div>
+)
 
 function HomePage() {
   const { isDark, setIsDark, locale, setLocale } = useSiteContext()

@@ -45,14 +45,6 @@ function withTrailingSlash(pathname: string) {
   return pathname.endsWith('/') ? pathname : `${pathname}/`
 }
 
-function assertDocsLocale(value: string): DocsLocale {
-  if (isDocsLocale(value)) {
-    return value
-  }
-
-  throw new Error(`Unsupported docs locale: ${value}`)
-}
-
 function createEntries() {
   const entries: DocEntry[] = []
   const seen = new Set<string>()
@@ -64,7 +56,7 @@ function createEntries() {
       throw new Error(`Unable to determine docs locale from ${filePath}`)
     }
 
-    const locale = assertDocsLocale(localeMatch[1])
+    const locale = localeMatch[1] as DocsLocale
     const slug = normalizeSlug(module.meta.slug)
     const dedupeKey = `${locale}:${slug}`
 
@@ -102,10 +94,6 @@ export function isDocsLocale(value: string): value is DocsLocale {
   return docsLocales.includes(value as DocsLocale)
 }
 
-export function getPreferredDocsLocale(language: string): DocsLocale {
-  return language.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en'
-}
-
 export function getOtherDocsLocale(locale: DocsLocale): DocsLocale {
   return locale === 'en' ? 'zh-CN' : 'en'
 }
@@ -133,10 +121,7 @@ export function listLocaleSections(locale: DocsLocale): DocsSection[] {
   }
 
   return [...grouped.entries()]
-    .map(([title, docs]) => ({
-      title,
-      docs: docs.sort((left, right) => left.meta.order - right.meta.order),
-    }))
+    .map(([title, docs]) => ({ title, docs }))
     .sort((left, right) => left.docs[0].meta.order - right.docs[0].meta.order)
 }
 

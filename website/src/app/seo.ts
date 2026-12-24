@@ -21,101 +21,23 @@ function toAbsoluteUrl(pathname: string) {
   return new URL(pathname, SITE_URL).toString()
 }
 
-function normalizeSlug(slug: string) {
-  return slug.replace(/^\/+|\/+$/g, '')
-}
-
 function buildDocsAlternates(locale: DocsLocale, slug: string) {
   const currentPath = getDocHref(locale, slug)
   const otherLocale = getOtherDocsLocale(locale)
   const defaultHref = getDocEntry(defaultDocsLocale, slug)
     ? getDocHref(defaultDocsLocale, slug)
     : currentPath
-  const links: AlternateLink[] = [
-    {
-      href: toAbsoluteUrl(currentPath),
-      hrefLang: locale,
-    },
-  ]
+  const links: AlternateLink[] = [{ href: toAbsoluteUrl(currentPath), hrefLang: locale }]
 
   if (getDocEntry(otherLocale, slug)) {
-    links.push({
-      href: toAbsoluteUrl(getDocHref(otherLocale, slug)),
-      hrefLang: otherLocale,
-    })
+    links.push({ href: toAbsoluteUrl(getDocHref(otherLocale, slug)), hrefLang: otherLocale })
   }
 
-  links.push({
-    href: toAbsoluteUrl(defaultHref),
-    hrefLang: 'x-default',
-  })
-
+  links.push({ href: toAbsoluteUrl(defaultHref), hrefLang: 'x-default' })
   return links
 }
 
-export function getDocsIndexSeo(locale: DocsLocale = defaultDocsLocale): PageSeoData {
-  return {
-    alternates: [
-      { href: toAbsoluteUrl(getDocsRootHref('en')), hrefLang: 'en' },
-      { href: toAbsoluteUrl(getDocsRootHref('zh-CN')), hrefLang: 'zh-CN' },
-      { href: toAbsoluteUrl('/docs/'), hrefLang: 'x-default' },
-    ],
-    canonical: toAbsoluteUrl('/docs/'),
-    description: locale === 'zh-CN'
-      ? '选择文档语言以浏览 OnlyBoxes 的静态文档站点。'
-      : 'Choose a documentation language to browse the static OnlyBoxes docs site.',
-    lang: locale,
-    title: 'OnlyBoxes Docs',
-  }
-}
-
-export function getHomeSeo(locale: DocsLocale = defaultDocsLocale): PageSeoData {
-  return {
-    alternates: [],
-    canonical: toAbsoluteUrl('/'),
-    description: locale === 'zh-CN'
-      ? 'OnlyBoxes 是一个面向个人与小型团队的自托管代码执行沙箱平台。'
-      : 'OnlyBoxes is a self-hosted code execution sandbox platform for individuals and small teams.',
-    lang: locale,
-    title: locale === 'zh-CN'
-      ? 'OnlyBoxes - 面向个人与小型团队的代码执行沙箱平台'
-      : 'OnlyBoxes - Self-hosted Code Execution Sandbox Platform',
-  }
-}
-
-export function getDocsSeo(pathname: string, locale: DocsLocale, slug: string): PageSeoData {
-  const normalizedSlug = normalizeSlug(slug)
-  const entry = getDocEntry(locale, normalizedSlug)
-
-  if (entry === null) {
-    return getNotFoundSeo('/404')
-  }
-
-  const canonicalPath = pathname === '/docs' ? getDocsRootHref(defaultDocsLocale) : getDocHref(locale, entry.meta.slug)
-
-  return {
-    alternates: buildDocsAlternates(locale, entry.meta.slug),
-    canonical: toAbsoluteUrl(canonicalPath),
-    description: entry.meta.description,
-    lang: locale,
-    title: `${entry.meta.title} | OnlyBoxes Docs`,
-  }
-}
-
-export function getRedirectSeo(targetPath: string, locale: DocsLocale): PageSeoData {
-  return {
-    alternates: [],
-    canonical: toAbsoluteUrl(targetPath),
-    description: locale === 'zh-CN'
-      ? '文档页面已迁移，正在跳转到最新地址。'
-      : 'The documentation page has moved and is redirecting to the latest location.',
-    lang: locale,
-    robots: 'noindex',
-    title: 'Redirecting | OnlyBoxes Docs',
-  }
-}
-
-export function getNotFoundSeo(pathname = '/404'): PageSeoData {
+function notFoundSeo(pathname = '/404'): PageSeoData {
   return {
     alternates: [],
     canonical: toAbsoluteUrl(pathname),
@@ -130,96 +52,94 @@ export function getSeoForPath(pathname: string): PageSeoData {
   const normalizedPathname = normalizePathname(pathname)
 
   if (normalizedPathname === '/') {
-    return getHomeSeo(defaultDocsLocale)
+    return {
+      alternates: [],
+      canonical: toAbsoluteUrl('/'),
+      description: 'OnlyBoxes is a self-hosted code execution sandbox platform for individuals and small teams.',
+      lang: defaultDocsLocale,
+      title: 'OnlyBoxes - Self-hosted Code Execution Sandbox Platform',
+    }
   }
 
   const redirect = getLegacyRedirect(normalizedPathname)
-
   if (redirect) {
-    return getRedirectSeo(redirect.to, redirect.locale)
+    return {
+      alternates: [],
+      canonical: toAbsoluteUrl(redirect.to),
+      description: redirect.locale === 'zh-CN'
+        ? '文档页面已迁移，正在跳转到最新地址。'
+        : 'The documentation page has moved and is redirecting to the latest location.',
+      lang: redirect.locale,
+      robots: 'noindex',
+      title: 'Redirecting | OnlyBoxes Docs',
+    }
   }
 
   if (normalizedPathname === '/docs') {
-    return getDocsIndexSeo(defaultDocsLocale)
+    return {
+      alternates: [
+        { href: toAbsoluteUrl(getDocsRootHref('en')), hrefLang: 'en' },
+        { href: toAbsoluteUrl(getDocsRootHref('zh-CN')), hrefLang: 'zh-CN' },
+        { href: toAbsoluteUrl('/docs/'), hrefLang: 'x-default' },
+      ],
+      canonical: toAbsoluteUrl('/docs/'),
+      description: 'Choose a documentation language to browse the static OnlyBoxes docs site.',
+      lang: defaultDocsLocale,
+      title: 'OnlyBoxes Docs',
+    }
   }
 
   const docsMatch = normalizedPathname.match(/^\/(en|zh-CN)\/docs(?:\/(.*))?$/)
-
   if (docsMatch) {
     const locale = docsMatch[1] as DocsLocale
-    const slug = docsMatch[2] ?? ''
-
-    if (getDocEntry(locale, slug) === null) {
-      return getNotFoundSeo('/404')
+    const entry = getDocEntry(locale, docsMatch[2] ?? '')
+    if (entry === null) {
+      return notFoundSeo('/404')
     }
 
-    return getDocsSeo(normalizedPathname, locale, slug)
+    return {
+      alternates: buildDocsAlternates(locale, entry.meta.slug),
+      canonical: toAbsoluteUrl(getDocHref(locale, entry.meta.slug)),
+      description: entry.meta.description,
+      lang: locale,
+      title: `${entry.meta.title} | OnlyBoxes Docs`,
+    }
   }
 
-  return getNotFoundSeo(normalizedPathname === '/404' ? '/404' : normalizedPathname)
+  return notFoundSeo(normalizedPathname === '/404' ? '/404' : normalizedPathname)
 }
 
-function upsertMeta(name: string, content: string) {
-  let element = document.head.querySelector<HTMLMetaElement>(`meta[data-ob-seo="${name}"]`)
-
-  if (element === null && name === 'description') {
-    element = document.head.querySelector<HTMLMetaElement>('meta[name="description"]')
-    element?.setAttribute('data-ob-seo', name)
-  }
-
-  if (element === null && name === 'robots') {
-    element = document.head.querySelector<HTMLMetaElement>('meta[name="robots"]')
-    element?.setAttribute('data-ob-seo', name)
-  }
+function upsertHeadTag<K extends 'meta' | 'link'>(
+  tag: K,
+  seoKey: string,
+  attrName: string,
+  attrValue: string,
+  valueAttr: string,
+  value: string,
+) {
+  let element = document.head.querySelector<HTMLElementTagNameMap[K]>(`${tag}[data-ob-seo="${seoKey}"]`)
+    ?? document.head.querySelector<HTMLElementTagNameMap[K]>(`${tag}[${attrName}="${attrValue}"]`)
 
   if (element === null) {
-    element = document.createElement('meta')
-    element.setAttribute('data-ob-seo', name)
-    element.setAttribute('name', name)
+    element = document.createElement(tag)
+    element.setAttribute(attrName, attrValue)
     document.head.append(element)
   }
 
-  element.setAttribute('content', content)
-}
-
-function upsertCanonical(href: string) {
-  let element = document.head.querySelector<HTMLLinkElement>('link[data-ob-seo="canonical"]')
-
-  if (element === null) {
-    element = document.head.querySelector<HTMLLinkElement>('link[rel="canonical"]')
-    element?.setAttribute('data-ob-seo', 'canonical')
-  }
-
-  if (element === null) {
-    element = document.createElement('link')
-    element.setAttribute('data-ob-seo', 'canonical')
-    element.setAttribute('rel', 'canonical')
-    document.head.append(element)
-  }
-
-  element.setAttribute('href', href)
+  element.setAttribute('data-ob-seo', seoKey)
+  element.setAttribute(valueAttr, value)
 }
 
 export function applySeoToDocument(seo: PageSeoData) {
   document.title = seo.title
   document.documentElement.lang = seo.lang
-  upsertMeta('description', seo.description)
-  upsertCanonical(seo.canonical)
-
-  const robots = document.head.querySelector<HTMLMetaElement>('meta[data-ob-seo="robots"]')
+  upsertHeadTag('meta', 'description', 'name', 'description', 'content', seo.description)
+  upsertHeadTag('link', 'canonical', 'rel', 'canonical', 'href', seo.canonical)
 
   if (seo.robots) {
-    if (robots === null) {
-      const element = document.createElement('meta')
-      element.setAttribute('data-ob-seo', 'robots')
-      element.setAttribute('name', 'robots')
-      element.setAttribute('content', seo.robots)
-      document.head.append(element)
-    } else {
-      robots.setAttribute('content', seo.robots)
-    }
-  } else if (robots !== null) {
-    robots.remove()
+    upsertHeadTag('meta', 'robots', 'name', 'robots', 'content', seo.robots)
+  } else {
+    document.head.querySelector('meta[data-ob-seo="robots"]')?.remove()
   }
 
   for (const element of document.head.querySelectorAll('link[data-ob-seo="alternate"]')) {

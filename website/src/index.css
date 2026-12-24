@@ -21,17 +21,30 @@ button {
   min-height: 100vh;
 }
 
-/* Code block scrollbar */
-pre {
+/* Code block & desktop docs navigation scrollbars */
+pre,
+.docs-scrollbar {
   scrollbar-width: thin;
+}
+
+pre {
   scrollbar-color: var(--ob-pre-scrollbar) transparent;
+}
+
+.docs-scrollbar {
+  scrollbar-color: var(--ob-docs-scrollbar) transparent;
 }
 
 pre::-webkit-scrollbar {
   height: 6px;
 }
 
-pre::-webkit-scrollbar-track {
+.docs-scrollbar::-webkit-scrollbar {
+  width: 6px;
+}
+
+pre::-webkit-scrollbar-track,
+.docs-scrollbar::-webkit-scrollbar-track {
   background: transparent;
 }
 
@@ -42,20 +55,6 @@ pre::-webkit-scrollbar-thumb {
 
 pre::-webkit-scrollbar-thumb:hover {
   background: var(--ob-pre-scrollbar-hover);
-}
-
-/* Desktop docs navigation scrollbar */
-.docs-scrollbar {
-  scrollbar-color: var(--ob-docs-scrollbar) transparent;
-  scrollbar-width: thin;
-}
-
-.docs-scrollbar::-webkit-scrollbar {
-  width: 6px;
-}
-
-.docs-scrollbar::-webkit-scrollbar-track {
-  background: transparent;
 }
 
 .docs-scrollbar::-webkit-scrollbar-thumb {
@@ -76,7 +75,6 @@ pre ::selection {
 /* Docs theme tokens — light */
 [data-docs-theme="light"] {
   --ob-bg: #ffffff;
-  --ob-bg-secondary: #fafafa;
   --ob-ink: #171717;
   --ob-muted: #525252;
   --ob-line: #e5e5e5;
@@ -100,7 +98,6 @@ pre ::selection {
 /* Docs theme tokens — dark */
 [data-docs-theme="dark"] {
   --ob-bg: #0a0a0a;
-  --ob-bg-secondary: #141414;
   --ob-ink: #ededed;
   --ob-muted: #a3a3a3;
   --ob-line: #262626;

@@ -7,6 +7,7 @@ import {
   getAlternateDocHref,
   getDocEntry,
   getDocHref,
+  getOtherDocsLocale,
   listLocaleSections,
 } from './registry'
 import { mdxComponents } from './mdx-components'
@@ -322,9 +323,10 @@ export function DocsPage({ locale }: { locale: DocsLocale }) {
   const entry = getDocEntry(locale, currentSlug)
   const copy = docsCopy[locale]
   const [isMenuOpen, setIsMenuOpen] = useState(false)
-  const tocItems = useTableOfContents(`${locale}:${currentSlug}:${entry?.meta.title ?? '404'}`)
-  const activeTocItems = useVisibleTocItems(tocItems, `${locale}:${currentSlug}:${entry?.meta.title ?? '404'}`)
-  const targetLocale = locale === 'en' ? 'zh-CN' : 'en'
+  const tocKey = `${locale}:${currentSlug}:${entry?.meta.title ?? '404'}`
+  const tocItems = useTableOfContents(tocKey)
+  const activeTocItems = useVisibleTocItems(tocItems, tocKey)
+  const targetLocale = getOtherDocsLocale(locale)
 
   const { isDark, setIsDark, setLocale: setSiteLocale } = useSiteContext()
 
@@ -388,11 +390,7 @@ export function DocsPage({ locale }: { locale: DocsLocale }) {
                 isDark ? 'bg-neutral-800' : 'bg-neutral-200'
               }`}
             />
-            <span
-              className={`hidden text-sm transition-colors duration-300 md:block ${
-                isDark ? 'text-neutral-500' : 'text-neutral-500'
-              }`}
-            >
+            <span className="hidden text-sm text-neutral-500 transition-colors duration-300 md:block">
               {copy.docs}
             </span>
           </div>
@@ -439,7 +437,7 @@ export function DocsPage({ locale }: { locale: DocsLocale }) {
 
       <div className="mx-auto flex max-w-7xl gap-8 px-4 py-8 sm:px-6 lg:px-8">
         <aside className="docs-scrollbar sticky top-24 hidden h-[calc(100vh-7rem)] w-56 shrink-0 overflow-y-auto pr-4 lg:block">
-          <DocsNavigation locale={locale} currentSlug={entry?.meta.slug ?? currentSlug} isDark={isDark} />
+          <DocsNavigation locale={locale} currentSlug={entry.meta.slug} isDark={isDark} />
         </aside>
 
         <main
@@ -494,7 +492,7 @@ export function DocsPage({ locale }: { locale: DocsLocale }) {
             </div>
             <DocsNavigation
               locale={locale}
-              currentSlug={entry?.meta.slug ?? currentSlug}
+              currentSlug={entry.meta.slug}
               isDark={isDark}
               onNavigate={() => setIsMenuOpen(false)}
             />

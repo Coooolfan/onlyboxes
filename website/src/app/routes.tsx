@@ -3,7 +3,8 @@ import HomePage from '../pages/HomePage'
 import SiteNotFoundPage from '../pages/SiteNotFoundPage'
 import DocsIndexPage from '../pages/DocsIndexPage'
 import { DocsPage } from '../features/docs/DocsPage'
-import { getDocEntry, getDocHref, isDocsLocale } from '../features/docs/registry'
+import { getDocEntry, isDocsLocale } from '../features/docs/registry'
+import { docsLegacyRedirects } from './routing'
 
 function LocaleDocsPage() {
   const { locale, '*': slug = '' } = useParams()
@@ -24,8 +25,9 @@ export function WebsiteRoutes() {
     <Routes>
       <Route path="/" element={<HomePage />} />
       <Route path="/docs" element={<DocsIndexPage />} />
-      <Route path="/en/docs/api-mcp-overview" element={<Navigate replace to={getDocHref('en', 'console-api')} />} />
-      <Route path="/zh-CN/docs/api-mcp-overview" element={<Navigate replace to={getDocHref('zh-CN', 'console-api')} />} />
+      {docsLegacyRedirects.map((redirect) => (
+        <Route key={redirect.from} path={redirect.from} element={<Navigate replace to={redirect.to} />} />
+      ))}
       <Route path="/:locale/docs" element={<LocaleDocsPage />} />
       <Route path="/:locale/docs/*" element={<LocaleDocsPage />} />
       <Route path="/404" element={<SiteNotFoundPage />} />

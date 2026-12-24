@@ -1,14 +1,14 @@
 FROM ubuntu:24.04
 
 ARG TARGETARCH
+ARG USE_CN_MIRROR=false
 
 RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates; \
-    rm -rf /var/lib/apt/lists/*
-
-RUN set -eux; \
-    sed -i -E "s#https?://(archive|security)\\.ubuntu\\.com/ubuntu/?#https://mirrors.tuna.tsinghua.edu.cn/ubuntu/#g" /etc/apt/sources.list.d/ubuntu.sources; \
+    if [ "${USE_CN_MIRROR}" = "true" ]; then \
+      apt-get update; \
+      apt-get install -y --no-install-recommends ca-certificates; \
+      sed -i -E "s#https?://(archive|security)\\.ubuntu\\.com/ubuntu/?#https://mirrors.tuna.tsinghua.edu.cn/ubuntu/#g" /etc/apt/sources.list.d/ubuntu.sources; \
+    fi; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       python3 \
@@ -17,6 +17,7 @@ RUN set -eux; \
       curl \
       wget \
       git \
+      ca-certificates \
       jq \
       ripgrep \
       fd-find \
@@ -30,7 +31,9 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
-    printf '[global]\nindex-url = %s\n' 'https://pypi.tuna.tsinghua.edu.cn/simple' > /etc/pip.conf; \
+    if [ "${USE_CN_MIRROR}" = "true" ]; then \
+      printf '[global]\nindex-url = %s\n' 'https://pypi.tuna.tsinghua.edu.cn/simple' > /etc/pip.conf; \
+    fi; \
     ln -sf /usr/bin/python3 /usr/local/bin/python; \
     python3 -m pip install --no-cache-dir --break-system-packages \
       python-docx \

@@ -8,12 +8,35 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 LOG_DIR="$SCRIPT_DIR/.dev"
 CREDS_FILE="$LOG_DIR/console-creds.json"
-PREVIEW_HELPER="$SCRIPT_DIR/dev-public-preview.sh"
 # tmux server 不继承调用方的自定义环境变量，因此额外配置统一走这个文件
 ENV_FILE="${ONLYBOXES_DEV_ENV:-$SCRIPT_DIR/dev.env}"
+PUBLIC_ENV="$SCRIPT_DIR/public-preview.env"
+WORKER_ENV="$LOG_DIR/worker-docker.env"
+WORKER_BINARY="$LOG_DIR/worker-docker-linux"
+NGINX_CONFIG="$LOG_DIR/public-preview-nginx.conf"
+NGINX_EXAMPLE="$ROOT_DIR/docs/nginx/public-preview.conf.example"
+COOKIE_FILE="$LOG_DIR/public-preview-console-cookie.txt"
+
+# shellcheck source=/dev/null
+[ -f "$PUBLIC_ENV" ] && . "$PUBLIC_ENV"
+
+HTTP_PORT="${PUBLIC_PREVIEW_HTTP_PORT:-80}"
+DOCKER_NETWORK="${PUBLIC_PREVIEW_DOCKER_NETWORK:-onlyboxes-preview-dev}"
+DOCKER_SUBNET="${PUBLIC_PREVIEW_DOCKER_SUBNET:-172.30.250.0/24}"
+DOCKER_GATEWAY="${PUBLIC_PREVIEW_DOCKER_GATEWAY:-172.30.250.1}"
+NGINX_IMAGE="${PUBLIC_PREVIEW_NGINX_IMAGE:-nginx:1.26-alpine}"
+WORKER_IMAGE="${PUBLIC_PREVIEW_WORKER_IMAGE:-docker:29-cli}"
+WORKER_LEASE_MAX_SEC="${PUBLIC_PREVIEW_WORKER_LEASE_MAX_SEC:-2147483647}"
+NGINX_CONTAINER="onlyboxes-public-preview-nginx"
+WORKER_CONTAINER="onlyboxes-public-preview-worker"
 
 DEFAULT_SERVICES=(console web website)
 ALL_SERVICES=(console web website worker-docker nginx)
+
+die() { echo "错误：$*" >&2; exit 1; }
+require_cmd() { command -v "$1" >/dev/null 2>&1 || die "${2:-未找到 $1}"; }
+require_tmux() { require_cmd tmux "未找到 tmux，请先安装（brew install tmux）"; }
+require_docker() { require_cmd docker; docker info >/dev/null 2>&1 || die "Docker/OrbStack 未启动或当前用户无法访问 Docker API"; }
 
 svc_dir() {
     case "$1" in
@@ -29,50 +52,40 @@ svc_cmd() {
     case "$1" in
         # console 默认 JSON 日志，无需处理 ANSI；两个前端关闭彩色输出，避免日志混入转义序列
         console) echo "go run ./cmd/console" ;;
-        web) echo "NO_COLOR=1 yarn dev" ;;
-        website) echo "NO_COLOR=1 yarn dev" ;;
+        web | website) echo "NO_COLOR=1 yarn dev" ;;
         worker-docker) echo "go run ./cmd/worker-docker" ;;
         *) return 1 ;;
     esac
 }
 
-# 读取 dev.env 中某个变量的值，不影响当前 shell 环境
+# 读取指定 env 文件中某个变量的值，不影响当前 shell 环境
 env_value() {
-    local key="$1"
-    [ -f "$ENV_FILE" ] || return 0
-    sed -n "s/^[[:space:]]*${key}=//p" "$ENV_FILE" |
+    local file="$1" key="$2"
+    [ -f "$file" ] || return 0
+    sed -n "s/^[[:space:]]*${key}=//p" "$file" |
         tail -n 1 |
         sed -e 's/^["'\'']//' -e 's/["'\'']$//'
 }
 
-# ":8089" / "127.0.0.1:8089" → 8089
-addr_port() {
-    printf '%s' "${1##*:}"
-}
-
 # 监听地址可被 dev.env 覆盖，端口必须跟着走，否则 status 与端口回收都会看错地方
 configured_port() {
-    local key="$1" fallback="$2" addr
-    addr="$(env_value "$key")"
-    if [ -n "$addr" ]; then
-        addr_port "$addr"
-    else
-        printf '%s' "$fallback"
-    fi
+    local addr
+    addr="$(env_value "$ENV_FILE" "$1")"
+    printf '%s' "${addr:+${addr##*:}}"
+    [ -n "$addr" ] || printf '%s' "$2"
 }
 
-# 主端口：用于 status 展示与 stop 后的兜底清理
 svc_port() {
     case "$1" in
         console) configured_port CONSOLE_HTTP_ADDR 8089 ;;
         web) echo 5178 ;;
         website) echo 5173 ;;
-        worker-docker | nginx) "$PREVIEW_HELPER" port "$1" ;;
+        worker-docker) echo 8091 ;;
+        nginx) printf '%s' "$HTTP_PORT" ;;
         *) echo "" ;;
     esac
 }
 
-# 需要一并回收的附加端口（console 还监听 gRPC）
 svc_extra_ports() {
     case "$1" in
         console) configured_port CONSOLE_GRPC_ADDR 50051 ;;
@@ -80,48 +93,35 @@ svc_extra_ports() {
     esac
 }
 
-# 服务命令包一层 tee：面板显示与日志落盘同源。
-# 前置 source dev.env：tmux server 环境与调用方隔离，配置只能在窗口内加载。
-#
-# 显式走 bash：tmux 用 default-shell 执行窗口命令，若开发者用的是 fish 之类的
-# 非 POSIX shell，下面的 set -a / . file 会失效。内层只用双引号，整体才能安全地
-# 被单引号包住，交给任意 shell 解析都是同一个字面量。
-wrapped_cmd() {
-    local svc="$1" inner extra_env=""
-    if [ "$svc" = "worker-docker" ]; then
-        extra_env="; worker_env=\"\$(\"$PREVIEW_HELPER\" worker-env)\"; [ -f \"\$worker_env\" ] && . \"\$worker_env\""
+worker_runner() {
+    local configured="${ONLYBOXES_WORKER_DOCKER_RUNNER:-}"
+    if [ -n "$configured" ]; then
+        case "$configured" in
+            orb | native) printf '%s' "$configured" ;;
+            *) die "ONLYBOXES_WORKER_DOCKER_RUNNER 只能是 orb 或 native" ;;
+        esac
+        return
     fi
-    inner="set -a; [ -f \"$ENV_FILE\" ] && . \"$ENV_FILE\"$extra_env; set +a; $(svc_cmd "$svc") 2>&1 | tee \"$LOG_DIR/$svc.log\""
-    echo "bash -c '$inner'"
+    if [ "$(uname -s)" = "Darwin" ]; then printf 'orb'; else printf 'native'; fi
 }
 
-die() {
-    echo "错误：$*" >&2
-    exit 1
+is_container_service() {
+    [ "$1" = "nginx" ] || { [ "$1" = "worker-docker" ] && [ "$(worker_runner)" = "orb" ]; }
 }
 
-require_tmux() {
-    command -v tmux >/dev/null 2>&1 || die "未找到 tmux，请先安装（brew install tmux）"
+# 服务命令包一层 tee：面板显示与日志落盘同源。显式走 bash 以兼容非 POSIX 默认 shell。
+wrapped_cmd() {
+    local svc="$1" extra_env=""
+    if [ "$svc" = "worker-docker" ]; then
+        extra_env="; [ -f \"$WORKER_ENV\" ] && . \"$WORKER_ENV\""
+    fi
+    echo "bash -c 'set -a; [ -f \"$ENV_FILE\" ] && . \"$ENV_FILE\"$extra_env; set +a; $(svc_cmd "$svc") 2>&1 | tee \"$LOG_DIR/$svc.log\"'"
 }
 
 is_valid_service() {
     local svc="$1"
-    for s in "${ALL_SERVICES[@]}"; do
-        [ "$svc" = "$s" ] && return 0
-    done
+    for s in "${ALL_SERVICES[@]}"; do [ "$svc" = "$s" ] && return 0; done
     return 1
-}
-
-worker_runner() {
-    "$PREVIEW_HELPER" runner
-}
-
-is_tmux_service() {
-    case "$1" in
-        console | web | website) return 0 ;;
-        worker-docker) [ "$(worker_runner)" = "native" ] ;;
-        *) return 1 ;;
-    esac
 }
 
 # public-preview 是 console / worker-docker / nginx 的组合别名。
@@ -129,11 +129,7 @@ resolve_services() {
     local empty_set="$1" svc requested="" expanded=""
     shift
     if [ "$#" -eq 0 ]; then
-        if [ "$empty_set" = "all" ]; then
-            requested="${ALL_SERVICES[*]}"
-        else
-            requested="${DEFAULT_SERVICES[*]}"
-        fi
+        if [ "$empty_set" = "all" ]; then requested="${ALL_SERVICES[*]}"; else requested="${DEFAULT_SERVICES[*]}"; fi
     else
         requested="$*"
     fi
@@ -145,71 +141,41 @@ resolve_services() {
         is_valid_service "$svc" || die "未知服务 '$svc'（可选：${ALL_SERVICES[*]} public-preview）"
         expanded+=" $svc"
     done
-    # 固定依赖顺序并去重。
     for svc in "${ALL_SERVICES[@]}"; do
         case " $expanded " in *" $svc "*) echo "$svc" ;; esac
     done
 }
 
-session_exists() {
-    tmux has-session -t "$SESSION" 2>/dev/null
-}
+session_exists() { tmux has-session -t "$SESSION" 2>/dev/null; }
+window_exists() { tmux list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null | grep -qx "$1"; }
+port_listening() { [ -n "${1:-}" ] && lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
+container_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)" = "true" ]; }
 
-window_exists() {
-    tmux list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null | grep -qx "$1"
-}
-
-port_listening() {
-    local port="$1"
-    [ -n "$port" ] || return 1
-    lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1
-}
-
-# 递归列出某进程及其所有子孙的 PID
 descendant_pids() {
     local pid="$1" child
     [ -n "$pid" ] || return 0
     echo "$pid"
-    for child in $(pgrep -P "$pid" 2>/dev/null || true); do
-        descendant_pids "$child"
-    done
+    for child in $(pgrep -P "$pid" 2>/dev/null || true); do descendant_pids "$child"; done
 }
 
-# 窗口进程树快照：必须在 kill-window 之前采集
 snapshot_pids() {
-    local svc="$1" pane_pid
-    pane_pid="$(tmux list-panes -t "$SESSION:$svc" -F '#{pane_pid}' 2>/dev/null | head -n 1 || true)"
-    [ -n "$pane_pid" ] || return 0
-    descendant_pids "$pane_pid"
+    local pane_pid
+    pane_pid="$(tmux list-panes -t "$SESSION:$1" -F '#{pane_pid}' 2>/dev/null | head -n 1 || true)"
+    [ -n "$pane_pid" ] && descendant_pids "$pane_pid"
 }
 
-# go run 会 fork 出真正的二进制，tmux 杀窗口后子进程可能残留并占住端口，
-# 因此停止服务后做一次兜底回收。
-#
-# 只回收「既占用该端口、又属于本会话窗口进程树」的 PID：端口上的进程可能是
-# 用户手动启动的服务，无差别按端口 kill 会误杀本脚本管辖之外的进程。
 reclaim_ports() {
-    local svc="$1" owned_pids="$2" port
+    local svc="$1" owned_pids="$2" port port_pids targets
     [ -n "$owned_pids" ] || return 0
-
     for port in $(svc_port "$svc") $(svc_extra_ports "$svc"); do
-        [ -n "$port" ] || continue
         port_listening "$port" || continue
-
-        local port_pids targets
-        # 只取监听者：不加 -sTCP:LISTEN 会把连到该端口的客户端进程也算进来
         port_pids="$(lsof -ti tcp:"$port" -sTCP:LISTEN 2>/dev/null || true)"
         [ -n "$port_pids" ] || continue
-
-        # 取交集：仅本窗口进程树内的 PID
-        targets="$(comm -12 \
-            <(printf '%s\n' "$port_pids" | sort -u) \
-            <(printf '%s\n' "$owned_pids" | sort -u))"
+        targets="$(comm -12 <(printf '%s\n' "$port_pids" | sort -u) <(printf '%s\n' "$owned_pids" | sort -u))"
         if [ -z "$targets" ]; then
             echo "• 端口 $port 被本脚本之外的进程占用，未做处理（lsof -i tcp:${port}）"
             continue
         fi
-
         # shellcheck disable=SC2086
         kill $targets 2>/dev/null || true
         for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -219,38 +185,281 @@ reclaim_ports() {
         done
         # shellcheck disable=SC2086
         kill -9 $targets 2>/dev/null || true
-
         echo "• 已回收 $svc 在端口 $port 的残留进程"
     done
 }
 
-ensure_session() {
-    if session_exists; then
+# --- Docker / OrbStack 公共预览组件 ---
+
+ensure_network() {
+    require_docker
+    if docker network inspect "$DOCKER_NETWORK" >/dev/null 2>&1; then
+        local subnet gateway
+        subnet="$(docker network inspect "$DOCKER_NETWORK" --format '{{(index .IPAM.Config 0).Subnet}}')"
+        gateway="$(docker network inspect "$DOCKER_NETWORK" --format '{{(index .IPAM.Config 0).Gateway}}')"
+        [ "$subnet" = "$DOCKER_SUBNET" ] || die "Docker 网络 ${DOCKER_NETWORK} 的 subnet 是 ${subnet}，期望 $DOCKER_SUBNET"
+        [ "$gateway" = "$DOCKER_GATEWAY" ] || die "Docker 网络 ${DOCKER_NETWORK} 的 gateway 是 ${gateway}，期望 $DOCKER_GATEWAY"
         return
     fi
-    # 先建一个占位 window，待服务 window 建好后再移除
-    tmux new-session -d -s "$SESSION" -n __bootstrap__ -c "$ROOT_DIR"
+    docker network create --driver bridge --subnet "$DOCKER_SUBNET" --gateway "$DOCKER_GATEWAY" "$DOCKER_NETWORK" >/dev/null
+    echo "• 已创建公共预览网络 ${DOCKER_NETWORK}（${DOCKER_SUBNET}）"
+}
+
+wait_console() {
+    require_cmd curl
+    local port code
+    port="$(configured_port CONSOLE_HTTP_ADDR 8089)"
+    for _ in $(seq 1 60); do
+        code="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/api/v1/auth/session" 2>/dev/null || true)"
+        [ "$code" != "000" ] && return
+        sleep 0.5
+    done
+    die "Console 未就绪（http://127.0.0.1:${port}）"
+}
+
+credential_field() {
+    local key="$1" value
+    [ -f "$CREDS_FILE" ] || return 0
+    value="$(jq -r --arg key "$key" '.[$key] // empty' "$CREDS_FILE" 2>/dev/null || true)"
+    [ -n "$value" ] || value="$(sed -n "s/.*\"${key}\":\"\([^\"]*\)\".*/\1/p" "$CREDS_FILE")"
+    printf '%s' "$value"
+}
+
+AUTH_KIND=""
+AUTH_VALUE=""
+
+authenticate_console() {
+    require_cmd curl
+    require_cmd jq
+    wait_console
+
+    local port candidate username password body
+    port="$(configured_port CONSOLE_HTTP_ADDR 8089)"
+    for candidate in "${ONLYBOXES_DEV_CONSOLE_API_KEY:-}" "$(env_value "$ENV_FILE" CONSOLE_INITIAL_ADMIN_API_KEY)"; do
+        [ -n "$candidate" ] || continue
+        if curl -fsS -H "Authorization: Bearer $candidate" "http://127.0.0.1:${port}/api/v1/auth/session" >/dev/null 2>&1; then
+            AUTH_KIND="bearer"; AUTH_VALUE="$candidate"; return
+        fi
+    done
+
+    username="$(credential_field username)"
+    password="$(credential_field password)"
+    [ -n "$username" ] && [ -n "$password" ] || die "没有可用的 Console API Key 或管理员凭据；先执行 scripts/dev.sh creds"
+    mkdir -p "$LOG_DIR"
+    body="$(jq -nc --arg username "$username" --arg password "$password" '{username:$username,password:$password}')"
+    curl -fsS -c "$COOKIE_FILE" -H 'Content-Type: application/json' -d "$body" "http://127.0.0.1:${port}/api/v1/auth/login" >/dev/null ||
+        die "Console 管理员登录失败"
+    chmod 600 "$COOKIE_FILE"
+    AUTH_KIND="cookie"; AUTH_VALUE="$COOKIE_FILE"
+}
+
+console_api() {
+    local port path arg_count="$#"
+    port="$(configured_port CONSOLE_HTTP_ADDR 8089)"
+    [ "$arg_count" -gt 0 ] || die "Console API 缺少路径"
+    path="${!arg_count}"
+    set -- "${@:1:$((arg_count - 1))}"
+    if [ "$AUTH_KIND" = "bearer" ]; then
+        curl -fsS -H "Authorization: Bearer $AUTH_VALUE" "$@" "http://127.0.0.1:${port}${path}"
+    else
+        curl -fsS -b "$AUTH_VALUE" "$@" "http://127.0.0.1:${port}${path}"
+    fi
+}
+
+upsert_env() {
+    local file="$1" key="$2" value="$3" tmp
+    tmp="$(mktemp "$LOG_DIR/.worker-env.XXXXXX")"
+    awk -v key="$key" -v value="$value" '
+        BEGIN { found = 0 }
+        index($0, key "=") == 1 { print key "=" value; found = 1; next }
+        { print }
+        END { if (!found) print key "=" value }
+    ' "$file" >"$tmp"
+    chmod 600 "$tmp"
+    mv "$tmp" "$file"
+}
+
+sync_worker_env() {
+    local target grpc_port
+    grpc_port="$(configured_port CONSOLE_GRPC_ADDR 50051)"
+    if [ "$(worker_runner)" = "orb" ]; then target="0.250.250.254:${grpc_port}"; else target="127.0.0.1:${grpc_port}"; fi
+    upsert_env "$WORKER_ENV" WORKER_CONSOLE_GRPC_TARGET "$target"
+    upsert_env "$WORKER_ENV" WORKER_TERMINAL_LEASE_MAX_SEC "$WORKER_LEASE_MAX_SEC"
+    upsert_env "$WORKER_ENV" WORKER_PROXY_ENABLED true
+    upsert_env "$WORKER_ENV" WORKER_PROXY_LISTEN_ADDR :8091
+    upsert_env "$WORKER_ENV" WORKER_PROXY_ADVERTISE_ADDR "${DOCKER_GATEWAY}:8091"
+}
+
+write_worker_env() {
+    local node_id="$1" secret="$2" tmp
+    mkdir -p "$LOG_DIR"
+    tmp="$(mktemp "$LOG_DIR/.worker-env.XXXXXX")"
+    cat >"$tmp" <<EOF
+WORKER_ID=$node_id
+WORKER_SECRET=$secret
+WORKER_CONSOLE_INSECURE=true
+WORKER_NODE_NAME=local-proxy-docker
+WORKER_HEARTBEAT_INTERVAL_SEC=5
+WORKER_HEARTBEAT_JITTER_PCT=20
+WORKER_LOG_LEVEL=info
+WORKER_LOG_FORMAT=json
+EOF
+    chmod 600 "$tmp"
+    mv "$tmp" "$WORKER_ENV"
+    sync_worker_env
+}
+
+provision_worker() {
+    mkdir -p "$LOG_DIR"
+    authenticate_console
+
+    local node_id response secret
+    node_id="$(env_value "$WORKER_ENV" WORKER_ID)"
+    if [ -n "$node_id" ]; then
+        if console_api "/api/v1/workers?status=all&page=1&page_size=100" |
+            jq -e --arg node_id "$node_id" '.items[]? | select(.node_id == $node_id)' >/dev/null; then
+            sync_worker_env
+            echo "• worker-docker 凭据有效，继续复用"
+            return
+        fi
+        echo "• 本机 Worker 凭据已不属于当前 Console，正在重新创建"
+    fi
+
+    response="$(console_api -X POST -H 'Content-Type: application/json' -d '{"type":"normal"}' /api/v1/workers)"
+    node_id="$(printf '%s' "$response" | jq -r '.node_id // empty')"
+    secret="$(printf '%s' "$response" | jq -r '.worker_secret // empty')"
+    [ -n "$node_id" ] && [ -n "$secret" ] || die "Console 返回了无效的 Worker 凭据"
+    write_worker_env "$node_id" "$secret"
+    echo "• 已创建 worker-docker 凭据（scripts/.dev/worker-docker.env）"
+}
+
+build_worker_linux() {
+    require_cmd go
+    local docker_arch go_arch rebuild=0
+    docker_arch="$(docker info --format '{{.Architecture}}')"
+    case "$docker_arch" in
+        aarch64 | arm64) go_arch="arm64" ;;
+        x86_64 | amd64) go_arch="amd64" ;;
+        *) die "不支持的 Docker 架构：$docker_arch" ;;
+    esac
+    if [ ! -x "$WORKER_BINARY" ] ||
+        find "$ROOT_DIR/worker/worker-docker" "$ROOT_DIR/pkg" "$ROOT_DIR/api" -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -name '*.tar.gz' \) -newer "$WORKER_BINARY" -print -quit | grep -q .; then
+        rebuild=1
+    fi
+    if [ "$rebuild" -eq 1 ]; then
+        echo "• 正在编译 Linux/$go_arch worker-docker"
+        mkdir -p "$(dirname "$WORKER_BINARY")"
+        (cd "$ROOT_DIR/worker/worker-docker" && CGO_ENABLED=0 GOOS=linux GOARCH="$go_arch" go build -trimpath -o "$WORKER_BINARY" ./cmd/worker-docker)
+    fi
+}
+
+start_worker_orb() {
+    require_cmd orb
+    require_docker
+    ensure_network
+    if container_running "$WORKER_CONTAINER"; then
+        echo "• worker-docker 已在 OrbStack 中运行，跳过"
+        return
+    fi
+    docker rm -f "$WORKER_CONTAINER" >/dev/null 2>&1 || true
+    build_worker_linux
+    docker run -d --name "$WORKER_CONTAINER" \
+        --privileged --pid host --security-opt label=disable \
+        --network "$DOCKER_NETWORK" \
+        --env-file "$WORKER_ENV" \
+        -v "$WORKER_BINARY:/worker-docker:ro" \
+        -v /var/run/docker.sock:/var/run/docker.sock \
+        "$WORKER_IMAGE" nsenter -t 1 -n /worker-docker >/dev/null
+    echo "• worker-docker 已在 OrbStack Linux VM 中启动（端口 8091）"
+}
+
+stop_container() {
+    local label="$1" container="$2"
+    require_docker
+    if docker rm -f "$container" >/dev/null 2>&1; then
+        echo "• ${label} 已停止"
+    else
+        echo "• ${label} 未在运行"
+    fi
+}
+
+render_nginx_config() {
+    local domain token domain_regex http_port
+    domain="$(env_value "$ENV_FILE" CONSOLE_PROXY_PUBLIC_BASE_DOMAIN)"
+    token="$(env_value "$ENV_FILE" CONSOLE_PROXY_INTERNAL_AUTH_TOKEN)"
+    [ -n "$domain" ] || die "scripts/dev.env 缺少 CONSOLE_PROXY_PUBLIC_BASE_DOMAIN"
+    [ -n "$token" ] || die "scripts/dev.env 缺少 CONSOLE_PROXY_INTERNAL_AUTH_TOKEN"
+    mkdir -p "$LOG_DIR"
+    case "$domain" in *[!A-Za-z0-9.-]*) die "公共预览域名包含不支持的字符：$domain" ;; esac
+    case "$token" in *$'\n'* | *'"'* | *'#'* | *'&'*) die "CONSOLE_PROXY_INTERNAL_AUTH_TOKEN 包含不支持的字符" ;; esac
+    domain_regex="$(printf '%s' "$domain" | sed 's/\./\\\\./g')"
+    http_port="$(configured_port CONSOLE_HTTP_ADDR 8089)"
+    {
+        printf 'events {}\n\nhttp {\n'
+        sed \
+            -e 's/listen 443 ssl;/listen 80;/' \
+            -e '/^[[:space:]]*http2 on;/d' \
+            -e '/^[[:space:]]*ssl_certificate/d' \
+            -e "s#public-preview\\\\\\.example\\\\\\.com#${domain_regex}#g" \
+            -e "s#public-preview\\.example\\.com#${domain}#g" \
+            -e 's#resolver .*;#resolver 127.0.0.11 valid=30s ipv6=off;#' \
+            -e "s#http://127\\.0\\.0\\.1:8089/internal/v1/proxy/resolve#http://host.docker.internal:${http_port}/internal/v1/proxy/resolve#" \
+            -e "s#replace-with-console-proxy-internal-token#${token}#g" \
+            "$NGINX_EXAMPLE" | sed 's/^/    /'
+        printf '}\n'
+    } >"$NGINX_CONFIG"
+    chmod 600 "$NGINX_CONFIG"
+}
+
+start_nginx() {
+    require_docker
+    wait_console
+    ensure_network
+    render_nginx_config
+    if container_running "$NGINX_CONTAINER"; then
+        echo "• nginx 已在运行，跳过"
+        return
+    fi
+    docker rm -f "$NGINX_CONTAINER" >/dev/null 2>&1 || true
+    docker run -d --name "$NGINX_CONTAINER" \
+        --network "$DOCKER_NETWORK" \
+        --add-host host.docker.internal:host-gateway \
+        -p "$HTTP_PORT:80" \
+        -v "$NGINX_CONFIG:/etc/nginx/nginx.conf:ro" \
+        "$NGINX_IMAGE" >/dev/null
+    echo "• nginx 已启动（http://*.$(env_value "$ENV_FILE" CONSOLE_PROXY_PUBLIC_BASE_DOMAIN):${HTTP_PORT}）"
+}
+
+status_container() {
+    require_docker
+    local component="$1" container port state docker_status image listen="-"
+    case "$component" in
+        worker-docker) container="$WORKER_CONTAINER"; port=8091 ;;
+        nginx) container="$NGINX_CONTAINER"; port="$HTTP_PORT" ;;
+    esac
+    docker_status="$(docker ps -a --filter "name=^/${container}$" --format '{{.Status}}' | head -n 1)"
+    image="$(docker inspect -f '{{.Config.Image}}' "$container" 2>/dev/null || true)"
+    if [ -n "$docker_status" ]; then state="${docker_status}${image:+（${image}）}"; else state="未创建"; fi
+    port_listening "$port" && listen="LISTEN"
+    printf '%-14s %-14s %-8s %s\n' "$component" "$port" "$listen" "$state"
+}
+
+# --- tmux 编排 ---
+
+ensure_session() {
+    session_exists || tmux new-session -d -s "$SESSION" -n __bootstrap__ -c "$ROOT_DIR"
 }
 
 cleanup_bootstrap() {
-    if window_exists __bootstrap__; then
-        tmux kill-window -t "$SESSION:__bootstrap__" 2>/dev/null || true
-    fi
+    window_exists __bootstrap__ && tmux kill-window -t "$SESSION:__bootstrap__" 2>/dev/null || true
 }
 
 start_service() {
     local svc="$1" dir log port
-
-    if [ "$svc" = "nginx" ]; then
-        "$PREVIEW_HELPER" start-nginx
-        return
-    fi
+    if [ "$svc" = "nginx" ]; then start_nginx; return; fi
     if [ "$svc" = "worker-docker" ]; then
-        "$PREVIEW_HELPER" provision-worker
-        if [ "$(worker_runner)" = "orb" ]; then
-            "$PREVIEW_HELPER" start-worker-orb
-            return
-        fi
+        provision_worker
+        if [ "$(worker_runner)" = "orb" ]; then start_worker_orb; return; fi
     fi
 
     dir="$(svc_dir "$svc")"
@@ -258,7 +467,6 @@ start_service() {
 
     if window_exists "$svc"; then
         if tmux list-panes -t "$SESSION:$svc" -F '#{pane_dead}' 2>/dev/null | grep -qx 1; then
-            # 进程已退出（窗口因 remain-on-exit 残留），原位复活
             : >"$log"
             tmux respawn-window -k -t "$SESSION:$svc" -c "$dir" "$(wrapped_cmd "$svc")"
             echo "• $svc 进程已退出，已在原窗口重启（端口 $(svc_port "$svc")，日志 scripts/.dev/$svc.log）"
@@ -275,33 +483,19 @@ start_service() {
 
     mkdir -p "$LOG_DIR"
     : >"$log"
-
-    # 服务命令直接作为窗口进程运行：进程退出即 pane 死亡，status 能准确反映状态。
-    # 输出经 tee 落盘：stdout 非 TTY 时 vite 自动退化为纯文本行式输出，
-    # 日志不会混入屏幕重绘/光标移动转义序列
     tmux new-window -t "$SESSION" -n "$svc" -c "$dir" "$(wrapped_cmd "$svc")"
-    # 进程退出后保留 pane，便于 status 显示「已退出」并支持原位复活
     tmux set-window-option -t "$SESSION:$svc" remain-on-exit on
     echo "• ${svc} 启动中（端口 ${port}，日志 scripts/.dev/$svc.log）"
 }
 
 stop_service() {
     local svc="$1" owned
-
-    if [ "$svc" = "nginx" ]; then
-        "$PREVIEW_HELPER" stop-nginx
-        return
-    fi
+    if [ "$svc" = "nginx" ]; then stop_container nginx "$NGINX_CONTAINER"; return; fi
     if [ "$svc" = "worker-docker" ] && [ "$(worker_runner)" = "orb" ]; then
-        "$PREVIEW_HELPER" stop-worker-orb
+        stop_container worker-docker "$WORKER_CONTAINER"
         return
     fi
-
-    if ! window_exists "$svc"; then
-        echo "• $svc 未在运行"
-        return
-    fi
-    # 进程树快照必须先于 kill-window 采集，否则无从判断端口上的进程是否归本脚本管
+    if ! window_exists "$svc"; then echo "• $svc 未在运行"; return; fi
     owned="$(snapshot_pids "$svc")"
     tmux kill-window -t "$SESSION:$svc"
     echo "• $svc 已停止"
@@ -313,9 +507,7 @@ cmd_start() {
     local services
     services=$(resolve_services default "$@")
     ensure_session
-    while IFS= read -r svc; do
-        start_service "$svc"
-    done <<<"$services"
+    while IFS= read -r svc; do start_service "$svc"; done <<<"$services"
     cleanup_bootstrap
     echo
     echo "已就绪。状态：scripts/dev.sh status ｜ 日志：scripts/dev.sh logs <svc> ｜ 控制台账号：scripts/dev.sh creds"
@@ -325,18 +517,15 @@ cmd_stop() {
     require_tmux
     local services
     services=$(resolve_services all "$@")
-
-    # 逆依赖顺序停止：Nginx → Worker →应用服务。
     while IFS= read -r svc; do
         stop_service "$svc"
     done < <(printf '%s\n' "$services" | awk '{ line[NR] = $0 } END { for (i = NR; i >= 1; i--) print line[i] }')
 
-    # 若只剩占位或空会话则一并销毁
     if session_exists && ! tmux list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null | grep -qvx __bootstrap__; then
         tmux kill-session -t "$SESSION" 2>/dev/null || true
     fi
     case "$services" in
-        *worker-docker* | *nginx*) "$PREVIEW_HELPER" cleanup-network ;;
+        *worker-docker* | *nginx*) require_docker; docker network rm "$DOCKER_NETWORK" >/dev/null 2>&1 || true ;;
     esac
 }
 
@@ -353,36 +542,25 @@ cmd_restart() {
 cmd_status() {
     require_tmux
     if session_exists; then echo "会话 ${SESSION}：运行中"; else echo "会话 ${SESSION}：未运行"; fi
-    # 表头含中文，显示宽度与 printf 的字符计数不一致，这里按显示宽度手工对齐
     echo "服务           端口           监听     运行状态"
     for svc in "${ALL_SERVICES[@]}"; do
         local port extra ports listen win all_listening
-        if [ "$svc" = "nginx" ] || { [ "$svc" = "worker-docker" ] && [ "$(worker_runner)" = "orb" ]; }; then
-            "$PREVIEW_HELPER" status "$svc"
-            continue
-        fi
+        if is_container_service "$svc"; then status_container "$svc"; continue; fi
         port="$(svc_port "$svc")"
         extra="$(svc_extra_ports "$svc")"
         ports="$port${extra:+/$extra}"
 
         all_listening=1
-        for p in $port $extra; do
-            port_listening "$p" || all_listening=0
-        done
+        for p in $port $extra; do port_listening "$p" || all_listening=0; done
 
         if window_exists "$svc"; then
-            if tmux list-panes -t "$SESSION:$svc" -F '#{pane_dead}' 2>/dev/null | grep -qx 1; then
-                win="已退出"
-            else
-                win="运行中"
-            fi
+            if tmux list-panes -t "$SESSION:$svc" -F '#{pane_dead}' 2>/dev/null | grep -qx 1; then win="已退出"; else win="运行中"; fi
         else
             win="未启动"
         fi
 
         if [ "$all_listening" -eq 1 ]; then
             listen="LISTEN"
-            # 本脚本没起这个服务，端口却在监听：多半是手动启动的实例，明确标注以免误读
             [ "$win" = "运行中" ] || win="${win}（端口被外部进程占用）"
         else
             listen="-"
@@ -395,8 +573,9 @@ cmd_logs() {
     local svc="${1:-}"
     [ -n "$svc" ] || die "用法：scripts/dev.sh logs <${ALL_SERVICES[*]}>"
     is_valid_service "$svc" || die "未知服务 '$svc'（可选：${ALL_SERVICES[*]}）"
-    if [ "$svc" = "nginx" ] || { [ "$svc" = "worker-docker" ] && [ "$(worker_runner)" = "orb" ]; }; then
-        "$PREVIEW_HELPER" logs "$svc"
+    if is_container_service "$svc"; then
+        require_docker
+        if [ "$svc" = "nginx" ]; then docker logs --tail 200 "$NGINX_CONTAINER"; else docker logs --tail 200 "$WORKER_CONTAINER"; fi
         return
     fi
     local log="$LOG_DIR/$svc.log"
@@ -404,63 +583,41 @@ cmd_logs() {
     tail -n 200 "$log"
 }
 
-# 从一行日志里取字段，兼容 CONSOLE_LOG_FORMAT 的两种取值：
-# json 的 "key":"value"，text 的 key=value 与 key="value"
 log_field() {
     local line="$1" key="$2" value
     value="$(printf '%s' "$line" | sed -n "s/.*\"$key\":\"\([^\"]*\)\".*/\1/p")"
-    if [ -z "$value" ]; then
-        value="$(printf '%s' "$line" | sed -n "s/.*[[:space:]]$key=\"\([^\"]*\)\".*/\1/p")"
-    fi
-    if [ -z "$value" ]; then
-        value="$(printf '%s' "$line" | sed -n "s/.*[[:space:]]$key=\([^[:space:]]*\).*/\1/p")"
-    fi
+    [ -n "$value" ] || value="$(printf '%s' "$line" | sed -n "s/.*[[:space:]]$key=\"\([^\"]*\)\".*/\1/p")"
+    [ -n "$value" ] || value="$(printf '%s' "$line" | sed -n "s/.*[[:space:]]$key=\([^[:space:]]*\).*/\1/p")"
     printf '%s' "$value"
 }
 
-print_creds() {
-    local line="$1" username password api_key_name api_key
-    username="$(log_field "$line" username)"
-    password="$(log_field "$line" password)"
-    api_key_name="$(log_field "$line" api_key_name)"
-    api_key="$(log_field "$line" api_key)"
-
-    echo "console 管理员账号（首次初始化时生成）"
-    echo "  用户名：$username"
-    echo "  密码：  $password"
-    if [ -n "$api_key" ]; then
-        echo "  API Key（${api_key_name}）：$api_key"
-    fi
-    echo
-    echo "登录地址：http://localhost:5178"
-}
-
-# console 只在首次初始化时把管理员密码打进日志，而 start 每次会清空日志，
-# 因此首次抓到后固化到 scripts/.dev/console-creds.json 长期保留。
 cmd_creds() {
-    local line=""
+    local line="" log="$LOG_DIR/console.log" username password api_key_name api_key
     if [ -f "$CREDS_FILE" ]; then
         line="$(cat "$CREDS_FILE")"
-    else
-        local log="$LOG_DIR/console.log"
-        if [ -f "$log" ]; then
-            line="$(grep -F 'console admin account initialized' "$log" | tail -n 1 || true)"
-        fi
+    elif [ -f "$log" ]; then
+        line="$(grep -F 'console admin account initialized' "$log" | tail -n 1 || true)"
     fi
 
     if [ -n "$line" ]; then
-        # 只有真正解析出用户名和密码才落盘：密码仅打印一次，缓存了解析不了的行
-        # 就等于永久丢失
-        if [ -n "$(log_field "$line" username)" ] && [ -n "$(log_field "$line" password)" ]; then
+        username="$(log_field "$line" username)"
+        password="$(log_field "$line" password)"
+        if [ -n "$username" ] && [ -n "$password" ]; then
             if [ ! -f "$CREDS_FILE" ]; then
                 mkdir -p "$LOG_DIR"
                 printf '%s\n' "$line" >"$CREDS_FILE"
                 chmod 600 "$CREDS_FILE"
             fi
-            print_creds "$line"
+            api_key_name="$(log_field "$line" api_key_name)"
+            api_key="$(log_field "$line" api_key)"
+            echo "console 管理员账号（首次初始化时生成）"
+            echo "  用户名：$username"
+            echo "  密码：  $password"
+            [ -n "$api_key" ] && echo "  API Key（${api_key_name}）：$api_key"
+            echo
+            echo "登录地址：http://localhost:5178"
             return
         fi
-
         echo "无法从下面这行日志中解析出管理员凭据：" >&2
         printf '%s\n' "$line" >&2
         exit 1
@@ -482,7 +639,7 @@ cmd_build() {
     [ "${1:-}" = worker-docker ] && [ "$#" -le 2 ] || die "用法：scripts/dev.sh build worker-docker [amd64|arm64]"
     local arch="${2:-$(go env GOARCH)}" dest
     case "$arch" in
-        amd64|arm64) ;;
+        amd64 | arm64) ;;
         *) die "不支持的构建目标：$arch" ;;
     esac
     dest="$LOG_DIR/dist/linux-$arch"
@@ -493,7 +650,9 @@ cmd_build() {
         echo "构建进行中（日志 $dest/build.log）"
         return
     fi
-    tmux new-session -d -s "$job" bash -c '"$1" package-worker "$2" "$3/worker-docker" >"$3/build.log" 2>&1 && echo "构建完成" >>"$3/build.log"' bash "$PREVIEW_HELPER" "$arch" "$dest"
+    tmux new-session -d -s "$job" -c "$ROOT_DIR/worker/worker-docker" bash -c \
+        'CGO_ENABLED=0 GOOS=linux GOARCH="$1" go build -trimpath -o "$2/worker-docker" ./cmd/worker-docker >"$2/build.log" 2>&1 && echo "构建完成" >>"$2/build.log"' \
+        bash "$arch" "$dest"
     echo "正在构建 $dest/worker-docker（日志 $dest/build.log）"
 }
 
@@ -519,16 +678,16 @@ Onlyboxes 本地开发服务编排（tmux + Docker/OrbStack）
 组合：public-preview = console + worker-docker + nginx
 
 示例：
-  scripts/dev.sh start              # 三个全起
-  scripts/dev.sh start console web  # 只起控制节点与前端
+  scripts/dev.sh start                # 三个全起
+  scripts/dev.sh start console web    # 只起控制节点与前端
   scripts/dev.sh start public-preview # 一键启动本地公共预览栈
-  scripts/dev.sh logs console       # 查看控制节点最近日志
-  scripts/dev.sh restart web        # 重启前端
-  scripts/dev.sh stop               # 全部停止
+  scripts/dev.sh logs console         # 查看控制节点最近日志
+  scripts/dev.sh restart web          # 重启前端
+  scripts/dev.sh stop                 # 全部停止
 
 环境变量：
-  ONLYBOXES_DEV_SESSION  自定义 tmux 会话名（默认 onlyboxes-dev）
-  ONLYBOXES_DEV_ENV      自定义配置文件路径（默认 scripts/dev.env）
+  ONLYBOXES_DEV_SESSION           自定义 tmux 会话名（默认 onlyboxes-dev）
+  ONLYBOXES_DEV_ENV               自定义配置文件路径（默认 scripts/dev.env）
   ONLYBOXES_WORKER_DOCKER_RUNNER  worker-docker 运行方式（orb 或 native）
 
 配置：tmux 不继承当前 shell 的自定义环境变量，服务所需配置请写入

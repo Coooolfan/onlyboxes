@@ -1,28 +1,9 @@
-import { type ComponentPropsWithoutRef, type HTMLAttributes, type ReactNode, useRef, useState } from 'react'
+import { type ComponentPropsWithoutRef, type HTMLAttributes, useRef } from 'react'
 import { Link } from 'react-router-dom'
-import { Check, Copy } from 'lucide-react'
+import { CopyButton } from '../site/CopyButton'
 
 function mergeClassName(...values: Array<string | undefined>) {
   return values.filter(Boolean).join(' ')
-}
-
-function isExternalHref(href: string) {
-  return href.startsWith('http://') || href.startsWith('https://')
-}
-
-function Heading({
-  className,
-  children,
-  ...props
-}: HTMLAttributes<HTMLHeadingElement> & { children?: ReactNode }) {
-  return (
-    <h2
-      className={mergeClassName('mt-10 scroll-mt-28 text-2xl font-semibold tracking-tight text-(--ob-ink)', className)}
-      {...props}
-    >
-      {children}
-    </h2>
-  )
 }
 
 export const mdxComponents = {
@@ -35,7 +16,12 @@ export const mdxComponents = {
       {...props}
     />
   ),
-  h2: Heading,
+  h2: ({ className, ...props }: HTMLAttributes<HTMLHeadingElement>) => (
+    <h2
+      className={mergeClassName('mt-10 scroll-mt-28 text-2xl font-semibold tracking-tight text-(--ob-ink)', className)}
+      {...props}
+    />
+  ),
   h3: ({ className, ...props }: HTMLAttributes<HTMLHeadingElement>) => (
     <h3
       className={mergeClassName('mt-8 scroll-mt-28 text-xl font-semibold tracking-tight text-(--ob-ink)', className)}
@@ -86,7 +72,7 @@ export const mdxComponents = {
       return <Link className={mergedClassName} to={href} {...props} />
     }
 
-    if (isExternalHref(href)) {
+    if (/^https?:\/\//.test(href)) {
       return <a className={mergedClassName} href={href} target="_blank" rel="noreferrer" {...props} />
     }
 
@@ -103,14 +89,6 @@ export const mdxComponents = {
   ),
   pre: ({ className, children, ...props }: ComponentPropsWithoutRef<'pre'>) => {
     const ref = useRef<HTMLPreElement>(null)
-    const [copied, setCopied] = useState(false)
-
-    const handleCopy = () => {
-      const text = ref.current?.textContent ?? ''
-      navigator.clipboard.writeText(text)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 2000)
-    }
 
     return (
       <div className="group relative mt-6">
@@ -124,14 +102,11 @@ export const mdxComponents = {
         >
           {children}
         </pre>
-        <button
-          type="button"
-          onClick={handleCopy}
+        <CopyButton
+          getText={() => ref.current?.textContent ?? ''}
+          ariaLabel="Copy code"
           className="absolute top-2.5 right-2.5 rounded bg-(--ob-pre-bg) p-1.5 text-(--ob-pre-text) opacity-0 transition-opacity group-hover:opacity-70"
-          aria-label="Copy code"
-        >
-          {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-        </button>
+        />
       </div>
     )
   },

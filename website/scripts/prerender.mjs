@@ -138,6 +138,7 @@ function writeHtmlFile(targetFile, html) {
 
 const clientEntry = findClientEntry()
 const pages = serverEntry.getPrerenderPages()
+const sitemapEntries = []
 
 for (const page of pages) {
   const outputFile = resolveOutputFile(page.pathname)
@@ -149,6 +150,29 @@ for (const page of pages) {
 
   const renderedPage = serverEntry.renderPage(page.pathname)
   writeHtmlFile(outputFile, renderDocument(renderedPage, clientEntry))
+
+  if (page.pathname !== '/404' && !renderedPage.seo.robots?.includes('noindex')) {
+    const alternates = renderedPage.seo.alternates.length > 0
+      ? renderedPage.seo.alternates
+      : [{ hrefLang: 'x-default', href: renderedPage.seo.canonical }]
+    sitemapEntries.push([
+      '  <url>',
+      `    <loc>${renderedPage.seo.canonical}</loc>`,
+      ...alternates.map((alt) => `    <xhtml:link rel="alternate" hreflang="${alt.hrefLang}" href="${alt.href}"/>`),
+      '  </url>',
+    ].join('\n'))
+  }
 }
+
+fs.writeFileSync(
+  path.join(distDir, 'sitemap.xml'),
+  [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"',
+    '        xmlns:xhtml="http://www.w3.org/1999/xhtml">',
+    ...sitemapEntries,
+    '</urlset>',
+  ].join('\n'),
+)
 
 fs.rmSync(path.join(distDir, 'server'), { recursive: true, force: true })
