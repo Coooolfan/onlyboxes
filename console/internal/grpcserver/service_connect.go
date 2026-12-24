@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"strings"
 	"time"
 
@@ -229,7 +230,10 @@ func (s *RegistryService) resolveHelloByWorkerType(hello *registryv1.ConnectHell
 		})
 	}
 
-	labels := cloneLabels(hello.GetLabels())
+	labels := maps.Clone(hello.GetLabels())
+	if labels == nil {
+		labels = map[string]string{}
+	}
 	return &registryv1.ConnectHello{
 		NodeId:       hello.GetNodeId(),
 		NodeName:     hello.GetNodeName(),
@@ -249,17 +253,6 @@ func sysCapabilityMaxInflight(declared int) int {
 		return 1
 	}
 	return declared
-}
-
-func cloneLabels(labels map[string]string) map[string]string {
-	if len(labels) == 0 {
-		return map[string]string{}
-	}
-	cloned := make(map[string]string, len(labels))
-	for key, value := range labels {
-		cloned[key] = value
-	}
-	return cloned
 }
 
 func (s *RegistryService) handleHeartbeat(ctx context.Context, session *activeSession, heartbeat *registryv1.HeartbeatFrame) error {
@@ -291,11 +284,8 @@ func (s *RegistryService) handleHeartbeat(ctx context.Context, session *activeSe
 	logTerminalSessionCapacityInvariant(session.nodeID, session.terminalSessionCapacitySnapshot())
 
 	if err := session.enqueueControl(ctx, newHeartbeatAck(s.heartbeatIntervalSec)); err != nil {
-		if status.Code(err) != codes.Unknown {
-			return err
-		}
-		if mapped := status.FromContextError(err); mapped.Code() != codes.Unknown {
-			return mapped.Err()
+		if mapped := mapStreamError(err); status.Code(mapped) != codes.Unknown {
+			return mapped
 		}
 		return status.Error(codes.Internal, "failed to send heartbeat ack")
 	}
@@ -436,7 +426,7 @@ func (s *RegistryService) removeSession(session *activeSession) {
 		"executor_kind", session.executorKind,
 		"unavailable_route_count", unavailable,
 	)
-	if shouldClearStoreSession && s.store != nil {
+	if s.store != nil {
 		if err := s.store.ClearSession(session.nodeID, session.sessionID); err != nil {
 			slog.Error(
 				"failed to clear worker session by node+session",

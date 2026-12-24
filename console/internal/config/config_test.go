@@ -9,7 +9,6 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("CONSOLE_HTTP_ADDR", "")
 	t.Setenv("CONSOLE_GRPC_ADDR", "")
 	t.Setenv("CONSOLE_OFFLINE_TTL_SEC", "")
-	t.Setenv("CONSOLE_REPLAY_WINDOW_SEC", "")
 	t.Setenv("CONSOLE_HEARTBEAT_INTERVAL_SEC", "")
 	t.Setenv("CONSOLE_WORKER_CONNECTION_CONFLICT_POLICY", "")
 	t.Setenv("CONSOLE_DB_PATH", "")
@@ -51,9 +50,6 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.OfflineTTL != time.Duration(defaultOfflineTTLSec)*time.Second {
 		t.Fatalf("unexpected OfflineTTL: %s", cfg.OfflineTTL)
-	}
-	if cfg.ReplayWindow != time.Duration(defaultReplayWindowSec)*time.Second {
-		t.Fatalf("unexpected ReplayWindow: %s", cfg.ReplayWindow)
 	}
 	if cfg.HeartbeatIntervalSec != int32(defaultHeartbeatIntervalSec) {
 		t.Fatalf("unexpected HeartbeatIntervalSec: %d", cfg.HeartbeatIntervalSec)
@@ -136,7 +132,6 @@ func TestLoadReadsDashboardCredentialsAndDurations(t *testing.T) {
 	t.Setenv("CONSOLE_INITIAL_ADMIN_API_KEY", "obxk_testkey123")
 	t.Setenv("CONSOLE_JIT_SIGNING_KEY", "jit-signing-secret")
 	t.Setenv("CONSOLE_OFFLINE_TTL_SEC", "30")
-	t.Setenv("CONSOLE_REPLAY_WINDOW_SEC", "120")
 	t.Setenv("CONSOLE_HEARTBEAT_INTERVAL_SEC", "10")
 	t.Setenv("CONSOLE_DB_PATH", "/var/lib/onlyboxes/console.db")
 	t.Setenv("CONSOLE_EXPORT_FILE_ENDPOINT", "https://minio.example.com")
@@ -179,9 +174,6 @@ func TestLoadReadsDashboardCredentialsAndDurations(t *testing.T) {
 	}
 	if cfg.OfflineTTL != 30*time.Second {
 		t.Fatalf("expected OfflineTTL=30s, got %s", cfg.OfflineTTL)
-	}
-	if cfg.ReplayWindow != 120*time.Second {
-		t.Fatalf("expected ReplayWindow=120s, got %s", cfg.ReplayWindow)
 	}
 	if cfg.HeartbeatIntervalSec != 10 {
 		t.Fatalf("expected HeartbeatIntervalSec=10, got %d", cfg.HeartbeatIntervalSec)
@@ -253,7 +245,6 @@ func TestLoadReadsDashboardCredentialsAndDurations(t *testing.T) {
 
 func TestLoadFallsBackForInvalidNumericEnv(t *testing.T) {
 	t.Setenv("CONSOLE_OFFLINE_TTL_SEC", "-1")
-	t.Setenv("CONSOLE_REPLAY_WINDOW_SEC", "not-a-number")
 	t.Setenv("CONSOLE_HEARTBEAT_INTERVAL_SEC", "0")
 	t.Setenv("CONSOLE_EXPORT_FILE_UPLOAD_PRESIGN_TTL_SEC", "0")
 	t.Setenv("CONSOLE_EXPORT_FILE_DOWNLOAD_PRESIGN_TTL_SEC", "not-a-number")
@@ -265,9 +256,6 @@ func TestLoadFallsBackForInvalidNumericEnv(t *testing.T) {
 	cfg := Load()
 	if cfg.OfflineTTL != time.Duration(defaultOfflineTTLSec)*time.Second {
 		t.Fatalf("expected default offline ttl, got %s", cfg.OfflineTTL)
-	}
-	if cfg.ReplayWindow != time.Duration(defaultReplayWindowSec)*time.Second {
-		t.Fatalf("expected default replay window, got %s", cfg.ReplayWindow)
 	}
 	if cfg.HeartbeatIntervalSec != int32(defaultHeartbeatIntervalSec) {
 		t.Fatalf("expected default heartbeat interval, got %d", cfg.HeartbeatIntervalSec)

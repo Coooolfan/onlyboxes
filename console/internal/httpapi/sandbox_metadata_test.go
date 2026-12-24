@@ -26,7 +26,7 @@ func TestSandboxMetadataAllowsJITToken(t *testing.T) {
 		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			return message, nil
 		},
-	}, nil, nil, "")
+	}, nil, nil)
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), auth, nil)
 
@@ -80,7 +80,7 @@ func TestSandboxMetadataScopesWorkerSysCapabilitiesByJITAccount(t *testing.T) {
 		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			return message, nil
 		},
-	}, nil, nil, "")
+	}, nil, nil)
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), auth, nil)
 
@@ -121,7 +121,7 @@ func TestSandboxMetadataComputesCapabilityMaxInflightFromRequestSnapshot(t *test
 		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			return message, nil
 		},
-	}, nil, nil, "")
+	}, nil, nil)
 	nowCalls := 0
 	handler.nowFn = func() time.Time {
 		nowCalls++
@@ -158,7 +158,7 @@ func TestSandboxMetadataRequiresExecutionToken(t *testing.T) {
 		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			return message, nil
 		},
-	}, nil, nil, "")
+	}, nil, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/sandbox/metadata", nil)

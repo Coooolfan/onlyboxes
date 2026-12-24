@@ -778,7 +778,7 @@ func newProxyRouteStoreForTest(t *testing.T) *registry.Store {
 	return store
 }
 
-func newProxyRouteHandlerWithStoreForTest(t *testing.T, resolver ProxyRouteResolver, store proxyRouteStore, now time.Time, ttl time.Duration) *ProxyRouteHandler {
+func newProxyRouteHandlerWithStoreForTest(t *testing.T, resolver ProxyRouteResolver, store *registry.Store, now time.Time, ttl time.Duration) *ProxyRouteHandler {
 	t.Helper()
 	handler, err := NewProxyRouteHandler(resolver, store, "public-preview.example.com", "https", "nginx-secret", ttl, testProxyRouteKeyLength, testProxyRouteMaxPerAccount, testProxyRouteMaxPerSession)
 	if err != nil {

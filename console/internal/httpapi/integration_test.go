@@ -32,7 +32,6 @@ func TestRegisterAndListLifecycle(t *testing.T) {
 		map[string]string{workerID: workerSecret},
 		5,
 		15,
-		60*time.Second,
 	)
 	grpcSrv := grpcserver.NewServer(registrySvc)
 	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -45,7 +44,7 @@ func TestRegisterAndListLifecycle(t *testing.T) {
 	}()
 	defer grpcSrv.Stop()
 
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
+	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	httpSrv := httptest.NewServer(router)
 	defer httpSrv.Close()
@@ -130,7 +129,7 @@ func TestRegisterAndListLifecycle(t *testing.T) {
 }
 
 func TestLegacyTokenHeaderIsRejected(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/echo", strings.NewReader(`{"message":"hello"}`))
@@ -154,7 +153,6 @@ func TestEchoCommandLifecycle(t *testing.T) {
 		map[string]string{workerID: workerSecret},
 		5,
 		15,
-		60*time.Second,
 	)
 	grpcSrv := grpcserver.NewServer(registrySvc)
 	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -167,7 +165,7 @@ func TestEchoCommandLifecycle(t *testing.T) {
 	}()
 	defer grpcSrv.Stop()
 
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
+	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	httpSrv := httptest.NewServer(router)
 	defer httpSrv.Close()
@@ -258,7 +256,6 @@ func TestTaskLifecycleSync(t *testing.T) {
 		map[string]string{workerID: workerSecret},
 		5,
 		15,
-		60*time.Second,
 	)
 	grpcSrv := grpcserver.NewServer(registrySvc)
 	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -271,7 +268,7 @@ func TestTaskLifecycleSync(t *testing.T) {
 	}()
 	defer grpcSrv.Stop()
 
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
+	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	httpSrv := httptest.NewServer(router)
 	defer httpSrv.Close()
@@ -368,7 +365,6 @@ func TestMCPLifecycle(t *testing.T) {
 		map[string]string{workerID: workerSecret},
 		5,
 		15,
-		60*time.Second,
 	)
 	grpcSrv := grpcserver.NewServer(registrySvc)
 	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -381,7 +377,7 @@ func TestMCPLifecycle(t *testing.T) {
 	}()
 	defer grpcSrv.Stop()
 
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
+	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	httpSrv := httptest.NewServer(router)
 	defer httpSrv.Close()
@@ -559,7 +555,6 @@ func TestTerminalLifecycle(t *testing.T) {
 		map[string]string{workerID: workerSecret},
 		5,
 		15,
-		60*time.Second,
 	)
 	grpcSrv := grpcserver.NewServer(registrySvc)
 	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -572,7 +567,7 @@ func TestTerminalLifecycle(t *testing.T) {
 	}()
 	defer grpcSrv.Stop()
 
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
+	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	httpSrv := httptest.NewServer(router)
 	defer httpSrv.Close()
@@ -1045,7 +1040,6 @@ func TestTokenIsolationLifecycle(t *testing.T) {
 		map[string]string{workerID: workerSecret},
 		5,
 		15,
-		60*time.Second,
 	)
 	grpcSrv := grpcserver.NewServer(registrySvc)
 	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1058,7 +1052,7 @@ func TestTokenIsolationLifecycle(t *testing.T) {
 	}()
 	defer grpcSrv.Stop()
 
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
+	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc)
 	mcpAuth := newBareTestMCPAuth(t)
 	tokenA := testMCPToken
 	tokenB := testMCPTokenB
@@ -1598,7 +1592,6 @@ func TestReadImageComputerUseRoutesByOwner(t *testing.T) {
 		},
 		5,
 		15,
-		60*time.Second,
 	)
 	grpcSrv := grpcserver.NewServer(registrySvc)
 	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1611,7 +1604,7 @@ func TestReadImageComputerUseRoutesByOwner(t *testing.T) {
 	}()
 	defer grpcSrv.Stop()
 
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
+	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc)
 	mcpAuth := newBareTestMCPAuth(t)
 	if _, _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-a", &tokenA); err != nil {
 		t.Fatalf("seed token-a failed: %v", err)

@@ -2,12 +2,10 @@ package httpapi
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
@@ -19,7 +17,6 @@ const (
 	apiKeyIDPrefix     = "apik_"
 	apiKeyByteLength   = 32
 	apiKeyIDByteLength = 16
-	maxAPIKeyNameRunes = 64
 )
 
 var (
@@ -213,7 +210,7 @@ func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name st
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	normalizedName, nameKey, err := normalizeAPIKeyName(name)
+	normalizedName, nameKey, err := normalizeNamedEntity(name, errAPIKeyNameRequired, errAPIKeyNameTooLong)
 	if err != nil {
 		return apiKeyRecord{}, err
 	}
@@ -224,13 +221,13 @@ func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name st
 			keyValue = keyOverride
 		} else {
 			var genErr error
-			keyValue, genErr = generateAPIKey()
+			keyValue, genErr = generatePrefixedHex(apiKeyPrefix, apiKeyByteLength)
 			if genErr != nil {
 				return apiKeyRecord{}, errAPIKeyGenerateFailed
 			}
 		}
 
-		keyID, idErr := generateAPIKeyID()
+		keyID, idErr := generatePrefixedHex(apiKeyIDPrefix, apiKeyIDByteLength)
 		if idErr != nil {
 			return apiKeyRecord{}, errAPIKeyIDGenerateFailed
 		}
@@ -312,33 +309,6 @@ func (a *APIKeyAuth) deleteAPIKey(ctx context.Context, apiKeyID string, accountI
 	return nil
 }
 
-func normalizeAPIKeyName(value string) (string, string, error) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return "", "", errAPIKeyNameRequired
-	}
-	if utf8.RuneCountInString(trimmed) > maxAPIKeyNameRunes {
-		return "", "", errAPIKeyNameTooLong
-	}
-	return trimmed, strings.ToLower(trimmed), nil
-}
-
-func generateAPIKey() (string, error) {
-	value, err := randomHexString(apiKeyByteLength)
-	if err != nil {
-		return "", err
-	}
-	return apiKeyPrefix + value, nil
-}
-
-func generateAPIKeyID() (string, error) {
-	value, err := randomHexString(apiKeyIDByteLength)
-	if err != nil {
-		return "", err
-	}
-	return apiKeyIDPrefix + value, nil
-}
-
 type apiKeyInsertConflict int
 
 const (
@@ -363,27 +333,24 @@ func (a *APIKeyAuth) classifyAPIKeyInsertConflict(
 		AccountID: accountID,
 		NameKey:   nameKey,
 	})
-	if err == nil {
+	if exists, checkErr := rowExists(err); checkErr != nil {
+		return apiKeyInsertConflictUnknown, checkErr
+	} else if exists {
 		return apiKeyInsertConflictName, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return apiKeyInsertConflictUnknown, err
 	}
 
 	_, err = a.queries.GetAPIKeyByHash(ctx, keyHash)
-	if err == nil {
+	if exists, checkErr := rowExists(err); checkErr != nil {
+		return apiKeyInsertConflictUnknown, checkErr
+	} else if exists {
 		return apiKeyInsertConflictKeyHash, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return apiKeyInsertConflictUnknown, err
 	}
 
 	_, err = a.queries.GetAPIKeyByID(ctx, keyID)
-	if err == nil {
+	if exists, checkErr := rowExists(err); checkErr != nil {
+		return apiKeyInsertConflictUnknown, checkErr
+	} else if exists {
 		return apiKeyInsertConflictKeyID, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return apiKeyInsertConflictUnknown, err
 	}
 
 	return apiKeyInsertConflictUnknown, nil

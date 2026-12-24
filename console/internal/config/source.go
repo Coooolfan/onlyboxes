@@ -2,11 +2,9 @@ package config
 
 import (
 	"encoding/json"
-	"fmt"
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -115,6 +113,7 @@ func flattenInto(values map[string]string, prefix string, table map[string]any) 
 		}
 		if nested, ok := value.(map[string]any); ok {
 			flattenInto(values, fullKey, nested)
+			continue
 		}
 		if encoded, ok := encodeValue(value); ok {
 			values[fullKey] = encoded
@@ -134,8 +133,6 @@ func encodeValue(value any) (string, bool) {
 		return strconv.FormatFloat(typed, 'f', -1, 64), true
 	case []any:
 		return encodeArray(typed)
-	case map[string]any:
-		return encodeTable(typed), true
 	default:
 		return "", false
 	}
@@ -156,23 +153,4 @@ func encodeArray(items []any) (string, bool) {
 		return "", false
 	}
 	return string(payload), true
-}
-
-// encodeTable renders TOML tables as the `key=value,key=value` CSV form.
-func encodeTable(table map[string]any) string {
-	keys := make([]string, 0, len(table))
-	for key := range table {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	entries := make([]string, 0, len(keys))
-	for _, key := range keys {
-		value, ok := encodeValue(table[key])
-		if !ok {
-			continue
-		}
-		entries = append(entries, fmt.Sprintf("%s=%s", key, value))
-	}
-	return strings.Join(entries, ",")
 }

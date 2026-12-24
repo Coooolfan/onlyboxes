@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"log"
+	"math"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -21,7 +22,6 @@ const (
 	defaultHTTPAddr                   = ":8089"
 	defaultGRPCAddr                   = ":50051"
 	defaultOfflineTTLSec              = 15
-	defaultReplayWindowSec            = 60
 	defaultHeartbeatIntervalSec       = 5
 	defaultDBPath                     = "./db/onlyboxes-console.db"
 	defaultDBBusyTimeoutMS            = 5000
@@ -50,7 +50,6 @@ type Config struct {
 	HTTPAddr                   string
 	GRPCAddr                   string
 	OfflineTTL                 time.Duration
-	ReplayWindow               time.Duration
 	HeartbeatIntervalSec       int32
 	WorkerConnectionPolicy     WorkerConnectionConflictPolicy
 	DashboardUsername          string
@@ -115,7 +114,6 @@ func Load() Config {
 	src := newSource()
 
 	offlineTTLSec := src.positiveInt("CONSOLE_OFFLINE_TTL_SEC", defaultOfflineTTLSec)
-	replayWindowSec := src.positiveInt("CONSOLE_REPLAY_WINDOW_SEC", defaultReplayWindowSec)
 	heartbeatIntervalSec := src.positiveInt("CONSOLE_HEARTBEAT_INTERVAL_SEC", defaultHeartbeatIntervalSec)
 	dbBusyTimeoutMS := src.positiveInt("CONSOLE_DB_BUSY_TIMEOUT_MS", defaultDBBusyTimeoutMS)
 	taskRetentionDays := src.positiveInt("CONSOLE_TASK_RETENTION_DAYS", defaultTaskRetentionDays)
@@ -132,7 +130,6 @@ func Load() Config {
 		HTTPAddr:                   src.stringValue("CONSOLE_HTTP_ADDR", defaultHTTPAddr),
 		GRPCAddr:                   src.stringValue("CONSOLE_GRPC_ADDR", defaultGRPCAddr),
 		OfflineTTL:                 time.Duration(offlineTTLSec) * time.Second,
-		ReplayWindow:               time.Duration(replayWindowSec) * time.Second,
 		HeartbeatIntervalSec:       int32(heartbeatIntervalSec),
 		WorkerConnectionPolicy:     src.workerConnectionConflictPolicy("CONSOLE_WORKER_CONNECTION_CONFLICT_POLICY"),
 		DashboardUsername:          src.get("CONSOLE_DASHBOARD_USERNAME"),
@@ -214,15 +211,7 @@ func (s source) computerUseSessionIDPrefix() string {
 }
 
 func (s source) positiveInt(key string, defaultValue int) int {
-	value := strings.TrimSpace(s.get(key))
-	if value == "" {
-		return defaultValue
-	}
-	parsed, err := strconv.Atoi(value)
-	if err != nil || parsed <= 0 {
-		return defaultValue
-	}
-	return parsed
+	return s.boundedInt(key, defaultValue, 1, math.MaxInt)
 }
 
 func (s source) boundedInt(key string, defaultValue int, minValue int, maxValue int) int {
@@ -248,26 +237,32 @@ func (s source) boolValue(key string, defaultValue bool) bool {
 	}
 }
 
+func splitStringList(raw string) ([]string, bool) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return nil, false
+	}
+	if strings.HasPrefix(value, "[") {
+		var items []string
+		if err := json.Unmarshal([]byte(value), &items); err != nil {
+			return nil, false
+		}
+		return items, true
+	}
+	return strings.Split(value, ","), true
+}
+
 // stringSet accepts either the comma separated form used by environment
 // variables or the JSON array produced by a TOML array.
 func (s source) stringSet(key string) map[string]bool {
-	raw := strings.TrimSpace(s.get(key))
-	if raw == "" {
+	items, ok := splitStringList(s.get(key))
+	if !ok {
 		return nil
-	}
-
-	items := []string{}
-	if strings.HasPrefix(raw, "[") {
-		if err := json.Unmarshal([]byte(raw), &items); err != nil {
-			return nil
-		}
-	} else {
-		items = strings.Split(raw, ",")
 	}
 
 	result := make(map[string]bool)
 	for _, item := range items {
-		item = normalizeToolKey(item)
+		item = strings.TrimSpace(strings.ToLower(item))
 		if item != "" {
 			result[item] = true
 		}
@@ -279,18 +274,9 @@ func (s source) stringSet(key string) map[string]bool {
 }
 
 func parseCIDRList(raw string) []netip.Prefix {
-	value := strings.TrimSpace(raw)
-	if value == "" {
+	items, ok := splitStringList(raw)
+	if !ok {
 		return nil
-	}
-
-	items := []string{}
-	if strings.HasPrefix(value, "[") {
-		if err := json.Unmarshal([]byte(value), &items); err != nil {
-			return nil
-		}
-	} else {
-		items = strings.Split(value, ",")
 	}
 
 	prefixes := make([]netip.Prefix, 0, len(items))
@@ -352,12 +338,9 @@ func parsePortList(raw string) []uint16 {
 }
 
 func parseDomainList(raw string) []string {
-	value := strings.TrimSpace(raw)
-	items := strings.Split(value, ",")
-	if strings.HasPrefix(value, "[") {
-		if err := json.Unmarshal([]byte(value), &items); err != nil {
-			return nil
-		}
+	items, ok := splitStringList(raw)
+	if !ok {
+		return nil
 	}
 	result := make([]string, 0, len(items))
 	seen := make(map[string]struct{}, len(items))
@@ -373,10 +356,6 @@ func parseDomainList(raw string) []string {
 		result = append(result, domain)
 	}
 	return result
-}
-
-func normalizeToolKey(value string) string {
-	return strings.TrimSpace(strings.ToLower(value))
 }
 
 func (s source) logLevel(key string, defaultValue string) string {
@@ -471,8 +450,7 @@ func (src source) mcpToolOverrides() map[string]MCPToolOverride {
 		}
 		params := make(map[string]*string)
 		for _, param := range entry.Params {
-			paramEnv := paramNameToEnvSegment(param)
-			if v, ok := src.lookup("CONSOLE_MCP_TOOL_" + toolEnv + "_PARAM_" + paramEnv + "_DESCRIPTION"); ok {
+			if v, ok := src.lookup("CONSOLE_MCP_TOOL_" + toolEnv + "_PARAM_" + strings.ToUpper(param) + "_DESCRIPTION"); ok {
 				s := v
 				params[param] = &s
 			}
@@ -505,10 +483,4 @@ func toolNameToEnvSegment(name string) string {
 		}
 	}
 	return b.String()
-}
-
-// paramNameToEnvSegment converts a snake_case param name (e.g. "session_id")
-// to the UPPER_SNAKE_CASE segment used in env variable names ("SESSION_ID").
-func paramNameToEnvSegment(name string) string {
-	return strings.ToUpper(name)
 }

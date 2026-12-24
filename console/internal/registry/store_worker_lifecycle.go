@@ -55,7 +55,7 @@ func (s *Store) Upsert(req *registryv1.ConnectHello, sessionID string, now time.
 		labels = mergeLabelsPreserveKeys(base, labels, LabelOwnerIDKey, LabelWorkerTypeKey)
 	}
 
-	capabilities := resolveProtoCapabilities(req.GetCapabilities())
+	capabilities := cloneProtoCapabilities(req.GetCapabilities())
 	nowMS := now.UnixMilli()
 
 	return s.db.WithTx(ctx, func(q *sqlc.Queries) error {

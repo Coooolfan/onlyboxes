@@ -51,31 +51,14 @@ func (h *WorkerHandler) ListSessions(c *gin.Context) {
 		return
 	}
 
-	page, ok := parsePositiveIntQuery(c, "page", 1)
+	page, pageSize, ok := parsePaginationQuery(c, defaultSessionPageSize, false)
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page must be a positive integer"})
-		return
-	}
-	pageSize, ok := parsePositiveIntQuery(c, "page_size", defaultSessionPageSize)
-	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be a positive integer"})
-		return
-	}
-	if pageSize > maxPageSize {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be <= 100"})
 		return
 	}
 
 	views := h.registry.ListTerminalSessions(ownerID, h.nowFn())
 	total := len(views)
-	start := (page - 1) * pageSize
-	if start > total {
-		start = total
-	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
+	start, end := pageBounds(total, page, pageSize)
 
 	items := make([]sessionItem, 0, end-start)
 	for _, view := range views[start:end] {
@@ -191,11 +174,7 @@ func (h *WorkerHandler) RenewSessionLease(c *gin.Context) {
 }
 
 func (h *WorkerHandler) resolveConsoleSessionOwner(c *gin.Context, requireAdminAccountID bool) (string, bool) {
-	accountOwner, isAdmin, ok := resolveWorkerAccessScope(c)
-	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-		return "", false
-	}
+	accountOwner, isAdmin := resolveWorkerAccessScope(c)
 	requested := strings.TrimSpace(c.Query("account_id"))
 	if isAdmin {
 		if requireAdminAccountID && requested == "" {

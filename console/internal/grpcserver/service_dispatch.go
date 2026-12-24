@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -705,25 +706,16 @@ func isCommandErrorCode(err error, code string) bool {
 }
 
 func terminalSessionIDFromPayload(capability string, payload []byte) string {
-	if len(payload) == 0 {
+	if len(payload) == 0 || (capability != taskCapabilityTerminalLeaseRenew && capability != taskCapabilityTerminalResource) {
 		return ""
 	}
-	switch capability {
-	case taskCapabilityTerminalLeaseRenew:
-		var decoded terminalLeaseRenewPayload
-		if err := json.Unmarshal(payload, &decoded); err != nil {
-			return ""
-		}
-		return strings.TrimSpace(decoded.SessionID)
-	case taskCapabilityTerminalResource:
-		var decoded terminalResourceScopedPayload
-		if err := json.Unmarshal(payload, &decoded); err != nil {
-			return ""
-		}
-		return strings.TrimSpace(decoded.SessionID)
-	default:
+	var decoded struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(payload, &decoded); err != nil {
 		return ""
 	}
+	return strings.TrimSpace(decoded.SessionID)
 }
 
 func parseEchoPayload(payload []byte) (string, bool) {
@@ -769,11 +761,7 @@ func (s *RegistryService) InflightStats() []WorkerInflightSnapshot {
 	sessions := func() map[string]*activeSession {
 		s.sessionsMu.RLock()
 		defer s.sessionsMu.RUnlock()
-		sessions := make(map[string]*activeSession, len(s.sessions))
-		for k, v := range s.sessions {
-			sessions[k] = v
-		}
-		return sessions
+		return maps.Clone(s.sessions)
 	}()
 
 	out := make([]WorkerInflightSnapshot, 0, len(sessions))

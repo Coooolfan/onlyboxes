@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,9 +43,9 @@ func (s *RegistryService) ConfigureProxy(enabled bool, allowedWorkerCIDRs []neti
 		return
 	}
 	s.proxyEnabled = enabled
-	s.proxyAllowedWorkerCIDRs = append([]netip.Prefix(nil), allowedWorkerCIDRs...)
-	s.proxyAllowedWorkerPorts = append([]uint16(nil), allowedWorkerPorts...)
-	s.proxyAllowedDirectDomains = append([]string(nil), allowedDirectDomains...)
+	s.proxyAllowedWorkerCIDRs = slices.Clone(allowedWorkerCIDRs)
+	s.proxyAllowedWorkerPorts = slices.Clone(allowedWorkerPorts)
+	s.proxyAllowedDirectDomains = slices.Clone(allowedDirectDomains)
 }
 
 func (s *RegistryService) configureSessionProxy(
@@ -83,7 +84,7 @@ func (s *RegistryService) configureSessionProxy(
 		return fmt.Errorf("derive proxy route token key: %w", err)
 	}
 	session.proxyEndpoint = endpoint
-	session.routeTokenKey = append([]byte(nil), key...)
+	session.routeTokenKey = slices.Clone(key)
 	return nil
 }
 
@@ -104,25 +105,10 @@ func normalizeAllowedProxyEndpoint(raw string, allowedCIDRs []netip.Prefix, allo
 	if err != nil || port < 1 || port > 65535 {
 		return "", errors.New("proxy endpoint port must be between 1 and 65535")
 	}
-	portAllowed := false
-	for _, allowedPort := range allowedPorts {
-		if int(allowedPort) == port {
-			portAllowed = true
-			break
-		}
-	}
-	if !portAllowed {
+	if !slices.Contains(allowedPorts, uint16(port)) {
 		return "", errors.New("proxy endpoint port is outside the allowed worker ports")
 	}
-
-	allowed := false
-	for _, prefix := range allowedCIDRs {
-		if prefix.Contains(address) {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
+	if !slices.ContainsFunc(allowedCIDRs, func(prefix netip.Prefix) bool { return prefix.Contains(address) }) {
 		return "", errors.New("proxy endpoint is outside allowed worker CIDRs")
 	}
 	return net.JoinHostPort(address.String(), strconv.Itoa(port)), nil
@@ -259,14 +245,10 @@ func validateDirectProxyURL(raw string, allowedDomains []string) (*url.URL, erro
 		return nil, errors.New("direct proxy URL must not contain a path")
 	}
 	hostname := strings.ToLower(parsed.Hostname())
-	allowed := false
-	for _, domain := range allowedDomains {
+	allowed := slices.ContainsFunc(allowedDomains, func(domain string) bool {
 		domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
-		if domain != "" && strings.HasSuffix(hostname, "."+domain) {
-			allowed = true
-			break
-		}
-	}
+		return domain != "" && strings.HasSuffix(hostname, "."+domain)
+	})
 	if !allowed {
 		return nil, errors.New("direct proxy URL is outside allowed domains")
 	}

@@ -22,9 +22,7 @@ const (
 	maxAccountUsernameRunes         = 64
 	initialAdminAPIKeyName          = "initial-admin"
 
-	requestAccountIDGinKey        = "request_account_id"
-	requestAccountUsernameGinKey  = "request_account_username"
-	requestAccountIsAdminGinKey   = "request_account_is_admin"
+	requestAccountGinKey          = "request_account"
 	requestAuthMethodGinKey       = "request_auth_method"
 	requestAuthMethodCookie       = "cookie"
 	requestAuthMethodAPIKey       = "api_key"
@@ -41,7 +39,6 @@ var (
 	errAccountCurrentPasswordInvalid  = errors.New("invalid current password")
 	errAccountRegistrationDisabled    = errors.New("registration is disabled")
 	errAccountRegistrationConflict    = errors.New("username already exists")
-	errAccountInvalidCredentialRecord = errors.New("invalid account credential record")
 	errAccountNotFound                = errors.New("account not found")
 	errAccountDeleteSelfForbidden     = errors.New("cannot delete current account")
 	errAccountDeleteAdminForbidden    = errors.New("cannot delete admin account")
@@ -78,34 +75,19 @@ type accountSessionState struct {
 
 type accountContextKey struct{}
 
-type consoleAccountContext struct {
-	AccountID string
-	Username  string
-	IsAdmin   bool
-}
-
 type ConsoleAuth struct {
 	queries              *sqlc.Queries
 	db                   *persistence.DB
 	dashboardJITVerifier *jitTokenVerifier
 	registrationEnabled  bool
-	proxyRouteRevoker    proxyRouteOwnerRevoker
+	proxyRouteRevoker    *ProxyRouteHandler
 
 	sessionMu sync.Mutex
 	sessions  map[string]accountSessionState
 	nowFn     func() time.Time
 }
 
-type proxyRouteOwnerRevoker interface {
-	RevokeOwnerRoutes(ownerID string) int
-}
-
 type loginRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
-}
-
-type registerAccountRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 }
@@ -188,7 +170,7 @@ func (a *ConsoleAuth) SetPersistenceDB(db *persistence.DB) {
 	a.db = db
 }
 
-func (a *ConsoleAuth) SetProxyRouteRevoker(revoker proxyRouteOwnerRevoker) {
+func (a *ConsoleAuth) SetProxyRouteRevoker(revoker *ProxyRouteHandler) {
 	if a == nil {
 		return
 	}

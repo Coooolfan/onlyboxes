@@ -22,7 +22,6 @@ hash_key = ""
 
 # Worker session policy.
 offline_ttl_sec = 15
-replay_window_sec = 60
 heartbeat_interval_sec = 5
 # REPLACE | REJECT
 worker_connection_conflict_policy = "REPLACE"

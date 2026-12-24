@@ -34,19 +34,6 @@ func (q *Queries) CountAdminAccounts(ctx context.Context) (int64, error) {
 	return count, err
 }
 
-const deleteAccountByID = `-- name: DeleteAccountByID :execrows
-DELETE FROM accounts
-WHERE account_id = ?
-`
-
-func (q *Queries) DeleteAccountByID(ctx context.Context, accountID string) (int64, error) {
-	result, err := q.db.ExecContext(ctx, deleteAccountByID, accountID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
 const deleteNonAdminAccountByID = `-- name: DeleteNonAdminAccountByID :execrows
 DELETE FROM accounts
 WHERE account_id = ?

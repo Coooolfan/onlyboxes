@@ -191,7 +191,7 @@ func TestInitializeAdminAccountCreatesInitialAPIKeyOnFirstRun(t *testing.T) {
 		t.Fatalf("expected masked key distinct from plaintext, got %#v", keys[0])
 	}
 
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	consoleAuth, err := NewConsoleAuth(db.Queries, false)
 	if err != nil {
 		t.Fatalf("new console auth: %v", err)
@@ -313,7 +313,7 @@ func TestInitializeAdminAccountReturnsConflictOnUsernameKeyCollision(t *testing.
 }
 
 func TestConsoleAuthLoginLogoutLifecycle(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	auth := newTestConsoleAuth(t)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 
@@ -353,7 +353,7 @@ func TestConsoleAuthLoginLogoutLifecycle(t *testing.T) {
 }
 
 func TestLegacyConsoleRouteAliases(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	auth := newTestConsoleAuthWithRegistration(t, true)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 
@@ -421,7 +421,7 @@ func TestLegacyConsoleRouteAliases(t *testing.T) {
 }
 
 func TestConsoleAuthSessionEndpoint(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	auth := newTestConsoleAuthWithRegistration(t, true)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
@@ -456,7 +456,7 @@ func TestConsoleAuthSessionEndpoint(t *testing.T) {
 }
 
 func TestConsoleAuthSessionExpires(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	auth := newTestConsoleAuth(t)
 	now := time.Unix(1_700_000_000, 0)
 	auth.nowFn = func() time.Time {
@@ -478,7 +478,7 @@ func TestConsoleAuthSessionExpires(t *testing.T) {
 }
 
 func TestConsoleAuthRegisterAndAdminGuard(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	auth := newTestConsoleAuthWithRegistration(t, true)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	adminCookie := loginSessionCookie(t, router)
@@ -514,7 +514,7 @@ func TestConsoleAuthRegisterAndAdminGuard(t *testing.T) {
 }
 
 func TestConsoleAuthRegisterDuplicateUsernameConflict(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	auth := newTestConsoleAuthWithRegistration(t, true)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	adminCookie := loginSessionCookie(t, router)
@@ -542,7 +542,7 @@ func TestConsoleAuthRegisterDuplicateUsernameConflict(t *testing.T) {
 }
 
 func TestConsoleAuthRegisterDisabled(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	auth := newTestConsoleAuthWithRegistration(t, false)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	adminCookie := loginSessionCookie(t, router)
@@ -558,7 +558,7 @@ func TestConsoleAuthRegisterDisabled(t *testing.T) {
 }
 
 func TestConsoleAuthChangePasswordLifecycle(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	auth := newTestConsoleAuth(t)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	originalCookie := loginSessionCookie(t, router)
@@ -613,7 +613,7 @@ func TestConsoleAuthChangePasswordLifecycle(t *testing.T) {
 }
 
 func TestConsoleAuthChangePasswordValidationAndCurrentPassword(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	auth := newTestConsoleAuth(t)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
@@ -644,7 +644,7 @@ func TestConsoleAuthChangePasswordValidationAndCurrentPassword(t *testing.T) {
 }
 
 func TestConsoleAuthListAccountsAdminOnlyAndPagination(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	auth := newTestConsoleAuthWithRegistration(t, true)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	adminCookie := loginSessionCookie(t, router)
@@ -705,7 +705,7 @@ func TestConsoleAuthDeleteAccountGuardsAndCascade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new registry store: %v", err)
 	}
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)
 	auth, err := NewConsoleAuth(db.Queries, true)
 	if err != nil {
 		t.Fatalf("new console auth: %v", err)

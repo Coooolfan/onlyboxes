@@ -3,6 +3,7 @@ package grpcserver
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -148,7 +149,7 @@ func newFakeRouteStore(t testing.TB) *fakeTerminalSessionRouteStore {
 
 func TestCommitConfirmedRouteFailsOnStoreError(t *testing.T) {
 	store := newFakeRouteStore(t)
-	svc := NewRegistryService(store.inner, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store.inner, nil, 5, 15)
 	svc.terminalRouteStore = store
 	base := time.Unix(1_700_700_000, 0)
 	svc.nowFn = func() time.Time { return base }
@@ -189,7 +190,7 @@ func TestCommitConfirmedRouteFailsOnStoreError(t *testing.T) {
 
 func TestRecoveryReportFailsOnStoreError(t *testing.T) {
 	store := newFakeRouteStore(t)
-	svc := NewRegistryService(store.inner, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store.inner, nil, 5, 15)
 	svc.terminalRouteStore = store
 	base := time.Unix(1_700_710_000, 0)
 	svc.nowFn = func() time.Time { return base }
@@ -223,7 +224,7 @@ func TestRecoveryReportFailsOnStoreError(t *testing.T) {
 // ---- ABA tests ----
 
 func TestLateCommandResultDoesNotConfirmReassignedRoute(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15, time.Minute)
+	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
 	base := time.Unix(1_700_720_000, 0)
 	svc.nowFn = func() time.Time { return base }
 
@@ -259,7 +260,7 @@ func TestLateCommandResultDoesNotConfirmReassignedRoute(t *testing.T) {
 }
 
 func TestStaleReservationClearDoesNotDeleteConfirmedRoute(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15, time.Minute)
+	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
 	base := time.Unix(1_700_730_000, 0)
 	svc.nowFn = func() time.Time { return base }
 
@@ -295,7 +296,7 @@ func TestStaleReservationClearDoesNotDeleteConfirmedRoute(t *testing.T) {
 }
 
 func TestLateRecoveryReportDoesNotDeleteReassignedRoute(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15, time.Minute)
+	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
 	base := time.Unix(1_700_740_000, 0)
 	svc.nowFn = func() time.Time { return base }
 
@@ -328,7 +329,7 @@ func TestLateRecoveryReportDoesNotDeleteReassignedRoute(t *testing.T) {
 }
 
 func TestSessionNotFoundDeletesOnlyMatchingNode(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15, time.Minute)
+	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
 	base := time.Unix(1_700_750_000, 0)
 	svc.nowFn = func() time.Time { return base }
 
@@ -366,7 +367,7 @@ func TestRestoreTerminalSessionRoutesLoadsActiveRoutes(t *testing.T) {
 	lease := base.Add(30 * time.Minute).UnixMilli()
 
 	// First service: persist a confirmed route.
-	svc1 := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc1 := NewRegistryService(store, nil, 5, 15)
 	svc1.nowFn = func() time.Time { return base }
 	ctx := context.Background()
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
@@ -381,7 +382,7 @@ func TestRestoreTerminalSessionRoutesLoadsActiveRoutes(t *testing.T) {
 	}
 
 	// Second service: simulate restart.
-	svc2 := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc2 := NewRegistryService(store, nil, 5, 15)
 	svc2.nowFn = func() time.Time { return base.Add(time.Second) }
 	if err := svc2.RestoreTerminalSessionRoutes(ctx, base.Add(time.Second)); err != nil {
 		t.Fatalf("restore routes: %v", err)
@@ -427,7 +428,7 @@ func TestRestoreTerminalSessionRoutesDeletesExpiredRoutes(t *testing.T) {
 		t.Fatalf("persist expired route: %v", err)
 	}
 
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return base }
 	if err := svc.RestoreTerminalSessionRoutes(ctx, base); err != nil {
 		t.Fatalf("restore routes: %v", err)
@@ -453,7 +454,7 @@ func TestRestoreTerminalSessionRoutesDeletesExpiredRoutes(t *testing.T) {
 }
 
 func TestRestoreTerminalSessionRoutesRejectsAlreadyInitialized(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15, time.Minute)
+	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
 	base := time.Unix(1_700_820_000, 0)
 	svc.nowFn = func() time.Time { return base }
 
@@ -486,7 +487,7 @@ func TestConsoleRestartRecoveryRoundTrip(t *testing.T) {
 	}
 
 	// Second service: restart and restore.
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	restartTime := base.Add(5 * time.Second)
 	svc.nowFn = func() time.Time { return restartTime }
 	if err := svc.RestoreTerminalSessionRoutes(ctx, restartTime); err != nil {
@@ -558,7 +559,7 @@ func TestConsoleRestartExpiredLeaseNotOfferedForRecovery(t *testing.T) {
 
 	// Restart after the lease has expired.
 	restartTime := base.Add(2 * time.Minute)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return restartTime }
 	if err := svc.RestoreTerminalSessionRoutes(ctx, restartTime); err != nil {
 		t.Fatalf("restore routes: %v", err)
@@ -588,7 +589,7 @@ func TestDeleteProvisionedWorkerRemovesPersistedRoutes(t *testing.T) {
 		t.Fatalf("persist route: %v", err)
 	}
 
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return base }
 
 	// Manually bind the route in memory so deleteTerminalSessionRoutesByNode has something to remove.
@@ -625,7 +626,7 @@ func TestDeleteProvisionedWorkerRemovesPersistedRoutes(t *testing.T) {
 
 func TestPruneExpiredTerminalSessionRoutesDeletesFromPersistence(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	revoker := &recordingProxyRouteSessionRevoker{}
 	svc.SetProxyRouteSessionRevoker(revoker)
 	base := time.Unix(1_700_860_000, 0)
@@ -674,7 +675,7 @@ func TestPruneExpiredTerminalSessionRoutesDeletesFromPersistence(t *testing.T) {
 
 func TestListTerminalSessionsScopesByOwnerAndSkipsProvisional(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	base := time.Unix(1_700_900_000, 0)
 	svc.nowFn = func() time.Time { return base }
 	ctx := context.Background()
@@ -738,7 +739,7 @@ func TestListTerminalSessionsScopesByOwnerAndSkipsProvisional(t *testing.T) {
 
 func TestTerminalSessionManagementHidesRouteUntilLeaseIsConfirmed(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	base := time.Unix(1_700_905_000, 0)
 	scopedSessionID := "obx:owner-a:session-canceled"
 
@@ -779,7 +780,7 @@ func TestTerminalSessionManagementHidesRouteUntilLeaseIsConfirmed(t *testing.T) 
 
 func TestGetAndDeleteTerminalSessionOwnerIsolation(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	revoker := &recordingProxyRouteSessionRevoker{}
 	svc.SetProxyRouteSessionRevoker(revoker)
 	base := time.Unix(1_700_910_000, 0)
@@ -836,7 +837,7 @@ func TestGetAndDeleteTerminalSessionOwnerIsolation(t *testing.T) {
 
 func TestListTerminalSessionsOmitsExpiredRoutes(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	base := time.Unix(1_700_920_000, 0)
 	svc.nowFn = func() time.Time { return base }
 	ctx := context.Background()
@@ -865,4 +866,91 @@ func TestListTerminalSessionsOmitsExpiredRoutes(t *testing.T) {
 	if len(routes) != 0 {
 		t.Fatalf("expired session must be deleted from store, got %#v", routes)
 	}
+}
+
+func (s *RegistryService) bindTerminalSessionRoute(sessionID string, nodeID string, now time.Time) {
+	if s == nil {
+		return
+	}
+	normalizedSessionID := strings.TrimSpace(sessionID)
+	normalizedNodeID := strings.TrimSpace(nodeID)
+	if normalizedSessionID == "" || normalizedNodeID == "" {
+		return
+	}
+	nowUnixMs := routeNowUnixMs(now)
+	s.terminalRoutesMu.Lock()
+	defer s.terminalRoutesMu.Unlock()
+	existing, exists := s.terminalSessionToNode[normalizedSessionID]
+	if exists && existing.NodeID != normalizedNodeID {
+		if previousIndex := s.terminalNodeToSessionIDIndex[existing.NodeID]; previousIndex != nil {
+			delete(previousIndex, normalizedSessionID)
+			if len(previousIndex) == 0 {
+				delete(s.terminalNodeToSessionIDIndex, existing.NodeID)
+			}
+		}
+	}
+	createdAtUnixMs := nowUnixMs
+	if exists && existing.CreatedAtUnixMs > 0 {
+		createdAtUnixMs = existing.CreatedAtUnixMs
+	}
+	s.terminalSessionToNode[normalizedSessionID] = terminalSessionRoute{
+		NodeID:          normalizedNodeID,
+		LastUsedUnixMs:  nowUnixMs,
+		CreatedAtUnixMs: createdAtUnixMs,
+		RecoveryState:   terminalSessionRecoveryReady,
+	}
+	index := s.terminalNodeToSessionIDIndex[normalizedNodeID]
+	if index == nil {
+		index = make(map[string]struct{})
+		s.terminalNodeToSessionIDIndex[normalizedNodeID] = index
+	}
+	index[normalizedSessionID] = struct{}{}
+}
+
+func (s *RegistryService) touchTerminalSessionRoute(sessionID string, now time.Time) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	normalizedSessionID := strings.TrimSpace(sessionID)
+	if normalizedSessionID == "" {
+		return "", false
+	}
+	s.terminalRoutesMu.Lock()
+	defer s.terminalRoutesMu.Unlock()
+	route, ok := s.terminalSessionToNode[normalizedSessionID]
+	if !ok || strings.TrimSpace(route.NodeID) == "" {
+		return "", false
+	}
+	route.LastUsedUnixMs = routeNowUnixMs(now)
+	s.terminalSessionToNode[normalizedSessionID] = route
+	return route.NodeID, true
+}
+
+func (s *RegistryService) updateTerminalSessionRouteLease(sessionID string, expectedNodeID string, leaseExpiresUnixMs int64, now time.Time) bool {
+	if s == nil || leaseExpiresUnixMs <= 0 {
+		return false
+	}
+	normalizedSessionID := strings.TrimSpace(sessionID)
+	normalizedNodeID := strings.TrimSpace(expectedNodeID)
+	if normalizedSessionID == "" || normalizedNodeID == "" {
+		return false
+	}
+	s.terminalRoutesMu.Lock()
+	defer s.terminalRoutesMu.Unlock()
+	route, ok := s.terminalSessionToNode[normalizedSessionID]
+	if !ok || route.NodeID != normalizedNodeID || route.ReservationID != 0 {
+		return false
+	}
+	if route.LeaseExpiresUnixMs < leaseExpiresUnixMs {
+		route.LeaseExpiresUnixMs = leaseExpiresUnixMs
+	}
+	route.LastUsedUnixMs = routeNowUnixMs(now)
+	route.RecoveryState = terminalSessionRecoveryReady
+	s.terminalSessionToNode[normalizedSessionID] = route
+	return true
+}
+
+func (s *RegistryService) beginTerminalSessionRecovery(nodeID string, now time.Time) []*registryv1.TerminalSessionRecoveryCandidate {
+	candidates, _ := s.beginTerminalSessionRecoveryWithError(nodeID, now)
+	return candidates
 }

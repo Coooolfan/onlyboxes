@@ -38,7 +38,7 @@ func TestActiveSessionTerminalCapacityPresence(t *testing.T) {
 func TestConnectInitializesAndHeartbeatUpdatesTerminalCapacity(t *testing.T) {
 	store := registrytest.NewStore(t)
 	now := time.Unix(1_700_200_100, 0)
-	svc := NewRegistryService(store, map[string]string{"node-1": "secret-1"}, 5, 15, time.Minute)
+	svc := NewRegistryService(store, map[string]string{"node-1": "secret-1"}, 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	client, cleanup := newBufClient(t, svc)
 	defer cleanup()
@@ -95,7 +95,6 @@ func TestReconnectReplacesTerminalCapacityBeforeFirstHeartbeat(t *testing.T) {
 		map[string]string{"node-1": "secret-1"},
 		5,
 		15,
-		time.Minute,
 	)
 	svc.nowFn = func() time.Time { return now }
 	client, cleanup := newBufClient(t, svc)
@@ -169,7 +168,7 @@ func TestValidateHelloRejectsNegativeTerminalCapacity(t *testing.T) {
 func TestHandleHeartbeatRejectsNegativeActiveSessionCount(t *testing.T) {
 	store := registrytest.NewStore(t)
 	now := time.Unix(1_700_200_200, 0)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	hello := &registryv1.ConnectHello{
 		NodeId: "node-1",
@@ -208,7 +207,7 @@ func TestLegacyHeartbeatUpdatesActiveCountWithoutClaimingCapacityKnown(t *testin
 
 func TestInflightStatsExposeTerminalCapacityPresence(t *testing.T) {
 	now := time.Unix(1_700_200_350, 0)
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15, time.Minute)
+	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
 	addTerminalCapacityTestWorker(t, svc, "known", now, terminalCapacity(4, 3))
 	addTerminalCapacityTestWorker(t, svc, "legacy", now, nil)
 
@@ -240,7 +239,7 @@ func TestResolveWorkerSysHelloDropsTerminalCapacity(t *testing.T) {
 	}, now, 15*time.Second); seeded != 1 {
 		t.Fatalf("expected one seeded worker, got %d", seeded)
 	}
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 
 	resolved, err := svc.resolveHelloByWorkerType(&registryv1.ConnectHello{
 		NodeId: "node-sys",

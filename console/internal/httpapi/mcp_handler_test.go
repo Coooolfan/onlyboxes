@@ -642,7 +642,7 @@ func TestMCPToolsList_NameOverride_HiddenStillFiltered(t *testing.T) {
 		"echo": {Name: &custom},
 	}
 	hidden := map[string]bool{"echo": true}
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, &fakeMCPDispatcher{}, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, &fakeMCPDispatcher{}, nil, nil)
 	router, err := NewRouter(handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil, hidden, overrides)
 	if err != nil {
 		t.Fatalf("new router: %v", err)
@@ -1942,7 +1942,7 @@ func TestMCPPostRequiresToken(t *testing.T) {
 func newMCPTestRouter(t *testing.T, dispatcher CommandDispatcher) http.Handler {
 	t.Helper()
 
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, dispatcher, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, dispatcher, nil, nil)
 	return mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 }
 
@@ -1969,7 +1969,7 @@ func newMCPTestRouterWithObjectStoreAndTTLs(
 ) http.Handler {
 	t.Helper()
 
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, dispatcher, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, dispatcher, nil, nil)
 	handler.SetExportStore(store, exportPrefix, uploadTTL, downloadTTL, returnSchema)
 	return mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 }
@@ -1977,7 +1977,7 @@ func newMCPTestRouterWithObjectStoreAndTTLs(
 func newMCPTestRouterWithHiddenTools(t *testing.T, dispatcher CommandDispatcher, hiddenTools map[string]bool) http.Handler {
 	t.Helper()
 
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, dispatcher, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, dispatcher, nil, nil)
 	return mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil, hiddenTools)
 }
 
@@ -1994,7 +1994,7 @@ func newMCPTestRouterWithOverrides(t *testing.T, dispatcher CommandDispatcher, o
 		t.Cleanup(func() { slog.SetDefault(prev) })
 	}
 
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, dispatcher, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, dispatcher, nil, nil)
 	router, err := NewRouter(handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil, nil, overrides)
 	if err != nil {
 		t.Fatalf("new router: %v", err)

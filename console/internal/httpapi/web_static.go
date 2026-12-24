@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -47,16 +46,6 @@ func registerWebRoutes(router *gin.Engine, webFS fs.FS) {
 	router.HEAD("/static/*filepath", gin.WrapH(fileServer))
 
 	router.NoRoute(func(c *gin.Context) {
-		method := c.Request.Method
-		if method != http.MethodGet && method != http.MethodHead {
-			c.Status(http.StatusNotFound)
-			return
-		}
-		path := c.Request.URL.Path
-		if strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/mcp/") {
-			c.Status(http.StatusNotFound)
-			return
-		}
 		c.Status(http.StatusNotFound)
 	})
 }

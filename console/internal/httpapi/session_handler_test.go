@@ -15,7 +15,7 @@ import (
 )
 
 func TestListSessionsRequiresDashboardAuth(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	unauth := httptest.NewRequest(http.MethodGet, "/api/v1/sessions", nil)
@@ -43,8 +43,8 @@ func TestListSessionsRequiresDashboardAuth(t *testing.T) {
 
 func TestListSessionsEmpty(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15, time.Minute)
-	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc, "")
+	svc := grpcserver.NewRegistryService(store, nil, 5, 15)
+	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc)
 	handler.SetRegistryService(svc)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
@@ -91,11 +91,11 @@ func TestAdminSessionHTTPListsAllAndRequiresAccountIDForItem(t *testing.T) {
 		t.Fatalf("persist other route: %v", err)
 	}
 
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := grpcserver.NewRegistryService(store, nil, 5, 15)
 	if err := svc.RestoreTerminalSessionRoutes(ctx, now); err != nil {
 		t.Fatalf("restore routes: %v", err)
 	}
-	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc, "")
+	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc)
 	handler.SetRegistryService(svc)
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
@@ -189,13 +189,13 @@ func TestMemberSessionHTTPIsAccountScoped(t *testing.T) {
 		t.Fatalf("persist other route: %v", err)
 	}
 
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := grpcserver.NewRegistryService(store, nil, 5, 15)
 	if err := svc.RestoreTerminalSessionRoutes(ctx, now); err != nil {
 		t.Fatalf("restore routes: %v", err)
 	}
 	consoleAuth := newTestConsoleAuth(t)
 	seedTestAccount(t, consoleAuth.queries, "acc-member-1", "member-test", "member-password", false)
-	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc, "")
+	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc)
 	handler.SetRegistryService(svc)
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, consoleAuth, newTestMCPAuth(t), nil)
@@ -273,11 +273,11 @@ func TestListSessionsPagination(t *testing.T) {
 			t.Fatalf("persist %s: %v", sessionID, err)
 		}
 	}
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := grpcserver.NewRegistryService(store, nil, 5, 15)
 	if err := svc.RestoreTerminalSessionRoutes(ctx, now); err != nil {
 		t.Fatalf("restore routes: %v", err)
 	}
-	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc, "")
+	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc)
 	handler.SetRegistryService(svc)
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
@@ -304,8 +304,8 @@ func TestListSessionsPagination(t *testing.T) {
 
 func TestSessionHTTPRejectsInvalidPage(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15, time.Minute)
-	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc, "")
+	svc := grpcserver.NewRegistryService(store, nil, 5, 15)
+	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc)
 	handler.SetRegistryService(svc)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)

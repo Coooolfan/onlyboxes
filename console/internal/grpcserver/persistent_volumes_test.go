@@ -21,7 +21,7 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	hello := &registryv1.ConnectHello{
 		NodeId: "volume-node", SupportsManagedVolumes: true,
@@ -164,7 +164,7 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	if err := <-mountDone; err == nil {
 		t.Fatal("a lost worker result succeeded")
 	}
-	restarted := NewRegistryService(store, nil, 5, 15, time.Minute)
+	restarted := NewRegistryService(store, nil, 5, 15)
 	if err := restarted.DeleteVolume(ctx, "alice", "project"); !errors.Is(err, ErrVolumeInUse) {
 		t.Fatalf("delete after lost mount result and restart = %v", err)
 	}
@@ -193,7 +193,7 @@ func TestVolumeCheckAfterWorkerRetirement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	worker := addVolumeWorker(t, svc, "replacement", true)
 	q := store.Persistence().Queries
@@ -268,7 +268,7 @@ func TestVolumeCreateRetriesOnAnotherWorkerOnlyBeforeNBDMount(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	available := addVolumeWorker(t, svc, "a-available", true)
 	original := addVolumeWorker(t, svc, "z-original", true)
@@ -320,7 +320,7 @@ func TestVolumeOperationsPauseWhenAssignedWorkerIsRemoved(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			ctx := context.Background()
 			store := registrytest.NewStore(t)
-			svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+			svc := NewRegistryService(store, nil, 5, 15)
 			svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 			addVolumeWorker(t, svc, "original", false)
 			addVolumeWorker(t, svc, "replacement", true)
@@ -384,7 +384,7 @@ func TestVolumeOperationsPauseWhenAssignedWorkerIsRemoved(t *testing.T) {
 
 func TestConnectSendsPersistentVolumeConfigOnlyToAuthenticatedSupportedWorker(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, map[string]string{"worker": "worker-secret"}, 5, 15, time.Minute)
+	svc := NewRegistryService(store, map[string]string{"worker": "worker-secret"}, 5, 15)
 	settings := &registryv1.PersistentVolumeConfig{
 		Endpoint: "http://storage.example/", Bucket: "volumes", AccessKeyId: "volume-test",
 		SecretAccessKey: "volume-test-secret", Size: "64M", Prefix: "sandbox/prod",
@@ -442,7 +442,7 @@ func TestVolumeMountChecksPreviousWriter(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			store := registrytest.NewStore(t)
-			svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+			svc := NewRegistryService(store, nil, 5, 15)
 			svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 			old := addVolumeWorker(t, svc, "old", true)
 			hello, _ := svc.configureWorkerVolumes(&registryv1.ConnectHello{NodeId: "new", SupportsManagedVolumes: true, Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec, MaxInflight: 1}}})

@@ -47,12 +47,9 @@ func handleMCPExportFileTool(
 		return nil, mcpExportFileToolOutput{}, invalidParamsError("file_path is required")
 	}
 
-	timeoutMS := defaultMCPTaskTimeoutMS
-	if input.TimeoutMS != nil {
-		timeoutMS = *input.TimeoutMS
-	}
-	if timeoutMS < minMCPTaskTimeoutMS || timeoutMS > maxMCPTaskTimeoutMS {
-		return nil, mcpExportFileToolOutput{}, invalidParamsError("timeout_ms must be between 1 and 600000")
+	timeout, errMsg := parseTimeoutMS(input.TimeoutMS, defaultMCPTaskTimeoutMS, minMCPTaskTimeoutMS, maxMCPTaskTimeoutMS)
+	if errMsg != "" {
+		return nil, mcpExportFileToolOutput{}, invalidParamsError(errMsg)
 	}
 	if dispatcher == nil {
 		return nil, mcpExportFileToolOutput{}, errors.New("task dispatcher is unavailable")
@@ -69,7 +66,6 @@ func handleMCPExportFileTool(
 		return nil, mcpExportFileToolOutput{}, errors.New("failed to generate upload URL")
 	}
 
-	timeout := time.Duration(timeoutMS) * time.Millisecond
 	resourceCapability := terminalResourceCapabilityName
 	if isComputerUseSessionID(sessionID, computerUseSessionIDPrefix) {
 		resourceCapability = readImageCapabilityName

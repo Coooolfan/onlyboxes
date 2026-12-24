@@ -35,19 +35,11 @@ const (
 	terminalTaskTimeoutCode            = "timeout"
 )
 
-type EchoDispatcher interface {
+type CommandDispatcher interface {
 	DispatchEcho(ctx context.Context, message string, timeout time.Duration) (string, error)
-}
-
-type TaskDispatcher interface {
 	SubmitTask(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error)
 	GetTask(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool)
 	CancelTask(taskID string, ownerID string) (grpcserver.TaskSnapshot, error)
-}
-
-type CommandDispatcher interface {
-	EchoDispatcher
-	TaskDispatcher
 }
 
 type echoCommandRequest struct {
@@ -127,24 +119,17 @@ func (h *WorkerHandler) EchoCommand(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
-
-	message := req.Message
-	if strings.TrimSpace(message) == "" {
+	if strings.TrimSpace(req.Message) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "message is required"})
 		return
 	}
-
-	timeoutMS := defaultEchoTimeoutMS
-	if req.TimeoutMS != nil {
-		timeoutMS = *req.TimeoutMS
-	}
-	if timeoutMS < minEchoTimeoutMS || timeoutMS > maxEchoTimeoutMS {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "timeout_ms must be between 1 and 60000"})
+	timeout, errMsg := parseTimeoutMS(req.TimeoutMS, defaultEchoTimeoutMS, minEchoTimeoutMS, maxEchoTimeoutMS)
+	if errMsg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
 	}
 
-	timeout := time.Duration(timeoutMS) * time.Millisecond
-	result, err := h.dispatcher.DispatchEcho(c.Request.Context(), message, timeout)
+	result, err := h.dispatcher.DispatchEcho(c.Request.Context(), req.Message, timeout)
 	if err != nil {
 		var commandErr *grpcserver.CommandExecutionError
 		switch {
@@ -152,21 +137,71 @@ func (h *WorkerHandler) EchoCommand(c *gin.Context) {
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": "no online worker capacity for requested capability"})
 		case errors.Is(err, grpcserver.ErrNoEchoWorker):
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "no online worker supports echo"})
-		case errors.Is(err, grpcserver.ErrEchoTimeout):
+		case errors.Is(err, grpcserver.ErrEchoTimeout), errors.Is(err, context.DeadlineExceeded):
 			c.JSON(http.StatusGatewayTimeout, gin.H{"error": "echo command timed out"})
 		case errors.As(err, &commandErr):
 			c.JSON(http.StatusBadGateway, gin.H{"error": commandErr.Error()})
-		case errors.Is(err, context.DeadlineExceeded):
-			c.JSON(http.StatusGatewayTimeout, gin.H{"error": "echo command timed out"})
 		default:
 			c.JSON(http.StatusBadGateway, gin.H{"error": "failed to execute echo command"})
 		}
 		return
 	}
 
-	c.JSON(http.StatusOK, echoCommandResponse{
-		Message: result,
+	c.JSON(http.StatusOK, echoCommandResponse{Message: result})
+}
+
+func execSyncCommand[Res any](
+	h *WorkerHandler,
+	c *gin.Context,
+	ownerID string,
+	capability string,
+	payload any,
+	timeout time.Duration,
+	requestID string,
+	defaultFailMsg string,
+	includeTerminalCodes bool,
+) {
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode " + capability + " payload"})
+		return
+	}
+	taskResult, err := h.dispatcher.SubmitTask(c.Request.Context(), grpcserver.SubmitTaskRequest{
+		Capability: capability,
+		InputJSON:  payloadJSON,
+		Mode:       grpcserver.TaskModeSync,
+		Timeout:    timeout,
+		RequestID:  strings.TrimSpace(requestID),
+		OwnerID:    ownerID,
 	})
+	if err != nil {
+		h.writeTaskSubmitError(c, err)
+		return
+	}
+	if !taskResult.Completed {
+		c.JSON(http.StatusGatewayTimeout, gin.H{"error": "task timed out"})
+		return
+	}
+
+	task := taskResult.Task
+	switch task.Status {
+	case grpcserver.TaskStatusSucceeded:
+		var response Res
+		if err := json.Unmarshal(task.ResultJSON, &response); err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": "invalid " + capability + " result payload"})
+			return
+		}
+		c.JSON(http.StatusOK, response)
+	case grpcserver.TaskStatusTimeout:
+		c.JSON(http.StatusGatewayTimeout, gin.H{"error": "task timed out"})
+	case grpcserver.TaskStatusCanceled:
+		c.JSON(http.StatusConflict, gin.H{"error": "task canceled"})
+	case grpcserver.TaskStatusFailed:
+		statusCode, message := mapSyncCommandFailure(task, defaultFailMsg, includeTerminalCodes)
+		c.JSON(statusCode, gin.H{"error": message})
+	default:
+		c.JSON(http.StatusBadGateway, gin.H{"error": "unexpected task status"})
+	}
 }
 
 func (h *WorkerHandler) TerminalCommand(c *gin.Context) {
@@ -188,59 +223,14 @@ func (h *WorkerHandler) TerminalCommand(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "command is required"})
 		return
 	}
-
-	timeoutMS := defaultTerminalTimeoutMS
-	if req.TimeoutMS != nil {
-		timeoutMS = *req.TimeoutMS
-	}
-	if timeoutMS < minTerminalTimeoutMS || timeoutMS > maxTerminalTimeoutMS {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "timeout_ms must be between 1 and 600000"})
+	timeout, errMsg := parseTimeoutMS(req.TimeoutMS, defaultTerminalTimeoutMS, minTerminalTimeoutMS, maxTerminalTimeoutMS)
+	if errMsg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
 	}
 
 	req.SessionID = strings.TrimSpace(req.SessionID)
-	payloadJSON, err := json.Marshal(req.TerminalExecPayload)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode terminal payload"})
-		return
-	}
-
-	taskResult, err := h.dispatcher.SubmitTask(c.Request.Context(), grpcserver.SubmitTaskRequest{
-		Capability: terminalExecCapability,
-		InputJSON:  payloadJSON,
-		Mode:       grpcserver.TaskModeSync,
-		Timeout:    time.Duration(timeoutMS) * time.Millisecond,
-		RequestID:  strings.TrimSpace(req.RequestID),
-		OwnerID:    ownerID,
-	})
-	if err != nil {
-		h.writeTaskSubmitError(c, err)
-		return
-	}
-	if !taskResult.Completed {
-		c.JSON(http.StatusGatewayTimeout, gin.H{"error": "task timed out"})
-		return
-	}
-
-	task := taskResult.Task
-	switch task.Status {
-	case grpcserver.TaskStatusSucceeded:
-		response := terminalCommandResponse{}
-		if err := json.Unmarshal(task.ResultJSON, &response); err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "invalid terminalExec result payload"})
-			return
-		}
-		c.JSON(http.StatusOK, response)
-	case grpcserver.TaskStatusTimeout:
-		c.JSON(http.StatusGatewayTimeout, gin.H{"error": "task timed out"})
-	case grpcserver.TaskStatusCanceled:
-		c.JSON(http.StatusConflict, gin.H{"error": "task canceled"})
-	case grpcserver.TaskStatusFailed:
-		statusCode, message := mapTerminalTaskFailure(task)
-		c.JSON(statusCode, gin.H{"error": message})
-	default:
-		c.JSON(http.StatusBadGateway, gin.H{"error": "unexpected task status"})
-	}
+	execSyncCommand[terminalCommandResponse](h, c, ownerID, terminalExecCapability, req.TerminalExecPayload, timeout, req.RequestID, "terminal command failed", true)
 }
 
 func (h *WorkerHandler) ComputerUseCommand(c *gin.Context) {
@@ -260,120 +250,52 @@ func (h *WorkerHandler) ComputerUseCommand(c *gin.Context) {
 	}
 	workerID := ""
 	if len(req.WorkerID) != 0 {
-		if err := json.Unmarshal(req.WorkerID, &workerID); err != nil {
+		if err := json.Unmarshal(req.WorkerID, &workerID); err != nil || strings.TrimSpace(workerID) == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "worker_id is invalid"})
 			return
 		}
 		workerID = strings.TrimSpace(workerID)
-		if workerID == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "worker_id is invalid"})
-			return
-		}
 		if strings.TrimSpace(req.Command) == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "command is required"})
 			return
 		}
 	}
-
-	timeoutMS := defaultComputerUseTimeoutMS
-	if req.TimeoutMS != nil {
-		timeoutMS = *req.TimeoutMS
-	}
-	if timeoutMS < minComputerUseTimeoutMS || timeoutMS > maxComputerUseTimeoutMS {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "timeout_ms must be between 1 and 600000"})
+	timeout, errMsg := parseTimeoutMS(req.TimeoutMS, defaultComputerUseTimeoutMS, minComputerUseTimeoutMS, maxComputerUseTimeoutMS)
+	if errMsg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
 	}
 
-	payloadJSON, err := json.Marshal(computerUsePayload{Command: req.Command, WorkerID: workerID})
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode computerUse payload"})
-		return
+	execSyncCommand[computerUseCommandResponse](h, c, ownerID, computerUseCapability, computerUsePayload{Command: req.Command, WorkerID: workerID}, timeout, req.RequestID, "computerUse command failed", false)
+}
+
+func mapSyncCommandFailure(task grpcserver.TaskSnapshot, defaultMessage string, includeTerminalCodes bool) (int, string) {
+	code := strings.TrimSpace(task.ErrorCode)
+	message := strings.TrimSpace(task.ErrorMessage)
+	if message == "" {
+		message = defaultMessage
 	}
 
-	taskResult, err := h.dispatcher.SubmitTask(c.Request.Context(), grpcserver.SubmitTaskRequest{
-		Capability: computerUseCapability,
-		InputJSON:  payloadJSON,
-		Mode:       grpcserver.TaskModeSync,
-		Timeout:    time.Duration(timeoutMS) * time.Millisecond,
-		RequestID:  strings.TrimSpace(req.RequestID),
-		OwnerID:    ownerID,
-	})
-	if err != nil {
-		h.writeTaskSubmitError(c, err)
-		return
-	}
-	if !taskResult.Completed {
-		c.JSON(http.StatusGatewayTimeout, gin.H{"error": "task timed out"})
-		return
-	}
-
-	task := taskResult.Task
-	switch task.Status {
-	case grpcserver.TaskStatusSucceeded:
-		response := computerUseCommandResponse{}
-		if err := json.Unmarshal(task.ResultJSON, &response); err != nil {
-			c.JSON(http.StatusBadGateway, gin.H{"error": "invalid computerUse result payload"})
-			return
+	if includeTerminalCodes {
+		if status := volumeErrorStatus(code); status != 0 {
+			return status, message
 		}
-		c.JSON(http.StatusOK, response)
-	case grpcserver.TaskStatusTimeout:
-		c.JSON(http.StatusGatewayTimeout, gin.H{"error": "task timed out"})
-	case grpcserver.TaskStatusCanceled:
-		c.JSON(http.StatusConflict, gin.H{"error": "task canceled"})
-	case grpcserver.TaskStatusFailed:
-		statusCode, message := mapComputerUseTaskFailure(task)
-		c.JSON(statusCode, gin.H{"error": message})
-	default:
-		c.JSON(http.StatusBadGateway, gin.H{"error": "unexpected task status"})
-	}
-}
-
-func mapTerminalTaskFailure(task grpcserver.TaskSnapshot) (int, string) {
-	code := strings.TrimSpace(task.ErrorCode)
-	message := strings.TrimSpace(task.ErrorMessage)
-	if message == "" {
-		message = "terminal command failed"
-	}
-
-	if status := volumeErrorStatus(code); status != 0 {
-		return status, message
+		switch code {
+		case terminalExecSessionNotFoundCode:
+			return http.StatusNotFound, message
+		case terminalExecSessionCapacityCode:
+			return http.StatusTooManyRequests, message
+		case terminalExecSessionUnavailableCode:
+			return http.StatusServiceUnavailable, message
+		}
 	}
 	switch code {
-	case terminalExecSessionNotFoundCode:
-		return http.StatusNotFound, message
 	case terminalExecSessionBusyCode:
 		return http.StatusConflict, message
-	case terminalExecSessionCapacityCode:
-		return http.StatusTooManyRequests, message
-	case terminalExecSessionUnavailableCode:
-		return http.StatusServiceUnavailable, message
 	case terminalTaskNoWorkerCode:
 		return http.StatusServiceUnavailable, "no online worker supports requested capability"
 	case terminalTaskNoCapacityCode:
 		return http.StatusTooManyRequests, "no online worker capacity for requested capability"
-	case terminalExecInvalidPayloadCode:
-		return http.StatusBadRequest, message
-	case terminalTaskTimeoutCode, "deadline_exceeded":
-		return http.StatusGatewayTimeout, message
-	default:
-		return http.StatusBadGateway, message
-	}
-}
-
-func mapComputerUseTaskFailure(task grpcserver.TaskSnapshot) (int, string) {
-	code := strings.TrimSpace(task.ErrorCode)
-	message := strings.TrimSpace(task.ErrorMessage)
-	if message == "" {
-		message = "computerUse command failed"
-	}
-
-	switch code {
-	case terminalTaskNoWorkerCode:
-		return http.StatusServiceUnavailable, "no online worker supports requested capability"
-	case terminalTaskNoCapacityCode:
-		return http.StatusTooManyRequests, "no online worker capacity for requested capability"
-	case terminalExecSessionBusyCode:
-		return http.StatusConflict, message
 	case terminalExecInvalidPayloadCode:
 		return http.StatusBadRequest, message
 	case terminalTaskTimeoutCode, "deadline_exceeded":

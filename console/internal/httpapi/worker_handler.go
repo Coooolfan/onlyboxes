@@ -25,7 +25,6 @@ type WorkerHandler struct {
 	dispatcher                 CommandDispatcher
 	provisioning               WorkerProvisioning
 	inflightStats              InflightStatsProvider
-	consoleGRPCAddr            string
 	exportStore                ExportStore
 	exportPrefix               string
 	exportUploadTTL            time.Duration
@@ -77,7 +76,6 @@ func NewWorkerHandler(
 	dispatcher CommandDispatcher,
 	provisioning WorkerProvisioning,
 	inflightStats InflightStatsProvider,
-	consoleGRPCAddr string,
 ) *WorkerHandler {
 	return &WorkerHandler{
 		store:                      store,
@@ -85,7 +83,6 @@ func NewWorkerHandler(
 		dispatcher:                 dispatcher,
 		provisioning:               provisioning,
 		inflightStats:              inflightStats,
-		consoleGRPCAddr:            strings.TrimSpace(consoleGRPCAddr),
 		nowFn:                      time.Now,
 		computerUseSessionIDPrefix: "CU:",
 	}
@@ -228,24 +225,11 @@ func NewRouter(workerHandler *WorkerHandler, consoleAuth *ConsoleAuth, mcpAuth *
 }
 
 func (h *WorkerHandler) ListWorkers(c *gin.Context) {
-	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
-	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-		return
-	}
+	ownerID, isAdmin := resolveWorkerAccessScope(c)
 
-	page, ok := parsePositiveIntQuery(c, "page", 1)
+	page, pageSize, ok := parsePaginationQuery(c, 20, true)
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page must be a positive integer"})
 		return
-	}
-	pageSize, ok := parsePositiveIntQuery(c, "page_size", 20)
-	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be a positive integer"})
-		return
-	}
-	if pageSize > maxPageSize {
-		pageSize = maxPageSize
 	}
 
 	status := registry.WorkerStatus(c.DefaultQuery("status", string(registry.StatusAll)))
@@ -293,11 +277,7 @@ func (h *WorkerHandler) ListWorkers(c *gin.Context) {
 }
 
 func (h *WorkerHandler) CreateWorker(c *gin.Context) {
-	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
-	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-		return
-	}
+	ownerID, isAdmin := resolveWorkerAccessScope(c)
 	if h.provisioning == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "worker provisioning is unavailable"})
 		return
@@ -336,11 +316,7 @@ func (h *WorkerHandler) CreateWorker(c *gin.Context) {
 }
 
 func (h *WorkerHandler) DeleteWorker(c *gin.Context) {
-	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
-	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-		return
-	}
+	ownerID, isAdmin := resolveWorkerAccessScope(c)
 
 	nodeID := strings.TrimSpace(c.Param("node_id"))
 	if nodeID == "" {
@@ -398,15 +374,38 @@ func parsePositiveIntQuery(c *gin.Context, key string, defaultValue int) (int, b
 	return value, true
 }
 
-func resolveWorkerAccessScope(c *gin.Context) (string, bool, bool) {
-	account, ok := requestSessionAccountFromGin(c)
-	if ok {
-		ownerID := strings.TrimSpace(account.AccountID)
-		if ownerID == "" {
-			return "", false, false
+func parsePaginationQuery(c *gin.Context, defaultPageSize int, clampMax bool) (int, int, bool) {
+	page, ok := parsePositiveIntQuery(c, "page", 1)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "page must be a positive integer"})
+		return 0, 0, false
+	}
+	pageSize, ok := parsePositiveIntQuery(c, "page_size", defaultPageSize)
+	if !ok {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be a positive integer"})
+		return 0, 0, false
+	}
+	if pageSize > maxPageSize {
+		if clampMax {
+			pageSize = maxPageSize
+		} else {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be <= 100"})
+			return 0, 0, false
 		}
-		return ownerID, account.IsAdmin, true
+	}
+	return page, pageSize, true
+}
+
+func pageBounds(total, page, pageSize int) (int, int) {
+	start := min((page-1)*pageSize, total)
+	end := min(start+pageSize, total)
+	return start, end
+}
+
+func resolveWorkerAccessScope(c *gin.Context) (string, bool) {
+	if account, ok := requestSessionAccountFromGin(c); ok {
+		return account.AccountID, account.IsAdmin
 	}
 	// Fallback for deployments/tests without dashboard auth.
-	return "system", true, true
+	return "system", true
 }

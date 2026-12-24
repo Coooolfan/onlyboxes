@@ -60,7 +60,7 @@ func TestSubmitTaskAccepted(t *testing.T) {
 		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
 			return grpcserver.TaskSnapshot{}, nil
 		},
-	}, nil, nil, "")
+	}, nil, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(`{"capability":"echo","input":{"message":"hello"},"mode":"async"}`))
@@ -113,7 +113,7 @@ func TestSubmitTaskAcceptedWithJITToken(t *testing.T) {
 		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
 			return grpcserver.TaskSnapshot{}, nil
 		},
-	}, nil, nil, "")
+	}, nil, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), auth, nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(`{"capability":"echo","input":{"message":"hello"},"mode":"async"}`))
@@ -160,7 +160,7 @@ func TestSubmitTaskCompletedSuccess(t *testing.T) {
 		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
 			return grpcserver.TaskSnapshot{}, nil
 		},
-	}, nil, nil, "")
+	}, nil, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(`{"capability":"echo","input":{"message":"hello"},"mode":"sync"}`))
@@ -189,7 +189,7 @@ func TestSubmitTaskRequiresMCPToken(t *testing.T) {
 		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
 			return grpcserver.TaskSnapshot{}, nil
 		},
-	}, nil, nil, "")
+	}, nil, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(`{"capability":"echo","input":{"message":"hello"}}`))
@@ -213,7 +213,7 @@ func TestSubmitTaskNoCapacity(t *testing.T) {
 		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
 			return grpcserver.TaskSnapshot{}, nil
 		},
-	}, nil, nil, "")
+	}, nil, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(`{"capability":"echo","input":{"message":"hello"}}`))
@@ -239,7 +239,7 @@ func TestSubmitTaskRequestInProgress(t *testing.T) {
 		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
 			return grpcserver.TaskSnapshot{}, nil
 		},
-	}, nil, nil, "")
+	}, nil, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(`{"capability":"echo","input":{"message":"hello"},"request_id":"req-1"}`))
@@ -282,7 +282,7 @@ func TestGetTask(t *testing.T) {
 		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
 			return grpcserver.TaskSnapshot{}, nil
 		},
-	}, nil, nil, "")
+	}, nil, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/task-3", nil)
@@ -347,7 +347,7 @@ func TestCancelTaskTerminalConflict(t *testing.T) {
 				CompletedAt: &completed,
 			}, grpcserver.ErrTaskTerminal
 		},
-	}, nil, nil, "")
+	}, nil, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks/task-5/cancel", nil)

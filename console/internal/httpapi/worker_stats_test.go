@@ -39,7 +39,7 @@ func TestWorkerStatsAggregatesAllWorkers(t *testing.T) {
 		store.Upsert(&registryv1.ConnectHello{NodeId: fmt.Sprintf("offline-stale-%d", i)}, fmt.Sprintf("session-offline-b-%d", i), now.Add(-40*time.Second))
 	}
 
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)
 	handler.nowFn = func() time.Time {
 		return now
 	}
@@ -83,7 +83,7 @@ func TestWorkerStatsSupportsCustomStaleThreshold(t *testing.T) {
 	store.Upsert(&registryv1.ConnectHello{NodeId: "old-a"}, "session-old-a", now.Add(-20*time.Second))
 	store.Upsert(&registryv1.ConnectHello{NodeId: "old-b"}, "session-old-b", now.Add(-40*time.Second))
 
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)
 	handler.nowFn = func() time.Time {
 		return now
 	}
@@ -113,7 +113,7 @@ func TestWorkerStatsSupportsCustomStaleThreshold(t *testing.T) {
 
 func TestWorkerStatsRejectsInvalidStaleThreshold(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
 
@@ -178,7 +178,6 @@ func TestWorkerStatsAndInflightAreOwnerScopedForNonAdmin(t *testing.T) {
 				},
 			},
 		},
-		"",
 	)
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, consoleAuth, newTestMCPAuth(t), nil)

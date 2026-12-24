@@ -42,13 +42,6 @@ type ProxyRouteResolver interface {
 	AuthorizeProxyRoute(ctx context.Context, workerID string, scopedSessionID string, port int, routeExpiresAt time.Time, now time.Time) (grpcserver.ProxyAuthorization, error)
 }
 
-type proxyRouteStore interface {
-	InsertProxyRoute(context.Context, registry.ProxyRoute) (bool, error)
-	DeleteProxyRoute(context.Context, string, string) (bool, error)
-	DeleteExpiredProxyRoutes(context.Context, int64) (int64, error)
-	LoadActiveProxyRoutes(context.Context, int64) ([]registry.ProxyRoute, error)
-}
-
 type proxyRouteRecord struct {
 	RouteKey        string
 	OwnerID         string
@@ -62,7 +55,7 @@ type proxyRouteRecord struct {
 
 type ProxyRouteHandler struct {
 	resolver       ProxyRouteResolver
-	store          proxyRouteStore
+	store          *registry.Store
 	baseDomain     string
 	publicScheme   string
 	internalToken  string
@@ -101,7 +94,7 @@ type listProxyRoutesResponse struct {
 
 func NewProxyRouteHandler(
 	resolver ProxyRouteResolver,
-	store proxyRouteStore,
+	store *registry.Store,
 	baseDomain string,
 	publicScheme string,
 	internalToken string,
@@ -258,11 +251,11 @@ func (h *ProxyRouteHandler) RevokeSessionRoutes(scopedSessionIDs ...string) int 
 }
 
 func (h *ProxyRouteHandler) Create(c *gin.Context) {
-	ownerID, ok := proxyRouteOwnerID(c)
+	account, ok := requireSessionAccount(c)
 	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 		return
 	}
+	ownerID := account.AccountID
 
 	req := createProxyRouteRequest{}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -322,12 +315,11 @@ func (h *ProxyRouteHandler) Create(c *gin.Context) {
 }
 
 func (h *ProxyRouteHandler) List(c *gin.Context) {
-	account, ok := requestSessionAccountFromGin(c)
-	ownerID := strings.TrimSpace(account.AccountID)
-	if !ok || ownerID == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+	account, ok := requireSessionAccount(c)
+	if !ok {
 		return
 	}
+	ownerID := account.AccountID
 	requestedOwnerID := strings.TrimSpace(c.Query("account_id"))
 	if account.IsAdmin {
 		ownerID = requestedOwnerID
@@ -336,32 +328,15 @@ func (h *ProxyRouteHandler) List(c *gin.Context) {
 		return
 	}
 
-	page, ok := parsePositiveIntQuery(c, "page", 1)
+	page, pageSize, ok := parsePaginationQuery(c, defaultProxyRoutePageSize, false)
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page must be a positive integer"})
-		return
-	}
-	pageSize, ok := parsePositiveIntQuery(c, "page_size", defaultProxyRoutePageSize)
-	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be a positive integer"})
-		return
-	}
-	if pageSize > maxPageSize {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be <= 100"})
 		return
 	}
 
 	now := h.now()
 	records := h.listRoutes(ownerID, now)
 	total := len(records)
-	start := (page - 1) * pageSize
-	if start > total {
-		start = total
-	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
+	start, end := pageBounds(total, page, pageSize)
 	items := make([]proxyRouteResponse, 0, end-start)
 	for _, record := range records[start:end] {
 		items = append(items, h.routeResponse(record))
@@ -375,11 +350,11 @@ func (h *ProxyRouteHandler) List(c *gin.Context) {
 }
 
 func (h *ProxyRouteHandler) Delete(c *gin.Context) {
-	ownerID, ok := proxyRouteOwnerID(c)
+	account, ok := requireSessionAccount(c)
 	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 		return
 	}
+	ownerID := account.AccountID
 	routeKey := strings.ToLower(strings.TrimSpace(c.Param("route_key")))
 	if !validProxyRouteKey(routeKey) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "proxy route not found"})
@@ -636,14 +611,6 @@ func (h *ProxyRouteHandler) now() time.Time {
 		return h.nowFn()
 	}
 	return time.Now()
-}
-
-func proxyRouteOwnerID(c *gin.Context) (string, bool) {
-	account, ok := requestSessionAccountFromGin(c)
-	if ok && strings.TrimSpace(account.AccountID) != "" {
-		return strings.TrimSpace(account.AccountID), true
-	}
-	return "", false
 }
 
 func generateProxyRouteKey(reader io.Reader, length int) (string, error) {

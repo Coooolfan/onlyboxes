@@ -21,7 +21,7 @@ const (
 
 func TestRequireAuthAPIKeyPath(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 
 	validRecord, err := bundle.APIKeyAuth.createAPIKey(context.Background(), testDashboardAccountID, "ci-access", "")
@@ -58,7 +58,7 @@ func TestRequireAuthAPIKeyPath(t *testing.T) {
 
 func TestAPIKeyPathDoesNotFallbackToCookie(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 
@@ -75,7 +75,7 @@ func TestAPIKeyPathDoesNotFallbackToCookie(t *testing.T) {
 
 func TestJITTokenDoesNotAuthenticateDashboardRoutes(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 	jitToken := makeTestJITToken(t, "issuer-dashboard", "subject-dashboard")
@@ -93,7 +93,7 @@ func TestJITTokenDoesNotAuthenticateDashboardRoutes(t *testing.T) {
 
 func TestNonBearerAuthorizationFallsBackToCookie(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 
@@ -118,7 +118,7 @@ func TestNonBearerAuthorizationFallsBackToCookie(t *testing.T) {
 
 func TestRequireCookieSessionRejectsAPIKeyForSensitiveEndpoints(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 
 	validRecord, err := bundle.APIKeyAuth.createAPIKey(context.Background(), testDashboardAccountID, "ci-sensitive", "")
@@ -155,7 +155,7 @@ func TestRequireCookieSessionRejectsAPIKeyForSensitiveEndpoints(t *testing.T) {
 
 func TestRequireCookieSessionAllowsCookiePasswordChange(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 
@@ -176,7 +176,7 @@ func TestRequireCookieSessionAllowsCookiePasswordChange(t *testing.T) {
 
 func TestAPIKeyCRUDFlow(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 
@@ -252,7 +252,7 @@ func TestAPIKeyAccountIsolation(t *testing.T) {
 		t.Fatalf("expected same api key name, got %q and %q", firstRecord.Name, secondRecord.Name)
 	}
 
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 
@@ -283,7 +283,7 @@ func TestAPIKeyAccountIsolation(t *testing.T) {
 
 func TestDashboardEndpointsAllowAPIKey(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 
 	validRecord, err := bundle.APIKeyAuth.createAPIKey(context.Background(), testDashboardAccountID, "ci-dashboard", "")

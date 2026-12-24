@@ -32,7 +32,7 @@ func TestSubmitTaskComputerUseWithoutWorkerReturnsOwnedWorkerList(t *testing.T) 
 		t.Fatalf("mark online worker: %v", err)
 	}
 
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	result, err := svc.SubmitTask(context.Background(), SubmitTaskRequest{
 		Capability: "computerUse", InputJSON: []byte(`{"command":"must not run"}`),
@@ -72,7 +72,7 @@ func TestPrepareTaskInputRoutesWorkerSysSessions(t *testing.T) {
 	store.SeedProvisionedWorkers([]registry.ProvisionedWorker{{
 		NodeID: "node-a", Labels: map[string]string{registry.LabelOwnerIDKey: "owner-a", registry.LabelWorkerTypeKey: registry.WorkerTypeSys},
 	}}, now, 15*time.Second)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return now }
 
 	prepared, err := svc.prepareTaskInput(readImageCapabilityName, "owner-a", []byte(`{"session_id":"CU:node-a","file_path":"/tmp/a.png"}`))
@@ -107,7 +107,7 @@ func TestPrepareTaskInputRoutesWorkerSysSessions(t *testing.T) {
 }
 
 func TestPrepareTaskInputRejectsReservedTerminalSessionCreation(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15, time.Minute)
+	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
 	_, err := svc.prepareTaskInput(taskCapabilityTerminalExec, "owner-a", []byte(`{"command":"pwd","session_id":"CU:node-a","create_if_missing":true}`))
 	if status.Code(err) != codes.InvalidArgument || !strings.Contains(status.Convert(err).Message(), `"CU:"`) {
 		t.Fatalf("expected reserved-prefix invalid argument, got %v", err)
@@ -125,7 +125,7 @@ func TestPrepareTaskInputHidesForeignWorkerExistence(t *testing.T) {
 		{NodeID: "node-b", Labels: map[string]string{registry.LabelOwnerIDKey: "owner-b", registry.LabelWorkerTypeKey: registry.WorkerTypeSys}},
 		{NodeID: "node-normal", Labels: map[string]string{registry.LabelOwnerIDKey: "owner-a", registry.LabelWorkerTypeKey: registry.WorkerTypeNormal}},
 	}, now, 15*time.Second)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	for _, workerID := range []string{"node-b", "node-normal", "node-unknown"} {
 		_, err := svc.prepareTaskInput(computerUseCapabilityName, "owner-a", []byte(`{"worker_id":"`+workerID+`","command":"pwd"}`))
@@ -141,7 +141,7 @@ func TestTargetWorkerAvailabilityErrorsRemainDistinct(t *testing.T) {
 	store.SeedProvisionedWorkers([]registry.ProvisionedWorker{{
 		NodeID: "node-offline", Labels: map[string]string{registry.LabelOwnerIDKey: "owner-a", registry.LabelWorkerTypeKey: registry.WorkerTypeSys},
 	}}, now, 15*time.Second)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	svc := NewRegistryService(store, nil, 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	if err := svc.checkTargetCapabilityAvailability("node-offline", computerUseCapabilityName); err != ErrTargetWorkerOffline {
 		t.Fatalf("expected offline error, got %v", err)

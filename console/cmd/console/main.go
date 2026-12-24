@@ -94,7 +94,6 @@ func main() {
 		initialCredentialHashes,
 		cfg.HeartbeatIntervalSec,
 		int32(cfg.OfflineTTL/time.Second),
-		cfg.ReplayWindow,
 	)
 	registryService.SetHasher(db.Hasher)
 	registryService.SetPersistentVolumeConfig(volumeConfig)
@@ -115,7 +114,6 @@ func main() {
 		registryService,
 		registryService,
 		registryService,
-		cfg.GRPCAddr,
 	)
 	httpHandler.SetComputerUseSessionIDPrefix(cfg.ComputerUseSessionIDPrefix)
 	httpHandler.SetRegistryService(registryService)
@@ -200,12 +198,22 @@ func main() {
 	}
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	defer cancelRun()
-	go startOfflinePruner(runCtx, store, cfg.OfflineTTL)
-	go startTaskPruner(runCtx, registryService)
+	go runPruner(runCtx, time.Second, "offline workers", func(now time.Time) (int, error) {
+		return store.PruneOffline(now, cfg.OfflineTTL), nil
+	})
+	go runPruner(runCtx, time.Minute, "expired tasks", func(now time.Time) (int, error) {
+		return registryService.PruneExpiredTasks(now), nil
+	})
 	go registryService.RunVolumeOperations(runCtx)
-	go startTerminalSessionRoutePruner(runCtx, registryService)
+	go runPruner(runCtx, time.Minute, "expired terminal session routes", func(now time.Time) (int, error) {
+		return registryService.PruneExpiredTerminalSessionRoutes(now), nil
+	})
 	if proxyRouteHandler != nil {
-		go startProxyRoutePruner(runCtx, proxyRouteHandler)
+		go runPruner(runCtx, time.Minute, "expired proxy routes", func(now time.Time) (int, error) {
+			pruneCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
+			defer cancel()
+			return proxyRouteHandler.PruneExpired(pruneCtx, now)
+		})
 	}
 
 	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
@@ -261,8 +269,8 @@ func reportServeErr(runCtx context.Context, errCh chan<- error, err error) {
 	}
 }
 
-func startOfflinePruner(ctx context.Context, store *registry.Store, offlineTTL time.Duration) {
-	ticker := time.NewTicker(1 * time.Second)
+func runPruner(ctx context.Context, interval time.Duration, label string, prune func(time.Time) (int, error)) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -270,9 +278,13 @@ func startOfflinePruner(ctx context.Context, store *registry.Store, offlineTTL t
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			removed := store.PruneOffline(now, offlineTTL)
+			removed, err := prune(now)
+			if err != nil {
+				slog.Warn("failed to prune "+label, "error", err)
+				continue
+			}
 			if removed > 0 {
-				slog.Info("pruned offline workers", "removed", removed)
+				slog.Info("pruned "+label, "removed", removed)
 			}
 		}
 	}
@@ -291,63 +303,6 @@ func stopGRPCWithTimeout(grpcSrv *grpc.Server, timeout time.Duration) {
 		slog.Warn("gRPC graceful stop timed out, forcing stop", "timeout", timeout)
 		grpcSrv.Stop()
 		<-stopped
-	}
-}
-
-func startTaskPruner(ctx context.Context, service *grpcserver.RegistryService) {
-	ticker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			removed := service.PruneExpiredTasks(now)
-			if removed > 0 {
-				slog.Info("pruned expired tasks", "removed", removed)
-			}
-		}
-	}
-}
-
-func startTerminalSessionRoutePruner(ctx context.Context, service *grpcserver.RegistryService) {
-	ticker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			removed := service.PruneExpiredTerminalSessionRoutes(now)
-			if removed > 0 {
-				slog.Info("pruned expired terminal session routes", "removed", removed)
-			}
-		}
-	}
-}
-
-func startProxyRoutePruner(ctx context.Context, handler *httpapi.ProxyRouteHandler) {
-	ticker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			pruneCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			removed, err := handler.PruneExpired(pruneCtx, now)
-			cancel()
-			if err != nil {
-				slog.Warn("failed to prune expired proxy routes", "error", err)
-				continue
-			}
-			if removed > 0 {
-				slog.Info("pruned expired proxy routes", "removed", removed)
-			}
-		}
 	}
 }
 

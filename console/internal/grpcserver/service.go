@@ -3,6 +3,7 @@ package grpcserver
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/netip"
 	"strings"
 	"sync"
@@ -109,12 +110,10 @@ func NewRegistryService(
 	initialCredentials map[string]string,
 	heartbeatIntervalSec int32,
 	offlineTTLSec int32,
-	replayWindow time.Duration,
 ) *RegistryService {
-	_ = replayWindow
-	credentialCopy := make(map[string]string, len(initialCredentials))
-	for workerID, secret := range initialCredentials {
-		credentialCopy[workerID] = secret
+	credentialCopy := maps.Clone(initialCredentials)
+	if credentialCopy == nil {
+		credentialCopy = map[string]string{}
 	}
 	return &RegistryService{
 		store:                        store,

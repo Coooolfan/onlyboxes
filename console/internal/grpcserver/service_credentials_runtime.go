@@ -1,6 +1,9 @@
 package grpcserver
 
 import (
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,8 +17,6 @@ import (
 )
 
 var ErrInvalidWorkerType = errors.New("invalid worker type")
-
-const defaultWorkerOwnerID = "system"
 
 func (s *RegistryService) SetHasher(hasher *persistence.Hasher) {
 	if s == nil {
@@ -37,10 +38,6 @@ func (s *RegistryService) GetWorkerSecret(nodeID string) (string, bool) {
 		return "", false
 	}
 	return secret, true
-}
-
-func (s *RegistryService) CreateProvisionedWorker(now time.Time, offlineTTL time.Duration) (string, string, error) {
-	return s.CreateProvisionedWorkerForOwner(defaultWorkerOwnerID, registry.WorkerTypeNormal, now, offlineTTL)
 }
 
 func (s *RegistryService) CreateProvisionedWorkerForOwner(
@@ -227,4 +224,33 @@ func (s *RegistryService) disconnectWorker(nodeID string, reason string) {
 	if session != nil {
 		session.close(status.Error(codes.PermissionDenied, reason))
 	}
+}
+
+func generateUUIDv4() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	// RFC 4122 variant and version bits.
+	raw[6] = (raw[6] & 0x0f) | 0x40
+	raw[8] = (raw[8] & 0x3f) | 0x80
+	return fmt.Sprintf(
+		"%08x-%04x-%04x-%04x-%012x",
+		binary.BigEndian.Uint32(raw[0:4]),
+		binary.BigEndian.Uint16(raw[4:6]),
+		binary.BigEndian.Uint16(raw[6:8]),
+		binary.BigEndian.Uint16(raw[8:10]),
+		raw[10:16],
+	), nil
+}
+
+func generateSecretHex(length int) (string, error) {
+	if length <= 0 {
+		return "", errors.New("length must be positive")
+	}
+	raw := make([]byte, length)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw), nil
 }

@@ -74,7 +74,7 @@ func (a *ConsoleAuth) Register(c *gin.Context) {
 		return
 	}
 
-	var req registerAccountRequest
+	var req loginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
@@ -201,18 +201,9 @@ func (a *ConsoleAuth) ChangePassword(c *gin.Context) {
 }
 
 func (a *ConsoleAuth) ListAccounts(c *gin.Context) {
-	page, ok := parsePositiveIntQuery(c, "page", 1)
+	page, pageSize, ok := parsePaginationQuery(c, 20, true)
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page must be a positive integer"})
 		return
-	}
-	pageSize, ok := parsePositiveIntQuery(c, "page_size", 20)
-	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be a positive integer"})
-		return
-	}
-	if pageSize > maxPageSize {
-		pageSize = maxPageSize
 	}
 
 	total, err := a.queries.CountAccounts(c.Request.Context())
@@ -307,33 +298,26 @@ func (a *ConsoleAuth) Logout(c *gin.Context) {
 
 func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		authHeader := c.GetHeader(trustedTokenHeader)
-		token, hasBearer := parseBearerToken(authHeader)
+		token, hasBearer := parseBearerToken(c.GetHeader(trustedTokenHeader))
 		if hasBearer {
 			if isJITToken(token) {
-				// MCP-channel JIT tokens are intentionally rejected here so they
-				// cannot reach dashboard endpoints. Dashboard JIT tokens use a
-				// separate prefix and are handled below.
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-				c.Abort()
+				// MCP-channel JIT tokens are rejected on dashboard endpoints.
+				abortUnauthorized(c, "invalid or missing api key")
 				return
 			}
 			if isDashboardJITToken(token) {
 				if a.dashboardJITVerifier == nil || a.db == nil || a.queries == nil {
-					c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-					c.Abort()
+					abortUnauthorized(c, "invalid or missing api key")
 					return
 				}
 				identity, ok := a.dashboardJITVerifier.verify(token)
 				if !ok {
-					c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-					c.Abort()
+					abortUnauthorized(c, "invalid or missing api key")
 					return
 				}
 				account, ok := ensureJITAccount(c.Request.Context(), a.db, a.queries, a.nowFn, identity)
 				if !ok {
-					c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-					c.Abort()
+					abortUnauthorized(c, "invalid or missing api key")
 					return
 				}
 				setRequestSessionAccount(c, SessionAccount{
@@ -346,22 +330,19 @@ func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 				return
 			}
 			if apiKeyAuth == nil {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-				c.Abort()
+				abortUnauthorized(c, "invalid or missing api key")
 				return
 			}
 
 			record, ok := apiKeyAuth.lookupAPIKey(c.Request.Context(), token)
 			if !ok {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-				c.Abort()
+				abortUnauthorized(c, "invalid or missing api key")
 				return
 			}
 
 			accountRecord, err := a.queries.GetAccountByID(c.Request.Context(), strings.TrimSpace(record.AccountID))
 			if err != nil {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-				c.Abort()
+				abortUnauthorized(c, "invalid or missing api key")
 				return
 			}
 
@@ -377,16 +358,14 @@ func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 
 		sessionID, err := c.Cookie(dashboardSessionCookieName)
 		if err != nil || strings.TrimSpace(sessionID) == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-			c.Abort()
+			abortUnauthorized(c, "authentication required")
 			return
 		}
 
 		sessionState, ok := a.sessionState(sessionID)
 		if !ok {
 			a.clearSessionCookie(c)
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-			c.Abort()
+			abortUnauthorized(c, "authentication required")
 			return
 		}
 
@@ -398,39 +377,22 @@ func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 
 func (a *ConsoleAuth) RequireCookieSession() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		methodValue, ok := c.Get(requestAuthMethodGinKey)
-		if !ok {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-			c.Abort()
-			return
-		}
-
-		method, ok := methodValue.(string)
-		if !ok || strings.TrimSpace(method) == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-			c.Abort()
-			return
-		}
-
-		switch method {
+		switch strings.TrimSpace(c.GetString(requestAuthMethodGinKey)) {
 		case requestAuthMethodCookie:
 			c.Next()
 		case requestAuthMethodAPIKey:
 			c.JSON(http.StatusForbidden, gin.H{"error": "this endpoint requires cookie session authentication"})
 			c.Abort()
 		default:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-			c.Abort()
+			abortUnauthorized(c, "authentication required")
 		}
 	}
 }
 
 func (a *ConsoleAuth) RequireAdmin() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		account, ok := requestSessionAccountFromGin(c)
+		account, ok := requireSessionAccount(c)
 		if !ok {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-			c.Abort()
 			return
 		}
 		if !account.IsAdmin {

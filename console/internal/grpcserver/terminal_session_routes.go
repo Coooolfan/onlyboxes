@@ -1,11 +1,12 @@
 package grpcserver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -86,7 +87,8 @@ func (s *RegistryService) RestoreTerminalSessionRoutes(ctx context.Context, now 
 	for _, route := range persisted {
 		sessionID := strings.TrimSpace(route.ScopedSessionID)
 		nodeID := strings.TrimSpace(route.NodeID)
-		if !isValidPersistedTerminalSessionID(sessionID) || nodeID == "" || route.LeaseExpiresUnixMs <= nowUnixMs {
+		_, _, validSessionID := parseScopedTerminalSessionID(sessionID)
+		if !validSessionID || nodeID == "" || route.LeaseExpiresUnixMs <= nowUnixMs {
 			return errors.New("persisted terminal session route is invalid")
 		}
 		if _, duplicate := routes[sessionID]; duplicate {
@@ -113,56 +115,6 @@ func (s *RegistryService) RestoreTerminalSessionRoutes(ctx context.Context, now 
 	s.terminalSessionToNode = routes
 	s.terminalNodeToSessionIDIndex = index
 	return nil
-}
-
-func isValidPersistedTerminalSessionID(sessionID string) bool {
-	parts := strings.SplitN(strings.TrimSpace(sessionID), taskOwnerScopeSeparator, 3)
-	return len(parts) == 3 && parts[0] == taskOwnerScopePrefix && strings.TrimSpace(parts[1]) != "" && strings.TrimSpace(parts[2]) != ""
-}
-
-func (s *RegistryService) bindTerminalSessionRoute(sessionID string, nodeID string, now time.Time) {
-	if s == nil {
-		return
-	}
-	normalizedSessionID := strings.TrimSpace(sessionID)
-	normalizedNodeID := strings.TrimSpace(nodeID)
-	if normalizedSessionID == "" || normalizedNodeID == "" {
-		return
-	}
-
-	nowUnixMs := routeNowUnixMs(now)
-	s.terminalRoutesMu.Lock()
-	defer s.terminalRoutesMu.Unlock()
-
-	existing, exists := s.terminalSessionToNode[normalizedSessionID]
-	if exists && existing.NodeID != normalizedNodeID {
-		previousIndex := s.terminalNodeToSessionIDIndex[existing.NodeID]
-		if previousIndex != nil {
-			delete(previousIndex, normalizedSessionID)
-			if len(previousIndex) == 0 {
-				delete(s.terminalNodeToSessionIDIndex, existing.NodeID)
-			}
-		}
-	}
-
-	createdAtUnixMs := nowUnixMs
-	if exists && existing.CreatedAtUnixMs > 0 {
-		createdAtUnixMs = existing.CreatedAtUnixMs
-	}
-	s.terminalSessionToNode[normalizedSessionID] = terminalSessionRoute{
-		NodeID:          normalizedNodeID,
-		LastUsedUnixMs:  nowUnixMs,
-		CreatedAtUnixMs: createdAtUnixMs,
-		RecoveryState:   terminalSessionRecoveryReady,
-		ReservationID:   0,
-		ProvisionalUses: 0,
-	}
-	index := s.terminalNodeToSessionIDIndex[normalizedNodeID]
-	if index == nil {
-		index = make(map[string]struct{})
-		s.terminalNodeToSessionIDIndex[normalizedNodeID] = index
-	}
-	index[normalizedSessionID] = struct{}{}
 }
 
 func (s *RegistryService) reserveTerminalSessionRoute(sessionID string, preferredNodeID string, now time.Time) (string, uint64) {
@@ -277,54 +229,6 @@ func (s *RegistryService) confirmTerminalSessionRoute(
 	return true
 }
 
-// touchTerminalSessionRoute returns the mapped node and refreshes LastUsedUnixMs.
-func (s *RegistryService) touchTerminalSessionRoute(sessionID string, now time.Time) (string, bool) {
-	if s == nil {
-		return "", false
-	}
-	normalizedSessionID := strings.TrimSpace(sessionID)
-	if normalizedSessionID == "" {
-		return "", false
-	}
-
-	nowUnixMs := routeNowUnixMs(now)
-	s.terminalRoutesMu.Lock()
-	defer s.terminalRoutesMu.Unlock()
-
-	route, ok := s.terminalSessionToNode[normalizedSessionID]
-	if !ok || strings.TrimSpace(route.NodeID) == "" {
-		return "", false
-	}
-	route.LastUsedUnixMs = nowUnixMs
-	s.terminalSessionToNode[normalizedSessionID] = route
-	return route.NodeID, true
-}
-
-func (s *RegistryService) updateTerminalSessionRouteLease(sessionID string, expectedNodeID string, leaseExpiresUnixMs int64, now time.Time) bool {
-	if s == nil || leaseExpiresUnixMs <= 0 {
-		return false
-	}
-	normalizedSessionID := strings.TrimSpace(sessionID)
-	normalizedNodeID := strings.TrimSpace(expectedNodeID)
-	if normalizedSessionID == "" || normalizedNodeID == "" {
-		return false
-	}
-
-	s.terminalRoutesMu.Lock()
-	defer s.terminalRoutesMu.Unlock()
-	route, ok := s.terminalSessionToNode[normalizedSessionID]
-	if !ok || route.NodeID != normalizedNodeID || route.ReservationID != 0 {
-		return false
-	}
-	if route.LeaseExpiresUnixMs < leaseExpiresUnixMs {
-		route.LeaseExpiresUnixMs = leaseExpiresUnixMs
-	}
-	route.LastUsedUnixMs = routeNowUnixMs(now)
-	route.RecoveryState = terminalSessionRecoveryReady
-	s.terminalSessionToNode[normalizedSessionID] = route
-	return true
-}
-
 func (s *RegistryService) commitConfirmedTerminalSessionRoute(
 	sessionID string,
 	expectedNodeID string,
@@ -411,11 +315,6 @@ func (s *RegistryService) terminalSessionRouteSnapshot(sessionID string, now tim
 	return route, true
 }
 
-func (s *RegistryService) beginTerminalSessionRecovery(nodeID string, now time.Time) []*registryv1.TerminalSessionRecoveryCandidate {
-	candidates, _ := s.beginTerminalSessionRecoveryWithError(nodeID, now)
-	return candidates
-}
-
 func (s *RegistryService) beginTerminalSessionRecoveryWithError(nodeID string, now time.Time) ([]*registryv1.TerminalSessionRecoveryCandidate, error) {
 	if s == nil {
 		return nil, nil
@@ -472,7 +371,9 @@ func (s *RegistryService) beginTerminalSessionRecoveryWithError(nodeID string, n
 		route.RecoveryState = terminalSessionRecoveryReconciling
 		s.terminalSessionToNode[candidate.GetSessionId()] = route
 	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].GetSessionId() < candidates[j].GetSessionId() })
+	slices.SortFunc(candidates, func(a, b *registryv1.TerminalSessionRecoveryCandidate) int {
+		return cmp.Compare(a.GetSessionId(), b.GetSessionId())
+	})
 	return candidates, nil
 }
 
@@ -515,19 +416,19 @@ func (s *RegistryService) applyTerminalSessionRecoveryReport(session *activeSess
 		}
 		sessionID := strings.TrimSpace(result.GetSessionId())
 		if _, ok := candidates[sessionID]; !ok {
-			return &terminalRecoveryValidationError{message: "recovery result is not a candidate"}
+			return errors.New("recovery result is not a candidate")
 		}
 		if _, duplicate := results[sessionID]; duplicate {
-			return &terminalRecoveryValidationError{message: "duplicate recovery result"}
+			return errors.New("duplicate recovery result")
 		}
 		status := result.GetStatus()
 		if status != registryv1.TerminalSessionRecoveryResult_RECOVERED && status != registryv1.TerminalSessionRecoveryResult_MISSING && status != registryv1.TerminalSessionRecoveryResult_INVALID {
-			return &terminalRecoveryValidationError{message: "invalid recovery status"}
+			return errors.New("invalid recovery status")
 		}
 		results[sessionID] = status
 	}
 	if len(results) != len(candidates) {
-		return &terminalRecoveryValidationError{message: "recovery report must cover every candidate"}
+		return errors.New("recovery report must cover every candidate")
 	}
 
 	nowUnixMs := routeNowUnixMs(now)
@@ -537,7 +438,7 @@ func (s *RegistryService) applyTerminalSessionRecoveryReport(session *activeSess
 	for sessionID := range candidates {
 		if route, ok := s.terminalSessionToNode[sessionID]; ok && route.NodeID != session.nodeID {
 			s.terminalRoutesMu.Unlock()
-			return &terminalRecoveryValidationError{message: "recovery candidate no longer belongs to worker"}
+			return errors.New("recovery candidate no longer belongs to worker")
 		}
 	}
 	deleteRefs := make([]registry.TerminalSessionRouteRef, 0)
@@ -599,10 +500,6 @@ func (s *RegistryService) countTerminalSessionRoutesByStateLocked(state terminal
 	}
 	return count
 }
-
-type terminalRecoveryValidationError struct{ message string }
-
-func (e *terminalRecoveryValidationError) Error() string { return e.message }
 
 // clearTerminalSessionRouteReservation releases one provisional dispatch. The
 // route is removed only after every dispatch sharing the reservation failed.
@@ -837,35 +734,32 @@ func (s *RegistryService) ListTerminalSessions(ownerID string, now time.Time) []
 		}
 		views = append(views, terminalSessionViewFromRoute(accountID, externalSessionID, route))
 	}
-	if len(expired) > 0 && s.terminalRouteStore != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), terminalRouteStoreTimeout)
-		err := s.terminalRouteStore.DeleteTerminalSessionRoutes(ctx, expired)
-		cancel()
-		if err != nil {
-			slog.Error("failed to delete expired terminal session routes", "error", err)
-		} else {
+	if len(expired) > 0 {
+		deleteInMemory := true
+		if s.terminalRouteStore != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), terminalRouteStoreTimeout)
+			err := s.terminalRouteStore.DeleteTerminalSessionRoutes(ctx, expired)
+			cancel()
+			if err != nil {
+				slog.Error("failed to delete expired terminal session routes", "error", err)
+				deleteInMemory = false
+			}
+		}
+		if deleteInMemory {
 			for _, ref := range expired {
 				if route, ok := s.terminalSessionToNode[ref.ScopedSessionID]; ok && route.NodeID == ref.NodeID {
 					s.deleteTerminalSessionRouteLocked(ref.ScopedSessionID, route)
 				}
 			}
 		}
-	} else if len(expired) > 0 && s.terminalRouteStore == nil {
-		for _, ref := range expired {
-			if route, ok := s.terminalSessionToNode[ref.ScopedSessionID]; ok && route.NodeID == ref.NodeID {
-				s.deleteTerminalSessionRouteLocked(ref.ScopedSessionID, route)
-			}
-		}
 	}
 
-	sort.Slice(views, func(i, j int) bool {
-		if views[i].CreatedAtUnixMs != views[j].CreatedAtUnixMs {
-			return views[i].CreatedAtUnixMs > views[j].CreatedAtUnixMs
-		}
-		if views[i].AccountID != views[j].AccountID {
-			return views[i].AccountID < views[j].AccountID
-		}
-		return views[i].SessionID < views[j].SessionID
+	slices.SortFunc(views, func(a, b TerminalSessionView) int {
+		return cmp.Or(
+			cmp.Compare(b.CreatedAtUnixMs, a.CreatedAtUnixMs),
+			cmp.Compare(a.AccountID, b.AccountID),
+			cmp.Compare(a.SessionID, b.SessionID),
+		)
 	})
 	return views
 }

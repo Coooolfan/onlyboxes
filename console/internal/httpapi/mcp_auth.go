@@ -2,15 +2,11 @@ package httpapi
 
 import (
 	"context"
-	"crypto/rand"
-	"database/sql"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
@@ -26,7 +22,6 @@ const (
 )
 
 const (
-	maxTrustedTokenNameRunes = 64
 	maxTrustedTokenLength    = 256
 	generatedTokenPrefix     = "obx_"
 	generatedTokenByteLength = 32
@@ -74,12 +69,6 @@ type createTrustedTokenResponse struct {
 	Generated   bool      `json:"generated"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
-}
-
-type trustedTokenValueResponse struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Token string `json:"token"`
 }
 
 type trustedTokenRecord struct {
@@ -145,8 +134,7 @@ func (a *MCPAuth) requireToken(allowQueryFallback bool) gin.HandlerFunc {
 			ok = token != ""
 		}
 		if !ok || a == nil || a.hasher == nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing token"})
-			c.Abort()
+			abortUnauthorized(c, "invalid or missing token")
 			return
 		}
 
@@ -156,8 +144,7 @@ func (a *MCPAuth) requireToken(allowQueryFallback bool) gin.HandlerFunc {
 		if isJITToken(token) {
 			identity, ok := a.verifyAndEnsureJITAccount(c.Request.Context(), token)
 			if !ok {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing token"})
-				c.Abort()
+				abortUnauthorized(c, "invalid or missing token")
 				return
 			}
 			setRequestOwnerID(c, identity.AccountID)
@@ -167,8 +154,7 @@ func (a *MCPAuth) requireToken(allowQueryFallback bool) gin.HandlerFunc {
 
 		record, ok := a.lookupTrustedToken(c.Request.Context(), token)
 		if !ok {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing token"})
-			c.Abort()
+			abortUnauthorized(c, "invalid or missing token")
 			return
 		}
 		setRequestOwnerID(c, strings.TrimSpace(record.AccountID))
@@ -233,14 +219,6 @@ func (a *MCPAuth) ListTokens(c *gin.Context) {
 		Items: items,
 		Total: len(items),
 	})
-}
-
-func (a *MCPAuth) isAllowed(token string) bool {
-	if a == nil || a.queries == nil || a.hasher == nil {
-		return false
-	}
-	_, ok := a.lookupTrustedToken(context.Background(), token)
-	return ok
 }
 
 func (a *MCPAuth) CreateToken(c *gin.Context) {
@@ -335,7 +313,7 @@ func (a *MCPAuth) createToken(ctx context.Context, accountID string, name string
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	normalizedName, nameKey, err := normalizeTokenName(name)
+	normalizedName, nameKey, err := normalizeNamedEntity(name, errTrustedTokenNameRequired, errTrustedTokenNameTooLong)
 	if err != nil {
 		return trustedTokenRecord{}, false, err
 	}
@@ -351,14 +329,14 @@ func (a *MCPAuth) createToken(ctx context.Context, accountID string, name string
 
 	for i := 0; i < 8; i++ {
 		if generated {
-			generatedToken, genErr := generateTrustedToken()
+			generatedToken, genErr := generatePrefixedHex(generatedTokenPrefix, generatedTokenByteLength)
 			if genErr != nil {
 				return trustedTokenRecord{}, false, errTrustedTokenGenerateFailed
 			}
 			tokenValue = generatedToken
 		}
 
-		tokenID, idErr := generateTokenID()
+		tokenID, idErr := generatePrefixedHex(tokenIDPrefix, tokenIDByteLength)
 		if idErr != nil {
 			return trustedTokenRecord{}, false, errTrustedTokenIDGenerateFailed
 		}
@@ -468,17 +446,6 @@ func (a *MCPAuth) lookupTrustedToken(ctx context.Context, token string) (sqlc.Tr
 	return record, true
 }
 
-func normalizeTokenName(value string) (string, string, error) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return "", "", errTrustedTokenNameRequired
-	}
-	if utf8.RuneCountInString(trimmed) > maxTrustedTokenNameRunes {
-		return "", "", errTrustedTokenNameTooLong
-	}
-	return trimmed, strings.ToLower(trimmed), nil
-}
-
 func normalizeTokenValue(value string) (string, error) {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
@@ -493,33 +460,6 @@ func normalizeTokenValue(value string) (string, error) {
 		}
 	}
 	return trimmed, nil
-}
-
-func generateTrustedToken() (string, error) {
-	value, err := randomHexString(generatedTokenByteLength)
-	if err != nil {
-		return "", err
-	}
-	return generatedTokenPrefix + value, nil
-}
-
-func generateTokenID() (string, error) {
-	value, err := randomHexString(tokenIDByteLength)
-	if err != nil {
-		return "", err
-	}
-	return tokenIDPrefix + value, nil
-}
-
-func randomHexString(size int) (string, error) {
-	if size <= 0 {
-		return "", errors.New("size must be positive")
-	}
-	raw := make([]byte, size)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(raw), nil
 }
 
 func maskToken(token string) string {
@@ -586,27 +526,24 @@ func (a *MCPAuth) classifyTrustedTokenInsertConflict(
 		AccountID: accountID,
 		NameKey:   nameKey,
 	})
-	if err == nil {
+	if exists, checkErr := rowExists(err); checkErr != nil {
+		return trustedTokenInsertConflictUnknown, checkErr
+	} else if exists {
 		return trustedTokenInsertConflictName, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return trustedTokenInsertConflictUnknown, err
 	}
 
 	_, err = a.queries.GetTrustedTokenByHash(ctx, tokenHash)
-	if err == nil {
+	if exists, checkErr := rowExists(err); checkErr != nil {
+		return trustedTokenInsertConflictUnknown, checkErr
+	} else if exists {
 		return trustedTokenInsertConflictTokenHash, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return trustedTokenInsertConflictUnknown, err
 	}
 
 	_, err = a.queries.GetTrustedTokenByID(ctx, tokenID)
-	if err == nil {
+	if exists, checkErr := rowExists(err); checkErr != nil {
+		return trustedTokenInsertConflictUnknown, checkErr
+	} else if exists {
 		return trustedTokenInsertConflictTokenID, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return trustedTokenInsertConflictUnknown, err
 	}
 
 	return trustedTokenInsertConflictUnknown, nil

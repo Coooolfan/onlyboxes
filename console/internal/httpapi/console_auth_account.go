@@ -135,9 +135,6 @@ func (a *ConsoleAuth) lookupAccount(ctx context.Context, username string) (sqlc.
 	}
 	account, err := a.queries.GetAccountByUsernameKey(ctx, usernameKey)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return sqlc.Account{}, false
-		}
 		return sqlc.Account{}, false
 	}
 	if strings.TrimSpace(account.AccountID) == "" || strings.TrimSpace(account.PasswordHash) == "" {
@@ -157,14 +154,28 @@ func (a *ConsoleAuth) verifyPassword(account sqlc.Account, password string) bool
 }
 
 func normalizeAccountUsername(value string) (string, string, error) {
-	username := strings.TrimSpace(value)
-	if username == "" {
-		return "", "", errAccountUsernameRequired
+	return normalizeNamedEntity(value, errAccountUsernameRequired, errAccountUsernameTooLong)
+}
+
+func normalizeNamedEntity(value string, reqErr error, tooLongErr error) (string, string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "", "", reqErr
 	}
-	if utf8.RuneCountInString(username) > maxAccountUsernameRunes {
-		return "", "", errAccountUsernameTooLong
+	if utf8.RuneCountInString(trimmed) > maxAccountUsernameRunes {
+		return "", "", tooLongErr
 	}
-	return username, strings.ToLower(username), nil
+	return trimmed, strings.ToLower(trimmed), nil
+}
+
+func rowExists(err error) (bool, error) {
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return false, err
 }
 
 func createAccountWithRetry(
@@ -258,30 +269,32 @@ func classifyAccountInsertConflict(
 	}
 
 	_, err := queries.GetAccountByID(ctx, strings.TrimSpace(accountID))
-	if err == nil {
+	if exists, checkErr := rowExists(err); checkErr != nil {
+		return accountInsertConflictUnknown, checkErr
+	} else if exists {
 		return accountInsertConflictAccountID, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return accountInsertConflictUnknown, err
 	}
 
 	_, err = queries.GetAccountByUsernameKey(ctx, strings.TrimSpace(usernameKey))
-	if err == nil {
+	if exists, checkErr := rowExists(err); checkErr != nil {
+		return accountInsertConflictUnknown, checkErr
+	} else if exists {
 		return accountInsertConflictUsernameKey, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return accountInsertConflictUnknown, err
 	}
 
 	return accountInsertConflictUnknown, nil
 }
 
 func generateAccountID() (string, error) {
-	randomPart, err := randomHex(accountIDRandomByteSize)
+	return generatePrefixedHex(accountIDPrefix, accountIDRandomByteSize)
+}
+
+func generatePrefixedHex(prefix string, byteSize int) (string, error) {
+	value, err := randomHex(byteSize)
 	if err != nil {
 		return "", err
 	}
-	return accountIDPrefix + randomPart, nil
+	return prefix + value, nil
 }
 
 func hashDashboardPassword(password string) (string, error) {

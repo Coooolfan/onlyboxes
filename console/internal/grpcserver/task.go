@@ -2,7 +2,6 @@ package grpcserver
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,13 +45,12 @@ const (
 type TaskStatus string
 
 const (
-	TaskStatusQueued     TaskStatus = "queued"
-	TaskStatusDispatched TaskStatus = "dispatched"
-	TaskStatusRunning    TaskStatus = "running"
-	TaskStatusSucceeded  TaskStatus = "succeeded"
-	TaskStatusFailed     TaskStatus = "failed"
-	TaskStatusTimeout    TaskStatus = "timeout"
-	TaskStatusCanceled   TaskStatus = "canceled"
+	TaskStatusQueued    TaskStatus = "queued"
+	TaskStatusRunning   TaskStatus = "running"
+	TaskStatusSucceeded TaskStatus = "succeeded"
+	TaskStatusFailed    TaskStatus = "failed"
+	TaskStatusTimeout   TaskStatus = "timeout"
+	TaskStatusCanceled  TaskStatus = "canceled"
 )
 
 type SubmitTaskRequest struct {
@@ -86,10 +84,6 @@ type TaskSnapshot struct {
 }
 
 type taskRecord struct {
-	id         string
-	ownerID    string
-	requestID  string
-	status     TaskStatus
 	cancel     context.CancelFunc
 	cancelOnce sync.Once
 	done       chan struct{}
@@ -194,9 +188,9 @@ func (s *RegistryService) SubmitTask(ctx context.Context, req SubmitTaskRequest)
 				delete(s.taskRequestReservations, requestKey)
 			}()
 		}()
-		existing, found := s.getTaskByOwnerAndRequest(ownerID, requestID)
+		existing, _, found := s.getTaskByOwnerAndRequest(ownerID, requestID)
 		if found {
-			return s.resolveSubmitTaskResult(ctx, existing.taskID, s.getTaskRuntime(existing.taskID), mode, wait)
+			return s.resolveSubmitTaskResult(ctx, existing.TaskID, s.getTaskRuntime(existing.TaskID), mode, wait)
 		}
 	}
 
@@ -237,9 +231,9 @@ func (s *RegistryService) SubmitTask(ctx context.Context, req SubmitTaskRequest)
 	})
 	if insertErr != nil {
 		if requestID != "" && isTaskOwnerRequestConflict(insertErr) {
-			existing, found := s.getTaskByOwnerAndRequest(ownerID, requestID)
+			existing, _, found := s.getTaskByOwnerAndRequest(ownerID, requestID)
 			if found {
-				return s.resolveSubmitTaskResult(ctx, existing.taskID, s.getTaskRuntime(existing.taskID), mode, wait)
+				return s.resolveSubmitTaskResult(ctx, existing.TaskID, s.getTaskRuntime(existing.TaskID), mode, wait)
 			}
 		}
 		return SubmitTaskResult{}, status.Error(codes.Internal, "failed to create task")
@@ -254,20 +248,17 @@ func (s *RegistryService) SubmitTask(ctx context.Context, req SubmitTaskRequest)
 			s.tasksMu.Unlock()
 			requestReserved = false
 		}
-		completed, found := s.getTaskByID(taskID)
+		completed, _, found := s.getTaskByID(taskID)
 		if !found {
 			return SubmitTaskResult{}, status.Error(codes.Internal, "failed to load completed task")
 		}
-		return SubmitTaskResult{Task: snapshotTask(completed), Completed: true}, nil
+		return SubmitTaskResult{Task: completed, Completed: true}, nil
 	}
 
 	taskCtx, taskCancel := context.WithTimeout(context.Background(), timeout)
 	runtimeRecord := &taskRecord{
-		id:        taskID,
-		ownerID:   ownerID,
-		requestID: requestID,
-		cancel:    taskCancel,
-		done:      make(chan struct{}),
+		cancel: taskCancel,
+		done:   make(chan struct{}),
 	}
 	s.setTaskRuntime(taskID, runtimeRecord)
 	if requestReserved {
@@ -289,11 +280,11 @@ func (s *RegistryService) GetTask(taskID string, ownerID string) (TaskSnapshot, 
 		return TaskSnapshot{}, false
 	}
 	normalizedOwnerID := normalizeTaskOwnerID(ownerID)
-	snapshot, found := s.getTaskByID(taskID)
-	if !found || snapshot.ownerID != normalizedOwnerID {
+	snapshot, taskOwnerID, found := s.getTaskByID(taskID)
+	if !found || taskOwnerID != normalizedOwnerID {
 		return TaskSnapshot{}, false
 	}
-	return snapshotTask(snapshot), true
+	return snapshot, true
 }
 
 func (s *RegistryService) CancelTask(taskID string, ownerID string) (TaskSnapshot, error) {
@@ -302,32 +293,32 @@ func (s *RegistryService) CancelTask(taskID string, ownerID string) (TaskSnapsho
 		return TaskSnapshot{}, ErrTaskNotFound
 	}
 	normalizedOwnerID := normalizeTaskOwnerID(ownerID)
-	current, found := s.getTaskByID(taskID)
-	if !found || current.ownerID != normalizedOwnerID {
+	current, currentOwnerID, found := s.getTaskByID(taskID)
+	if !found || currentOwnerID != normalizedOwnerID {
 		return TaskSnapshot{}, ErrTaskNotFound
 	}
-	if isTaskTerminal(current.status) {
-		return snapshotTask(current), ErrTaskTerminal
+	if isTaskTerminal(current.Status) {
+		return current, ErrTaskTerminal
 	}
 
 	now := s.nowFn()
 	if err := s.finishTask(taskID, TaskStatusCanceled, nil, defaultTaskCanceledCode, "task canceled", now); err != nil {
 		if errors.Is(err, ErrTaskTransitionNotApplied) {
-			latest, found := s.getTaskByID(taskID)
-			if !found || latest.ownerID != normalizedOwnerID {
+			latest, latestOwnerID, found := s.getTaskByID(taskID)
+			if !found || latestOwnerID != normalizedOwnerID {
 				return TaskSnapshot{}, ErrTaskNotFound
 			}
-			if isTaskTerminal(latest.status) {
-				return snapshotTask(latest), ErrTaskTerminal
+			if isTaskTerminal(latest.Status) {
+				return latest, ErrTaskTerminal
 			}
 		}
 		return TaskSnapshot{}, err
 	}
-	updated, found := s.getTaskByID(taskID)
+	updated, _, found := s.getTaskByID(taskID)
 	if !found {
 		return TaskSnapshot{}, ErrTaskNotFound
 	}
-	return snapshotTask(updated), nil
+	return updated, nil
 }
 
 func (s *RegistryService) resolveSubmitTaskResult(
@@ -342,11 +333,10 @@ func (s *RegistryService) resolveSubmitTaskResult(
 	}
 
 	snapshotNow := func() (SubmitTaskResult, error) {
-		taskState, found := s.getTaskByID(taskID)
+		snapshot, _, found := s.getTaskByID(taskID)
 		if !found {
 			return SubmitTaskResult{}, ErrTaskNotFound
 		}
-		snapshot := snapshotTask(taskState)
 		return SubmitTaskResult{Task: snapshot, Completed: isTaskTerminal(snapshot.Status)}, nil
 	}
 
@@ -398,6 +388,16 @@ func (s *RegistryService) resolveSubmitTaskResult(
 	}
 }
 
+func (s *RegistryService) handleTaskTransitionError(taskID, stage, msg string, err error) {
+	if err == nil || errors.Is(err, ErrTaskTransitionNotApplied) {
+		return
+	}
+	slog.Error(msg, "task_id", taskID, "error", err)
+	if failErr := s.failTaskOnPersistenceError(taskID, stage, err); failErr != nil {
+		slog.Error("failed to persist fallback task failure", "task_id", taskID, "stage", stage, "error", failErr)
+	}
+}
+
 func (s *RegistryService) executeTask(
 	ctx context.Context,
 	taskID string,
@@ -408,13 +408,7 @@ func (s *RegistryService) executeTask(
 	targetNodeID string,
 ) {
 	if err := s.markTaskDispatched(taskID); err != nil {
-		if errors.Is(err, ErrTaskTransitionNotApplied) {
-			return
-		}
-		slog.Error("failed to mark task dispatched", "task_id", taskID, "error", err)
-		if failErr := s.failTaskOnPersistenceError(taskID, "mark_dispatched", err); failErr != nil {
-			slog.Error("failed to persist fallback task failure", "task_id", taskID, "stage", "mark_dispatched", "error", failErr)
-		}
+		s.handleTaskTransitionError(taskID, "mark_dispatched", "failed to mark task dispatched", err)
 		return
 	}
 	var markRunningErr error
@@ -435,37 +429,15 @@ func (s *RegistryService) executeTask(
 		},
 	})
 	if markRunningErr != nil {
-		if errors.Is(markRunningErr, ErrTaskTransitionNotApplied) {
-			return
-		}
-		slog.Error("failed to mark task running", "task_id", taskID, "error", markRunningErr)
-		if failErr := s.failTaskOnPersistenceError(taskID, "mark_running", markRunningErr); failErr != nil {
-			slog.Error("failed to persist fallback task failure", "task_id", taskID, "stage", "mark_running", "error", failErr)
-		}
+		s.handleTaskTransitionError(taskID, "mark_running", "failed to mark task running", markRunningErr)
 		return
 	}
 	if err != nil {
-		if finishErr := s.finishTaskWithError(taskID, err); finishErr != nil {
-			if errors.Is(finishErr, ErrTaskTransitionNotApplied) {
-				return
-			}
-			slog.Error("failed to mark task terminal after dispatch error", "task_id", taskID, "error", finishErr)
-			if failErr := s.failTaskOnPersistenceError(taskID, "finish_error", finishErr); failErr != nil {
-				slog.Error("failed to persist fallback task failure", "task_id", taskID, "stage", "finish_error", "error", failErr)
-			}
-		}
+		s.handleTaskTransitionError(taskID, "finish_error", "failed to mark task terminal after dispatch error", s.finishTaskWithError(taskID, err))
 		return
 	}
 	if outcome.err != nil {
-		if finishErr := s.finishTaskWithError(taskID, outcome.err); finishErr != nil {
-			if errors.Is(finishErr, ErrTaskTransitionNotApplied) {
-				return
-			}
-			slog.Error("failed to mark task terminal after worker error", "task_id", taskID, "error", finishErr)
-			if failErr := s.failTaskOnPersistenceError(taskID, "finish_error", finishErr); failErr != nil {
-				slog.Error("failed to persist fallback task failure", "task_id", taskID, "stage", "finish_error", "error", failErr)
-			}
-		}
+		s.handleTaskTransitionError(taskID, "finish_error", "failed to mark task terminal after worker error", s.finishTaskWithError(taskID, outcome.err))
 		return
 	}
 
@@ -483,26 +455,12 @@ func (s *RegistryService) executeTask(
 
 	scopedResultPayload, scopedOK := s.restoreTaskResultOwnerScope(ownerID, capability, resultPayload)
 	if !scopedOK {
-		if err := s.finishTask(taskID, TaskStatusFailed, nil, taskOwnerScopeInvalidPayloadCode, taskOwnerScopeInvalidPayloadMessage, completedAt); err != nil {
-			if errors.Is(err, ErrTaskTransitionNotApplied) {
-				return
-			}
-			slog.Error("failed to mark task invalid scoped payload", "task_id", taskID, "error", err)
-			if failErr := s.failTaskOnPersistenceError(taskID, "finish_invalid_payload", err); failErr != nil {
-				slog.Error("failed to persist fallback task failure", "task_id", taskID, "stage", "finish_invalid_payload", "error", failErr)
-			}
-		}
+		s.handleTaskTransitionError(taskID, "finish_invalid_payload", "failed to mark task invalid scoped payload",
+			s.finishTask(taskID, TaskStatusFailed, nil, taskOwnerScopeInvalidPayloadCode, taskOwnerScopeInvalidPayloadMessage, completedAt))
 		return
 	}
-	if err := s.finishTask(taskID, TaskStatusSucceeded, scopedResultPayload, "", "", completedAt); err != nil {
-		if errors.Is(err, ErrTaskTransitionNotApplied) {
-			return
-		}
-		slog.Error("failed to mark task succeeded", "task_id", taskID, "error", err)
-		if failErr := s.failTaskOnPersistenceError(taskID, "finish_succeeded", err); failErr != nil {
-			slog.Error("failed to persist fallback task failure", "task_id", taskID, "stage", "finish_succeeded", "error", failErr)
-		}
-	}
+	s.handleTaskTransitionError(taskID, "finish_succeeded", "failed to mark task succeeded",
+		s.finishTask(taskID, TaskStatusSucceeded, scopedResultPayload, "", "", completedAt))
 }
 
 func (s *RegistryService) markTaskDispatched(taskID string) error {
@@ -586,11 +544,6 @@ func (s *RegistryService) finishTask(taskID string, statusValue TaskStatus, resu
 		completedAt = s.nowFn()
 	}
 
-	resultPayload := string(resultJSON)
-	if resultPayload == "" {
-		resultPayload = ""
-	}
-
 	queries := s.taskQueries()
 	if queries == nil {
 		s.completeTaskRuntime(taskID)
@@ -598,7 +551,7 @@ func (s *RegistryService) finishTask(taskID string, statusValue TaskStatus, resu
 	}
 	rows, err := queries.MarkTaskTerminal(context.Background(), sqlc.MarkTaskTerminalParams{
 		Status:            string(statusValue),
-		ResultJson:        resultPayload,
+		ResultJson:        string(resultJSON),
 		ErrorCode:         strings.TrimSpace(errorCode),
 		ErrorMessage:      strings.TrimSpace(errorMessage),
 		UpdatedAtUnixMs:   completedAt.UnixMilli(),
@@ -674,15 +627,6 @@ func (s *RegistryService) checkCapabilityAvailability(capability string, ownerID
 	return ErrNoWorkerCapacity
 }
 
-func (s *RegistryService) pruneExpiredTasks(now time.Time) error {
-	queries := s.taskQueries()
-	if s == nil || queries == nil {
-		return nil
-	}
-	_, err := queries.DeleteExpiredTerminalTasks(context.Background(), now.UnixMilli())
-	return err
-}
-
 func (s *RegistryService) maybePruneExpiredTasks(now time.Time) {
 	if s == nil {
 		return
@@ -698,8 +642,10 @@ func (s *RegistryService) maybePruneExpiredTasks(now time.Time) {
 			break
 		}
 	}
-	if err := s.pruneExpiredTasks(now); err != nil {
-		slog.Warn("task prune failed during submit", "error", err)
+	if queries := s.taskQueries(); queries != nil {
+		if _, err := queries.DeleteExpiredTerminalTasks(context.Background(), nowMS); err != nil {
+			slog.Warn("task prune failed during submit", "error", err)
+		}
 	}
 }
 
@@ -710,35 +656,33 @@ func (s *RegistryService) taskQueries() *sqlc.Queries {
 	return s.store.Persistence().Queries
 }
 
-func (s *RegistryService) getTaskByID(taskID string) (dbTaskSnapshot, bool) {
-	if s.taskQueries() == nil {
-		return dbTaskSnapshot{}, false
+func (s *RegistryService) getTaskByID(taskID string) (TaskSnapshot, string, bool) {
+	queries := s.taskQueries()
+	if queries == nil {
+		return TaskSnapshot{}, "", false
 	}
-	task, err := s.taskQueries().GetTaskByID(context.Background(), taskID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return dbTaskSnapshot{}, false
-	}
+	task, err := queries.GetTaskByID(context.Background(), taskID)
 	if err != nil {
-		return dbTaskSnapshot{}, false
+		return TaskSnapshot{}, "", false
 	}
-	return convertDBTask(task), true
+	snap, ownerID := convertDBTask(task)
+	return snap, ownerID, true
 }
 
-func (s *RegistryService) getTaskByOwnerAndRequest(ownerID string, requestID string) (dbTaskSnapshot, bool) {
-	if s.taskQueries() == nil {
-		return dbTaskSnapshot{}, false
+func (s *RegistryService) getTaskByOwnerAndRequest(ownerID string, requestID string) (TaskSnapshot, string, bool) {
+	queries := s.taskQueries()
+	if queries == nil {
+		return TaskSnapshot{}, "", false
 	}
-	task, err := s.taskQueries().GetTaskByOwnerAndRequest(context.Background(), sqlc.GetTaskByOwnerAndRequestParams{
+	task, err := queries.GetTaskByOwnerAndRequest(context.Background(), sqlc.GetTaskByOwnerAndRequestParams{
 		OwnerID:   ownerID,
 		RequestID: requestID,
 	})
-	if errors.Is(err, sql.ErrNoRows) {
-		return dbTaskSnapshot{}, false
-	}
 	if err != nil {
-		return dbTaskSnapshot{}, false
+		return TaskSnapshot{}, "", false
 	}
-	return convertDBTask(task), true
+	snap, owner := convertDBTask(task)
+	return snap, owner, true
 }
 
 func (s *RegistryService) setTaskRuntime(taskID string, record *taskRecord) {
@@ -766,62 +710,26 @@ func (s *RegistryService) completeTaskRuntime(taskID string) {
 	s.closeTaskRuntimeRecord(record)
 }
 
-type dbTaskSnapshot struct {
-	taskID       string
-	ownerID      string
-	requestID    string
-	commandID    string
-	capability   string
-	status       TaskStatus
-	resultJSON   []byte
-	errorCode    string
-	errorMessage string
-	createdAt    time.Time
-	updatedAt    time.Time
-	deadlineAt   time.Time
-	completedAt  *time.Time
-	expiresAt    time.Time
-}
-
-func convertDBTask(task sqlc.Task) dbTaskSnapshot {
+func convertDBTask(task sqlc.Task) (TaskSnapshot, string) {
 	var completedAt *time.Time
 	if task.CompletedAtUnixMs > 0 {
 		completed := time.UnixMilli(task.CompletedAtUnixMs)
 		completedAt = &completed
 	}
-	return dbTaskSnapshot{
-		taskID:       task.TaskID,
-		ownerID:      task.OwnerID,
-		requestID:    task.RequestID,
-		commandID:    task.CommandID,
-		capability:   task.Capability,
-		status:       TaskStatus(task.Status),
-		resultJSON:   []byte(task.ResultJson),
-		errorCode:    task.ErrorCode,
-		errorMessage: task.ErrorMessage,
-		createdAt:    time.UnixMilli(task.CreatedAtUnixMs),
-		updatedAt:    time.UnixMilli(task.UpdatedAtUnixMs),
-		deadlineAt:   time.UnixMilli(task.DeadlineAtUnixMs),
-		completedAt:  completedAt,
-		expiresAt:    time.UnixMilli(task.ExpiresAtUnixMs),
-	}
-}
-
-func snapshotTask(task dbTaskSnapshot) TaskSnapshot {
 	return TaskSnapshot{
-		TaskID:       task.taskID,
-		RequestID:    task.requestID,
-		CommandID:    task.commandID,
-		Capability:   task.capability,
-		Status:       task.status,
-		ResultJSON:   append([]byte(nil), task.resultJSON...),
-		ErrorCode:    task.errorCode,
-		ErrorMessage: task.errorMessage,
-		CreatedAt:    task.createdAt,
-		UpdatedAt:    task.updatedAt,
-		DeadlineAt:   task.deadlineAt,
-		CompletedAt:  task.completedAt,
-	}
+		TaskID:       task.TaskID,
+		RequestID:    task.RequestID,
+		CommandID:    task.CommandID,
+		Capability:   task.Capability,
+		Status:       TaskStatus(task.Status),
+		ResultJSON:   []byte(task.ResultJson),
+		ErrorCode:    task.ErrorCode,
+		ErrorMessage: task.ErrorMessage,
+		CreatedAt:    time.UnixMilli(task.CreatedAtUnixMs),
+		UpdatedAt:    time.UnixMilli(task.UpdatedAtUnixMs),
+		DeadlineAt:   time.UnixMilli(task.DeadlineAtUnixMs),
+		CompletedAt:  completedAt,
+	}, task.OwnerID
 }
 
 func isTaskTerminal(statusValue TaskStatus) bool {

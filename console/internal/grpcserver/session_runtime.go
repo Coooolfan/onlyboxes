@@ -3,6 +3,8 @@ package grpcserver
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -132,11 +134,7 @@ func (s *activeSession) recoveryCandidateSnapshot() map[string]int64 {
 	}
 	s.recoveryMu.RLock()
 	defer s.recoveryMu.RUnlock()
-	out := make(map[string]int64, len(s.recoveryCandidates))
-	for sessionID, lease := range s.recoveryCandidates {
-		out[sessionID] = lease
-	}
-	return out
+	return maps.Clone(s.recoveryCandidates)
 }
 
 func (s *activeSession) markRecoveryComplete() {
@@ -154,10 +152,11 @@ func (s *activeSession) setRecoveryResults(results map[string]registryv1.Termina
 	}
 	s.recoveryMu.Lock()
 	defer s.recoveryMu.Unlock()
-	s.recoveryResults = make(map[string]registryv1.TerminalSessionRecoveryResult_Status, len(results))
-	for sessionID, status := range results {
-		s.recoveryResults[sessionID] = status
+	if results == nil {
+		s.recoveryResults = map[string]registryv1.TerminalSessionRecoveryResult_Status{}
+		return
 	}
+	s.recoveryResults = maps.Clone(results)
 }
 
 func (s *activeSession) matchesRecoveryResults(report *registryv1.TerminalSessionRecoveryReport) bool {
@@ -410,7 +409,7 @@ func (s *activeSession) resolvePending(result *registryv1.CommandResult) {
 			Message: commandErr.GetMessage(),
 		}
 	} else if payload := result.GetPayloadJson(); len(payload) > 0 {
-		outcome.payloadJSON = append([]byte(nil), payload...)
+		outcome.payloadJSON = slices.Clone(payload)
 		if message, ok := parseEchoPayload(payload); ok {
 			outcome.message = message
 		}

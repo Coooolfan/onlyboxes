@@ -86,7 +86,7 @@ func (s *Store) listFilteredViews(
 
 	filtered := make([]WorkerView, 0, len(nodes))
 	normalizedOwnerID := strings.TrimSpace(ownerID)
-	normalizedWorkerType := normalizeWorkerType(workerType)
+	normalizedWorkerType := normalizeLower(workerType)
 	for _, node := range nodes {
 		worker := Worker{
 			NodeID:       node.NodeID,
@@ -216,7 +216,7 @@ func (s *Store) StatsScoped(
 
 func (s *Store) ListNodeIDsByOwnerAndType(ownerID string, workerType string) []string {
 	trimmedOwnerID := strings.TrimSpace(ownerID)
-	normalizedWorkerType := normalizeWorkerType(workerType)
+	normalizedWorkerType := normalizeLower(workerType)
 	if trimmedOwnerID == "" || normalizedWorkerType == "" || s == nil || s.queries == nil {
 		return []string{}
 	}
@@ -239,8 +239,8 @@ func (s *Store) ListOnlineNodeIDsByOwnerTypeAndCapability(
 	offlineTTL time.Duration,
 ) []string {
 	trimmedOwnerID := strings.TrimSpace(ownerID)
-	normalizedWorkerType := normalizeWorkerType(workerType)
-	normalizedCapability := normalizeCapabilityName(capability)
+	normalizedWorkerType := normalizeLower(workerType)
+	normalizedCapability := normalizeLower(capability)
 	if trimmedOwnerID == "" || normalizedWorkerType == "" || normalizedCapability == "" || s == nil || s.queries == nil {
 		return []string{}
 	}
@@ -261,7 +261,7 @@ func (s *Store) ListOnlineNodeIDsByOwnerTypeAndCapability(
 }
 
 func (s *Store) ListOnlineNodeIDsByCapability(capability string, now time.Time, offlineTTL time.Duration) []string {
-	trimmed := normalizeCapabilityName(capability)
+	trimmed := normalizeLower(capability)
 	if trimmed == "" || s == nil || s.queries == nil {
 		return []string{}
 	}

@@ -1,6 +1,8 @@
 package registry
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,16 +22,6 @@ func statusOf(lastSeenAt time.Time, now time.Time, offlineTTL time.Duration) Wor
 		return StatusOnline
 	}
 	return StatusOffline
-}
-
-func cloneWorker(worker Worker) Worker {
-	worker.Capabilities = cloneCapabilities(worker.Capabilities)
-	worker.Labels = cloneMap(worker.Labels)
-	return worker
-}
-
-func resolveProtoCapabilities(capabilities []*registryv1.CapabilityDeclaration) []CapabilityDeclaration {
-	return cloneProtoCapabilities(capabilities)
 }
 
 func cloneProtoCapabilities(capabilities []*registryv1.CapabilityDeclaration) []CapabilityDeclaration {
@@ -57,20 +49,14 @@ func cloneCapabilities(capabilities []CapabilityDeclaration) []CapabilityDeclara
 	if len(capabilities) == 0 {
 		return []CapabilityDeclaration{}
 	}
-	cloned := make([]CapabilityDeclaration, len(capabilities))
-	copy(cloned, capabilities)
-	return cloned
+	return slices.Clone(capabilities)
 }
 
 func cloneMap(input map[string]string) map[string]string {
 	if len(input) == 0 {
 		return map[string]string{}
 	}
-	cloned := make(map[string]string, len(input))
-	for k, v := range input {
-		cloned[k] = v
-	}
-	return cloned
+	return maps.Clone(input)
 }
 
 func mergeLabels(base map[string]string, override map[string]string) map[string]string {
@@ -104,27 +90,13 @@ func shortNodeID(nodeID string) string {
 	return nodeID[:8]
 }
 
-func hasCapability(capabilities []CapabilityDeclaration, expected string) bool {
-	for _, capability := range capabilities {
-		if strings.EqualFold(strings.TrimSpace(capability.Name), expected) {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizeCapabilityName(capability string) string {
-	return strings.TrimSpace(strings.ToLower(capability))
-}
-
-func normalizeWorkerType(workerType string) string {
-	return strings.TrimSpace(strings.ToLower(workerType))
+func normalizeLower(value string) string {
+	return strings.TrimSpace(strings.ToLower(value))
 }
 
 func resolveWorkerType(labels map[string]string) string {
-	value := ""
-	if labels != nil {
-		value = labels[LabelWorkerTypeKey]
+	if labels == nil {
+		return ""
 	}
-	return normalizeWorkerType(value)
+	return normalizeLower(labels[LabelWorkerTypeKey])
 }

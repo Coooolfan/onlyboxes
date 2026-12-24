@@ -15,7 +15,7 @@ import (
 func TestRenewTerminalSessionLeaseDispatchesToBoundWorkerAndPersists(t *testing.T) {
 	now := time.UnixMilli(1_730_000_000_000)
 	store := registrytest.NewStore(t)
-	service := NewRegistryService(store, nil, 5, 15, time.Minute)
+	service := NewRegistryService(store, nil, 5, 15)
 	service.nowFn = func() time.Time { return now }
 	scopedSessionID := scopeTerminalSessionID("owner-a", "session-a")
 	service.terminalSessionToNode[scopedSessionID] = terminalSessionRoute{
@@ -75,7 +75,7 @@ func TestRenewTerminalSessionLeaseDispatchesToBoundWorkerAndPersists(t *testing.
 }
 
 func TestTerminalLeaseRenewCapabilityCannotBeSubmittedAsUserTask(t *testing.T) {
-	service := NewRegistryService(nil, nil, 5, 15, time.Minute)
+	service := NewRegistryService(nil, nil, 5, 15)
 	_, err := service.SubmitTask(context.Background(), SubmitTaskRequest{
 		OwnerID: "owner-a", Capability: "terminalLeaseRenew", InputJSON: []byte(`{"session_id":"session-a","lease_ttl_sec":300}`),
 	})

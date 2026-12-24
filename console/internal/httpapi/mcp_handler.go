@@ -11,6 +11,15 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/config"
 )
 
+func normalizeToolCapabilityKey(value string) string {
+	return strings.TrimSpace(strings.ToLower(value))
+}
+
+func isCapabilityHidden(hiddenTools map[string]bool, capability string) bool {
+	key := normalizeToolCapabilityKey(capability)
+	return key != "" && hiddenTools[key]
+}
+
 func NewMCPHandler(
 	dispatcher CommandDispatcher,
 	hiddenTools map[string]bool,
@@ -32,49 +41,29 @@ func NewMCPHandler(
 		},
 	})
 
-	resolveOverride := func(tool string) config.MCPToolOverride {
-		if toolOverrides == nil {
-			return config.MCPToolOverride{}
-		}
-		return toolOverrides[tool]
+	builtinDefaultNames := map[string]struct{}{
+		"echo":         {},
+		"pythonExec":   {},
+		"terminalExec": {},
+		"computerUse":  {},
+		"readImage":    {},
+		"exportFile":   {},
 	}
-
-	// builtinDefaultNames captures every tool's source-level Name. It is used to
-	// reject overrides that collide with another capability's built-in default,
-	// so that e.g. CONSOLE_MCP_TOOL_ECHO_NAME=pythonExec falls back instead of
-	// shadowing pythonExec.
-	builtinDefaultNames := map[string]string{
-		"echo":         "echo",
-		"pythonExec":   "pythonExec",
-		"terminalExec": "terminalExec",
-		"computerUse":  "computerUse",
-		"readImage":    "readImage",
-		"exportFile":   "exportFile",
-	}
-	defaultNameToCap := make(map[string]string, len(builtinDefaultNames))
-	for capID, def := range builtinDefaultNames {
-		defaultNameToCap[def] = capID
-	}
-	// nameToCapabilityID maps the FINAL exposed tool name (post-override) back
-	// to the internal capability ID. Used by the hiddenTools middleware so
-	// filtering keeps working when an override renames a tool.
 	nameToCapabilityID := make(map[string]string, len(builtinDefaultNames))
-	resolveExposedName := func(capabilityID, defaultName string, override *string) string {
-		final := applyToolNameOverride(defaultName, override, logger, capabilityID)
-		if final != defaultName {
-			if other, ok := defaultNameToCap[final]; ok && other != capabilityID {
+	resolveExposedName := func(capabilityID string, override *string) string {
+		final := applyToolNameOverride(capabilityID, override, logger, capabilityID)
+		if final != capabilityID {
+			if _, ok := builtinDefaultNames[final]; ok {
 				logger.Warn("MCP tool name override collides with another tool's built-in name; falling back to default",
-					"tool", capabilityID, "override", final, "conflictsWith", other)
-				final = defaultName
+					"tool", capabilityID, "override", final, "conflictsWith", final)
+				final = capabilityID
 			} else if owner, ok := nameToCapabilityID[final]; ok && owner != capabilityID {
 				logger.Warn("MCP tool name override already in use by another tool; falling back to default",
 					"tool", capabilityID, "override", final, "owner", owner)
-				final = defaultName
+				final = capabilityID
 			}
 		}
 		if owner, ok := nameToCapabilityID[final]; ok && owner != capabilityID {
-			// Fallback also conflicts (another capability already grabbed this
-			// default name via override). Refuse to register a duplicate.
 			logger.Error("MCP tool default name already taken by another tool's override; aborting MCP server registration",
 				"tool", capabilityID, "name", final, "owner", owner)
 			panic("onlyboxes: duplicate MCP tool name " + final + " for capability " + capabilityID)
@@ -83,125 +72,57 @@ func NewMCPHandler(
 		return final
 	}
 
-	echoOverride := resolveOverride("echo")
-	echoName := resolveExposedName("echo", "echo", echoOverride.Name)
-	echoTitle := applyToolTitleOverride(mcpEchoToolTitle, echoOverride.Title, logger, "echo")
-	mcp.AddTool(server, &mcp.Tool{
-		Title:       echoTitle,
-		Name:        echoName,
-		Description: applyToolDescriptionOverride(mcpEchoToolDescription, echoOverride.Description, logger, "echo"),
-		Annotations: &mcp.ToolAnnotations{
-			Title:           echoTitle,
-			ReadOnlyHint:    true,
-			IdempotentHint:  true,
-			DestructiveHint: boolPtr(false),
-			OpenWorldHint:   boolPtr(false),
-		},
-		InputSchema:  applyInputSchemaOverride(mcpEchoInputSchema, echoOverride.ParamDescriptions, logger, "echo"),
-		OutputSchema: mcpEchoOutputSchema,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpEchoToolInput) (*mcp.CallToolResult, mcpEchoToolOutput, error) {
-		return handleMCPEchoTool(ctx, dispatcher, input)
-	})
-
-	pyOverride := resolveOverride("pythonExec")
-	pyTitle := applyToolTitleOverride(mcpPythonExecToolTitle, pyOverride.Title, logger, "pythonExec")
-	pyName := resolveExposedName("pythonExec", "pythonExec", pyOverride.Name)
-	mcp.AddTool(server, &mcp.Tool{
-		Title:       pyTitle,
-		Name:        pyName,
-		Description: applyToolDescriptionOverride(mcpPythonExecToolDescription, pyOverride.Description, logger, "pythonExec"),
-		Annotations: &mcp.ToolAnnotations{
-			Title:           pyTitle,
-			ReadOnlyHint:    false,
-			DestructiveHint: boolPtr(true),
-			IdempotentHint:  false,
-			OpenWorldHint:   boolPtr(true),
-		},
-		InputSchema:  applyInputSchemaOverride(mcpPythonExecInputSchema, pyOverride.ParamDescriptions, logger, "pythonExec"),
-		OutputSchema: mcpPythonExecOutputSchema,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpPythonExecToolInput) (*mcp.CallToolResult, mcpPythonExecToolOutput, error) {
-		return handleMCPPythonExecTool(ctx, dispatcher, input)
-	})
-
-	termOverride := resolveOverride("terminalExec")
-	termTitle := applyToolTitleOverride(mcpTerminalExecToolTitle, termOverride.Title, logger, "terminalExec")
-	termName := resolveExposedName("terminalExec", "terminalExec", termOverride.Name)
-	mcp.AddTool(server, &mcp.Tool{
-		Title:       termTitle,
-		Name:        termName,
-		Description: applyToolDescriptionOverride(mcpTerminalExecToolDescription, termOverride.Description, logger, "terminalExec"),
-		Annotations: &mcp.ToolAnnotations{
-			Title:           termTitle,
-			ReadOnlyHint:    false,
-			DestructiveHint: boolPtr(true),
-			IdempotentHint:  false,
-			OpenWorldHint:   boolPtr(true),
-		},
-		InputSchema:  applyInputSchemaOverride(mcpTerminalExecInputSchema, termOverride.ParamDescriptions, logger, "terminalExec"),
-		OutputSchema: mcpTerminalExecOutputSchema,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpTerminalExecToolInput) (*mcp.CallToolResult, mcpTerminalExecToolOutput, error) {
-		return handleMCPTerminalExecTool(ctx, dispatcher, input)
-	})
-
-	cuOverride := resolveOverride("computerUse")
-	cuTitle := applyToolTitleOverride(mcpComputerUseToolTitle, cuOverride.Title, logger, "computerUse")
-	cuName := resolveExposedName("computerUse", "computerUse", cuOverride.Name)
-	mcp.AddTool(server, &mcp.Tool{
-		Title:       cuTitle,
-		Name:        cuName,
-		Description: applyToolDescriptionOverride(mcpComputerUseToolDescription, cuOverride.Description, logger, "computerUse"),
-		Annotations: &mcp.ToolAnnotations{
-			Title:           cuTitle,
-			ReadOnlyHint:    false,
-			DestructiveHint: boolPtr(true),
-			IdempotentHint:  false,
-			OpenWorldHint:   boolPtr(true),
-		},
-		InputSchema:  applyInputSchemaOverride(mcpComputerUseInputSchema, cuOverride.ParamDescriptions, logger, "computerUse"),
-		OutputSchema: mcpComputerUseOutputSchema,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpComputerUseToolInput) (*mcp.CallToolResult, mcpComputerUseToolOutput, error) {
-		return handleMCPComputerUseTool(ctx, dispatcher, input)
-	})
-
-	riOverride := resolveOverride("readImage")
-	riTitle := applyToolTitleOverride(mcpReadImageToolTitle, riOverride.Title, logger, "readImage")
-	riName := resolveExposedName("readImage", "readImage", riOverride.Name)
-	mcp.AddTool(server, &mcp.Tool{
-		Title:       riTitle,
-		Name:        riName,
-		Description: applyToolDescriptionOverride(mcpReadImageToolDescription, riOverride.Description, logger, "readImage"),
-		Annotations: &mcp.ToolAnnotations{
-			Title:           riTitle,
-			ReadOnlyHint:    true,
-			DestructiveHint: boolPtr(false),
-			IdempotentHint:  true,
-			OpenWorldHint:   boolPtr(false),
-		},
-		InputSchema: applyInputSchemaOverride(mcpReadImageInputSchema, riOverride.ParamDescriptions, logger, "readImage"),
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpReadImageToolInput) (*mcp.CallToolResult, any, error) {
-		return handleMCPReadImageTool(ctx, dispatcher, computerUseSessionIDPrefix, input)
-	})
-
-	if exportStore != nil && strings.TrimSpace(exportPrefix) != "" {
-		efOverride := resolveOverride("exportFile")
-		efTitle := applyToolTitleOverride(mcpExportFileToolTitle, efOverride.Title, logger, "exportFile")
-		efName := resolveExposedName("exportFile", "exportFile", efOverride.Name)
-		mcp.AddTool(server, &mcp.Tool{
-			Title:       efTitle,
-			Name:        efName,
-			Description: applyToolDescriptionOverride(mcpExportFileToolDescription, efOverride.Description, logger, "exportFile"),
+	buildTool := func(
+		capID, defaultTitle, defaultDesc string,
+		readOnly, destructive, idempotent, openWorld bool,
+		inputSchema, outputSchema map[string]any,
+	) *mcp.Tool {
+		override := toolOverrides[capID]
+		title := applyToolStringOverride("title", defaultTitle, override.Title, logger, capID)
+		tool := &mcp.Tool{
+			Title:       title,
+			Name:        resolveExposedName(capID, override.Name),
+			Description: applyToolStringOverride("description", defaultDesc, override.Description, logger, capID),
 			Annotations: &mcp.ToolAnnotations{
-				Title:           efTitle,
-				ReadOnlyHint:    true,
-				DestructiveHint: boolPtr(false),
-				IdempotentHint:  false,
-				OpenWorldHint:   boolPtr(false),
+				Title:           title,
+				ReadOnlyHint:    readOnly,
+				DestructiveHint: boolPtr(destructive),
+				IdempotentHint:  idempotent,
+				OpenWorldHint:   boolPtr(openWorld),
 			},
-			InputSchema:  applyInputSchemaOverride(mcpExportFileInputSchema, efOverride.ParamDescriptions, logger, "exportFile"),
-			OutputSchema: exportFileOutputSchemaForMode(exportReturnSchema),
-		}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpExportFileToolInput) (*mcp.CallToolResult, mcpExportFileToolOutput, error) {
-			return handleMCPExportFileTool(ctx, dispatcher, exportStore, exportPrefix, exportUploadTTL, exportDownloadTTL, exportReturnSchema, computerUseSessionIDPrefix, input)
+			InputSchema: applyInputSchemaOverride(inputSchema, override.ParamDescriptions, logger, capID),
+		}
+		if outputSchema != nil {
+			tool.OutputSchema = outputSchema
+		}
+		return tool
+	}
+
+	mcp.AddTool(server, buildTool("echo", mcpEchoToolTitle, mcpEchoToolDescription, true, false, true, false, mcpEchoInputSchema, mcpEchoOutputSchema),
+		func(ctx context.Context, _ *mcp.CallToolRequest, input mcpEchoToolInput) (*mcp.CallToolResult, mcpEchoToolOutput, error) {
+			return handleMCPEchoTool(ctx, dispatcher, input)
 		})
+	mcp.AddTool(server, buildTool("pythonExec", mcpPythonExecToolTitle, mcpPythonExecToolDescription, false, true, false, true, mcpPythonExecInputSchema, mcpPythonExecOutputSchema),
+		func(ctx context.Context, _ *mcp.CallToolRequest, input mcpPythonExecToolInput) (*mcp.CallToolResult, mcpPythonExecToolOutput, error) {
+			return handleMCPPythonExecTool(ctx, dispatcher, input)
+		})
+	mcp.AddTool(server, buildTool("terminalExec", mcpTerminalExecToolTitle, mcpTerminalExecToolDescription, false, true, false, true, mcpTerminalExecInputSchema, mcpTerminalExecOutputSchema),
+		func(ctx context.Context, _ *mcp.CallToolRequest, input mcpTerminalExecToolInput) (*mcp.CallToolResult, mcpTerminalExecToolOutput, error) {
+			return handleMCPTerminalExecTool(ctx, dispatcher, input)
+		})
+	mcp.AddTool(server, buildTool("computerUse", mcpComputerUseToolTitle, mcpComputerUseToolDescription, false, true, false, true, mcpComputerUseInputSchema, mcpComputerUseOutputSchema),
+		func(ctx context.Context, _ *mcp.CallToolRequest, input mcpComputerUseToolInput) (*mcp.CallToolResult, mcpComputerUseToolOutput, error) {
+			return handleMCPComputerUseTool(ctx, dispatcher, input)
+		})
+	mcp.AddTool(server, buildTool("readImage", mcpReadImageToolTitle, mcpReadImageToolDescription, true, false, true, false, mcpReadImageInputSchema, nil),
+		func(ctx context.Context, _ *mcp.CallToolRequest, input mcpReadImageToolInput) (*mcp.CallToolResult, any, error) {
+			return handleMCPReadImageTool(ctx, dispatcher, computerUseSessionIDPrefix, input)
+		})
+	if exportStore != nil && strings.TrimSpace(exportPrefix) != "" {
+		mcp.AddTool(server, buildTool("exportFile", mcpExportFileToolTitle, mcpExportFileToolDescription, true, false, false, false, mcpExportFileInputSchema, exportFileOutputSchemaForMode(exportReturnSchema)),
+			func(ctx context.Context, _ *mcp.CallToolRequest, input mcpExportFileToolInput) (*mcp.CallToolResult, mcpExportFileToolOutput, error) {
+				return handleMCPExportFileTool(ctx, dispatcher, exportStore, exportPrefix, exportUploadTTL, exportDownloadTTL, exportReturnSchema, computerUseSessionIDPrefix, input)
+			})
 	}
 
 	if len(hiddenTools) > 0 {
@@ -224,10 +145,9 @@ func NewMCPHandler(
 					if !ok {
 						capID = tool.Name
 					}
-					if isCapabilityHidden(hiddenTools, capID) {
-						continue
+					if !isCapabilityHidden(hiddenTools, capID) {
+						filtered = append(filtered, tool)
 					}
-					filtered = append(filtered, tool)
 				}
 				listResult.Tools = filtered
 				return listResult, nil

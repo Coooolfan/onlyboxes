@@ -30,10 +30,9 @@ type Options struct {
 }
 
 type DB struct {
-	SQL           *sql.DB
-	Queries       *sqlc.Queries
-	Hasher        *Hasher
-	TaskRetention time.Duration
+	SQL     *sql.DB
+	Queries *sqlc.Queries
+	Hasher  *Hasher
 }
 
 var gooseSetupOnce sync.Once
@@ -103,10 +102,9 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 
 	cleanupOnErr = false
 	return &DB{
-		SQL:           db,
-		Queries:       queries,
-		Hasher:        hasher,
-		TaskRetention: time.Duration(taskRetentionDays) * 24 * time.Hour,
+		SQL:     db,
+		Queries: queries,
+		Hasher:  hasher,
 	}, nil
 }
 
