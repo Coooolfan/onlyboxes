@@ -137,6 +137,15 @@ function writeHtmlFile(targetFile, html) {
 }
 
 const clientEntry = findClientEntry()
+function escapeXml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
+}
+
 const pages = serverEntry.getPrerenderPages()
 const sitemapEntries = []
 
@@ -157,8 +166,8 @@ for (const page of pages) {
       : [{ hrefLang: 'x-default', href: renderedPage.seo.canonical }]
     sitemapEntries.push([
       '  <url>',
-      `    <loc>${renderedPage.seo.canonical}</loc>`,
-      ...alternates.map((alt) => `    <xhtml:link rel="alternate" hreflang="${alt.hrefLang}" href="${alt.href}"/>`),
+      `    <loc>${escapeXml(renderedPage.seo.canonical)}</loc>`,
+      ...alternates.map((alt) => `    <xhtml:link rel="alternate" hreflang="${escapeXml(alt.hrefLang)}" href="${escapeXml(alt.href)}"/>`),
       '  </url>',
     ].join('\n'))
   }

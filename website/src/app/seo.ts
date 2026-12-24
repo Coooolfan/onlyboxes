@@ -24,9 +24,11 @@ function toAbsoluteUrl(pathname: string) {
 function buildDocsAlternates(locale: DocsLocale, slug: string) {
   const currentPath = getDocHref(locale, slug)
   const otherLocale = getOtherDocsLocale(locale)
-  const defaultHref = getDocEntry(defaultDocsLocale, slug)
-    ? getDocHref(defaultDocsLocale, slug)
-    : currentPath
+  const defaultHref = slug === ''
+    ? '/docs/'
+    : getDocEntry(defaultDocsLocale, slug)
+      ? getDocHref(defaultDocsLocale, slug)
+      : currentPath
   const links: AlternateLink[] = [{ href: toAbsoluteUrl(currentPath), hrefLang: locale }]
 
   if (getDocEntry(otherLocale, slug)) {

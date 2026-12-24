@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, Copy } from 'lucide-react'
 
 interface CopyButtonProps {
@@ -10,15 +10,34 @@ interface CopyButtonProps {
 
 export function CopyButton({ getText, ariaLabel, className, iconClassName = 'h-3.5 w-3.5' }: CopyButtonProps) {
   const [copied, setCopied] = useState(false)
+  const resetTimerRef = useRef<number | null>(null)
 
-  const handleCopy = () => {
-    void navigator.clipboard.writeText(getText())
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current)
+      }
+    }
+  }, [])
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(getText())
+    } catch {
+      return
+    }
     setCopied(true)
-    window.setTimeout(() => setCopied(false), 2000)
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current)
+    }
+    resetTimerRef.current = window.setTimeout(() => {
+      resetTimerRef.current = null
+      setCopied(false)
+    }, 2000)
   }
 
   return (
-    <button type="button" onClick={handleCopy} aria-label={ariaLabel} className={className}>
+    <button type="button" onClick={() => void handleCopy()} aria-label={ariaLabel} className={className}>
       {copied ? <Check className={iconClassName} /> : <Copy className={iconClassName} />}
     </button>
   )
