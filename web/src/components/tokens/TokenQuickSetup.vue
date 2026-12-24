@@ -35,7 +35,7 @@ function selectSnippet(key: MCPSnippetKey): void {
     <div
       role="tablist"
       aria-label="Token quick setup snippets"
-      class="ui-inset-surface grid grid-cols-3 gap-2 rounded-default border p-2 max-[700px]:grid-cols-1"
+      class="grid grid-cols-3 gap-2 rounded-default border border-stroke bg-surface-soft p-2 max-[700px]:grid-cols-1"
     >
       <button
         v-for="snippet in snippets"
@@ -44,7 +44,11 @@ function selectSnippet(key: MCPSnippetKey): void {
         role="tab"
         :aria-selected="activeKey === snippet.key"
         class="ui-focusable cursor-pointer rounded-default border px-3 py-2 text-left transition-[background-color,border-color,color,box-shadow] duration-200"
-        :class="activeKey === snippet.key ? 'ui-tab-active' : 'ui-tab-inactive'"
+        :class="
+          activeKey === snippet.key
+            ? 'border-accent bg-surface text-primary shadow-card'
+            : 'border-transparent bg-transparent text-secondary hover:border-stroke hover:bg-surface hover:text-primary'
+        "
         @click="selectSnippet(snippet.key)"
       >
         <span class="block font-mono text-[11px] lowercase">{{ snippet.label }}</span>
@@ -52,7 +56,10 @@ function selectSnippet(key: MCPSnippetKey): void {
       </button>
     </div>
 
-    <div v-if="activeSnippet" class="ui-inset-surface grid gap-2.5 rounded-default border p-3">
+    <div
+      v-if="activeSnippet"
+      class="grid gap-2.5 rounded-default border border-stroke bg-surface-soft p-3"
+    >
       <code
         class="ui-code-block token-usage-value block rounded-default border p-3 font-mono text-xs leading-[1.55] break-all whitespace-pre-wrap"
         >{{ activeSnippet.value }}</code

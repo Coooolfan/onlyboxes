@@ -1,4 +1,4 @@
-import { parseAPIError, request } from '@/services/http'
+import { requestJSON, requestVoid } from '@/services/http'
 import type {
   APIKeyCreateInput,
   APIKeyCreateResponse,
@@ -20,18 +20,10 @@ export async function fetchWorkersAPI(
   pageSize: number,
   signal: AbortSignal,
 ): Promise<WorkerListResponse> {
-  const query = new URLSearchParams({
-    status,
-    page: String(page),
-    page_size: String(pageSize),
+  const query = new URLSearchParams({ status, page: String(page), page_size: String(pageSize) })
+  const payload = await requestJSON<Partial<WorkerListResponse>>(`/api/v1/workers?${query}`, {
+    signal,
   })
-
-  const response = await request(`/api/v1/workers?${query.toString()}`, { signal })
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
-
-  const payload = (await response.json()) as WorkerListResponse
   return {
     items: payload.items ?? [],
     total: payload.total ?? 0,
@@ -45,13 +37,10 @@ export async function fetchWorkerStatsAPI(
   signal: AbortSignal,
 ): Promise<WorkerStatsResponse> {
   const query = new URLSearchParams({ stale_after_sec: String(staleAfterSec) })
-
-  const response = await request(`/api/v1/workers/stats?${query.toString()}`, { signal })
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
-
-  const payload = (await response.json()) as WorkerStatsResponse
+  const payload = await requestJSON<Partial<WorkerStatsResponse>>(
+    `/api/v1/workers/stats?${query}`,
+    { signal },
+  )
   return {
     total: payload.total ?? 0,
     online: payload.online ?? 0,
@@ -63,12 +52,9 @@ export async function fetchWorkerStatsAPI(
 }
 
 export async function fetchWorkerInflightAPI(signal: AbortSignal): Promise<WorkerInflightResponse> {
-  const response = await request('/api/v1/workers/inflight', { signal })
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
-
-  const payload = (await response.json()) as WorkerInflightResponse
+  const payload = await requestJSON<Partial<WorkerInflightResponse>>('/api/v1/workers/inflight', {
+    signal,
+  })
   return {
     workers: (payload.workers ?? []).map((worker) => ({
       node_id: worker.node_id ?? '',
@@ -82,139 +68,61 @@ export async function fetchWorkerInflightAPI(signal: AbortSignal): Promise<Worke
 export async function createWorkerAPI(
   workerType: WorkerType,
 ): Promise<WorkerStartupCommandResponse> {
-  const response = await request('/api/v1/workers', {
+  const payload = await requestJSON<Partial<WorkerStartupCommandResponse>>('/api/v1/workers', {
     method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      type: workerType,
-    }),
+    json: { type: workerType },
   })
-
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
-
-  const payload = (await response.json()) as WorkerStartupCommandResponse
   const nodeID = payload.node_id?.trim()
   const type = payload.type
   const workerSecret = payload.worker_secret?.trim()
   if (!nodeID || (type !== 'normal' && type !== 'worker-sys') || !workerSecret) {
     throw new Error('API returned invalid worker startup payload.')
   }
-
-  return {
-    node_id: nodeID,
-    type,
-    worker_secret: workerSecret,
-  }
+  return { node_id: nodeID, type, worker_secret: workerSecret }
 }
 
 export async function deleteWorkerAPI(nodeID: string): Promise<void> {
-  const response = await request(`/api/v1/workers/${encodeURIComponent(nodeID)}`, {
-    method: 'DELETE',
-  })
-
-  if (response.status === 204) {
-    return
-  }
-
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
+  await requestVoid(`/api/v1/workers/${encodeURIComponent(nodeID)}`, { method: 'DELETE' })
 }
 
 export async function fetchTrustedTokensAPI(
   signal: AbortSignal,
 ): Promise<TrustedTokenListResponse> {
-  const response = await request('/api/v1/tokens', { signal })
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
-
-  const payload = (await response.json()) as TrustedTokenListResponse
-  return {
-    items: payload.items ?? [],
-    total: payload.total ?? 0,
-  }
+  const payload = await requestJSON<Partial<TrustedTokenListResponse>>('/api/v1/tokens', { signal })
+  return { items: payload.items ?? [], total: payload.total ?? 0 }
 }
 
 export async function createTrustedTokenAPI(
   input: TrustedTokenCreateInput,
 ): Promise<TrustedTokenCreateResponse> {
-  const response = await request('/api/v1/tokens', {
+  const payload = await requestJSON<Partial<TrustedTokenCreateResponse>>('/api/v1/tokens', {
     method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      name: input.name,
-    }),
+    json: { name: input.name },
   })
-
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
-
-  const payload = (await response.json()) as TrustedTokenCreateResponse
   return {
     id: payload.id ?? '',
     name: payload.name ?? '',
     token: payload.token ?? '',
     token_masked: payload.token_masked ?? '',
-    generated: payload.generated ?? false,
     created_at: payload.created_at ?? '',
     updated_at: payload.updated_at ?? '',
   }
 }
 
 export async function deleteTrustedTokenAPI(tokenID: string): Promise<void> {
-  const response = await request(`/api/v1/tokens/${encodeURIComponent(tokenID)}`, {
-    method: 'DELETE',
-  })
-
-  if (response.status === 204) {
-    return
-  }
-
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
+  await requestVoid(`/api/v1/tokens/${encodeURIComponent(tokenID)}`, { method: 'DELETE' })
 }
 
 export async function fetchAPIKeysAPI(signal: AbortSignal): Promise<APIKeyListResponse> {
-  const response = await request('/api/v1/api-keys', { signal })
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
-
-  const payload = (await response.json()) as APIKeyListResponse
-  return {
-    items: payload.items ?? [],
-    total: payload.total ?? 0,
-  }
+  const payload = await requestJSON<Partial<APIKeyListResponse>>('/api/v1/api-keys', { signal })
+  return { items: payload.items ?? [], total: payload.total ?? 0 }
 }
 
 export async function createAPIKeyAPI(input: APIKeyCreateInput): Promise<APIKeyCreateResponse> {
-  const response = await request('/api/v1/api-keys', {
+  const payload = await requestJSON<Partial<APIKeyCreateResponse>>('/api/v1/api-keys', {
     method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      name: input.name,
-    }),
+    json: { name: input.name },
   })
-
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
-
-  const payload = (await response.json()) as APIKeyCreateResponse
   return {
     id: payload.id ?? '',
     name: payload.name ?? '',
@@ -226,15 +134,5 @@ export async function createAPIKeyAPI(input: APIKeyCreateInput): Promise<APIKeyC
 }
 
 export async function deleteAPIKeyAPI(keyID: string): Promise<void> {
-  const response = await request(`/api/v1/api-keys/${encodeURIComponent(keyID)}`, {
-    method: 'DELETE',
-  })
-
-  if (response.status === 204) {
-    return
-  }
-
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
+  await requestVoid(`/api/v1/api-keys/${encodeURIComponent(keyID)}`, { method: 'DELETE' })
 }

@@ -4,14 +4,12 @@ import { onBeforeRouteLeave } from 'vue-router'
 
 import PageHeader from '@/components/layout/PageHeader.vue'
 import AppAlert from '@/components/ui/AppAlert.vue'
-import WorkerBoxliteConfigForm from '@/components/worker-tool/WorkerBoxliteConfigForm.vue'
 import WorkerCommandPreviewPanel, {
   type PreviewMode,
 } from '@/components/worker-tool/WorkerCommandPreviewPanel.vue'
-import WorkerDockerConfigForm from '@/components/worker-tool/WorkerDockerConfigForm.vue'
 import WorkerProfileSelector from '@/components/worker-tool/WorkerProfileSelector.vue'
+import WorkerSandboxConfigForm from '@/components/worker-tool/WorkerSandboxConfigForm.vue'
 import WorkerSysConfigForm from '@/components/worker-tool/WorkerSysConfigForm.vue'
-import { toWorkerIssues } from '@/components/worker-tool/issues'
 import { useCopyFeedback } from '@/composables/useCopyFeedback'
 import { useCallTimeoutSync, useTerminalLeaseClamp } from '@/composables/useWorkerConfigConstraints'
 import { consumePrefill } from '@/composables/useWorkerStartupPrefill'
@@ -49,7 +47,6 @@ useTerminalLeaseClamp(workerBoxliteConfig)
 
 const copyFeedback = useCopyFeedback({ fallbackErrorMessage: 'Failed to copy startup command.' })
 
-const issues = computed(() => toWorkerIssues(errorMessages.value, warningMessages.value))
 const copyDisabled = computed(() => !canCopyCommand.value || copyFeedback.busy.value)
 const downloadDisabled = computed(() => !canDownloadConfigFile.value)
 
@@ -109,14 +106,16 @@ onBeforeUnmount(() => {
 
         <div class="h-px bg-stroke/80"></div>
 
-        <WorkerDockerConfigForm
+        <WorkerSandboxConfigForm
           v-if="workerKind === 'worker-docker'"
+          kind="docker"
           :config="workerDockerConfig"
           :auto-call-timeout-sec="dockerAutoCallTimeoutSec"
           :show-prefilled-credential-hint="hasPrefilledCredentials"
         />
-        <WorkerBoxliteConfigForm
+        <WorkerSandboxConfigForm
           v-else-if="workerKind === 'worker-boxlite'"
+          kind="boxlite"
           :config="workerBoxliteConfig"
           :auto-call-timeout-sec="boxliteAutoCallTimeoutSec"
           :show-prefilled-credential-hint="hasPrefilledCredentials"
@@ -134,7 +133,8 @@ onBeforeUnmount(() => {
         v-model:preview-mode="previewMode"
         :command-text="commandText"
         :config-toml-text="configTomlText"
-        :issues="issues"
+        :errors="errorMessages"
+        :warnings="warningMessages"
         :copy-status="copyFeedback.status.value"
         :copy-disabled="copyDisabled"
         :download-disabled="downloadDisabled"

@@ -12,8 +12,6 @@ export interface UseCopyFeedbackOptions {
 
 export interface CopyFeedback {
   status: Ref<CopyStatus>
-  /** Key of the most recently copied payload, useful for lists of snippets. */
-  activeKey: Ref<string>
   busy: ComputedRef<boolean>
   copy: (value: string, key?: string) => Promise<boolean>
   statusFor: (key: string) => CopyStatus
@@ -85,7 +83,6 @@ export function useCopyFeedback(options: UseCopyFeedbackOptions = {}): CopyFeedb
 
   return {
     status,
-    activeKey,
     busy: computed(() => status.value === 'copying'),
     copy,
     statusFor,

@@ -4,11 +4,18 @@ import AppInput from '@/components/ui/AppInput.vue'
 import WorkerAdvancedSection from '@/components/worker-tool/WorkerAdvancedSection.vue'
 import WorkerCoreConfigFields from '@/components/worker-tool/WorkerCoreConfigFields.vue'
 import WorkerFieldGrid from '@/components/worker-tool/WorkerFieldGrid.vue'
-import { boxliteAdvancedFields } from '@/components/worker-tool/workerFieldSpecs'
-import type { WorkerBoxliteStartupConfig } from '@/types/worker-startup-tool'
+import {
+  boxliteAdvancedFields,
+  dockerAdvancedFields,
+} from '@/components/worker-tool/workerFieldSpecs'
+import type {
+  WorkerBoxliteStartupConfig,
+  WorkerDockerStartupConfig,
+} from '@/types/worker-startup-tool'
 
-const props = defineProps<{
-  config: WorkerBoxliteStartupConfig
+defineProps<{
+  kind: 'docker' | 'boxlite'
+  config: WorkerDockerStartupConfig | WorkerBoxliteStartupConfig
   autoCallTimeoutSec: number
   showPrefilledCredentialHint: boolean
 }>()
@@ -19,26 +26,30 @@ const props = defineProps<{
     <h2 class="m-0 text-base font-semibold">Core Configuration</h2>
 
     <WorkerCoreConfigFields
-      :config="props.config"
-      :auto-call-timeout-sec="props.autoCallTimeoutSec"
-      :show-prefilled-credential-hint="props.showPrefilledCredentialHint"
-      binary-path-placeholder="./onlyboxes-worker-boxlite"
+      :config="config"
+      :auto-call-timeout-sec="autoCallTimeoutSec"
+      :show-prefilled-credential-hint="showPrefilledCredentialHint"
+      :binary-path-placeholder="`./onlyboxes-worker-${kind}`"
     >
       <AppField
+        v-if="kind === 'boxlite'"
         label="WORKER_BOXLITE_HOME"
         hint="Optional home directory for local Boxlite state."
         span
       >
         <AppInput
-          v-model="props.config.boxliteHome"
+          v-model="(config as WorkerBoxliteStartupConfig).boxliteHome"
           trim
           placeholder="/var/lib/onlyboxes/boxlite"
         />
       </AppField>
     </WorkerCoreConfigFields>
 
-    <WorkerAdvancedSection test-id="boxlite-advanced-section">
-      <WorkerFieldGrid :config="props.config" :fields="boxliteAdvancedFields" />
+    <WorkerAdvancedSection :test-id="`${kind}-advanced-section`">
+      <WorkerFieldGrid
+        :config="config"
+        :fields="kind === 'docker' ? dockerAdvancedFields : boxliteAdvancedFields"
+      />
     </WorkerAdvancedSection>
   </div>
 </template>

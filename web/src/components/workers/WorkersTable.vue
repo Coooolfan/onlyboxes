@@ -86,7 +86,7 @@ const showSkeleton = computed(() => props.loading && props.workerRows.length ===
         <template v-if="showSkeleton">
           <tr v-for="row in 3" :key="`skeleton-${row}`" aria-hidden="true">
             <td v-for="column in columns" :key="column.key" class="ui-td">
-              <span class="ui-skeleton block h-4 w-[70%] rounded-default" />
+              <span class="block h-4 w-[70%] animate-pulse rounded-default bg-skeleton" />
             </td>
           </tr>
         </template>

@@ -1,4 +1,4 @@
-import { ref, shallowRef } from 'vue'
+import { shallowRef } from 'vue'
 
 export interface ConfirmRequest {
   title: string
@@ -16,7 +16,6 @@ interface PendingConfirm extends ConfirmRequest {
 }
 
 const pending = shallowRef<PendingConfirm | null>(null)
-const busy = ref(false)
 
 /**
  * Application-level confirmation dialog. Replaces `window.confirm` so destructive
@@ -39,13 +38,11 @@ export function useConfirmHost() {
       return
     }
     pending.value = null
-    busy.value = false
     current.resolve(confirmed)
   }
 
   return {
     pending,
-    busy,
     accept: () => settle(true),
     dismiss: () => settle(false),
   }

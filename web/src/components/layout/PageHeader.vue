@@ -6,7 +6,6 @@ withDefaults(
     eyebrow: string
     title: string
     loading?: boolean
-    refreshLabel?: string
     /** Hides the refresh control for pages without a remote data source. */
     hideRefresh?: boolean
     /** Formatted timestamp of the last successful refresh. */
@@ -14,7 +13,6 @@ withDefaults(
   }>(),
   {
     loading: false,
-    refreshLabel: 'Refresh',
     hideRefresh: false,
   },
 )
@@ -46,10 +44,10 @@ const emit = defineEmits<{ refresh: [] }>()
           variant="primary"
           icon="refresh"
           :loading="loading"
-          :aria-label="refreshLabel"
+          aria-label="Refresh"
           @click="emit('refresh')"
         >
-          {{ loading ? 'Refreshing...' : refreshLabel }}
+          {{ loading ? 'Refreshing...' : 'Refresh' }}
         </AppButton>
       </div>
     </header>

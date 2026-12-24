@@ -3,7 +3,7 @@ import { useAuthStore } from '@/stores/auth'
 
 export async function redirectToLogin(resetState: () => void): Promise<void> {
   const authStore = useAuthStore()
-  authStore.logoutLocal()
+  authStore.clearSession()
   resetState()
 
   if (router.currentRoute.value.path !== '/login') {

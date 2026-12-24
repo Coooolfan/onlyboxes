@@ -15,20 +15,6 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
     />
-
-    <script>
-      // Applied before first paint so the initial render matches the system theme.
-      ;(() => {
-        const root = document.documentElement
-        const mediaQuery =
-          typeof window.matchMedia === 'function'
-            ? window.matchMedia('(prefers-color-scheme: dark)')
-            : null
-        const mode = mediaQuery && mediaQuery.matches ? 'dark' : 'light'
-        root.dataset.theme = mode
-        root.style.colorScheme = mode
-      })()
-    </script>
   </head>
   <body>
     <div id="app"></div>

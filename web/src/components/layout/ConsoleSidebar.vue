@@ -48,7 +48,7 @@ const navItems = computed(() =>
         class="ui-focusable flex h-10 items-center gap-2 rounded-md px-3 text-sm font-medium transition-[background-color,color] duration-200"
         :class="
           isNavItemActive(route.path, item.to)
-            ? 'nav-active bg-accent ui-on-accent'
+            ? 'nav-active bg-accent text-accent-contrast'
             : 'text-secondary hover:bg-surface-soft hover:text-primary'
         "
         :aria-current="isNavItemActive(route.path, item.to) ? 'page' : undefined"

@@ -1,9 +1,12 @@
 import { computed, reactive, ref } from 'vue'
 
+import { derivedCallTimeoutSec } from '@/composables/useWorkerConfigConstraints'
 import type {
   StartupCommandBuildResult,
   WorkerBoxliteStartupConfig,
   WorkerDockerStartupConfig,
+  WorkerSandboxStartupConfig,
+  WorkerStartupBaseConfig,
   WorkerStartupKind,
   WorkerSysStartupConfig,
   WorkerSysWhitelistMode,
@@ -12,27 +15,17 @@ import type {
 const defaultConsoleGRPCTarget = '127.0.0.1:50051'
 const defaultHeartbeatIntervalSec = 5
 const defaultHeartbeatJitterPct = 20
-const defaultDockerBinaryPath = './onlyboxes-worker-docker'
-const defaultBoxliteBinaryPath = './onlyboxes-worker-boxlite'
-const defaultSysBinaryPath = './onlyboxes-worker-sys'
-const defaultTerminalOutputLimitBytes = 1024 * 1024
-const defaultComputerUseOutputLimitBytes = 1024 * 1024
+const defaultOutputLimitBytes = 1024 * 1024
 const defaultTerminalLeaseMinSec = 60
 const defaultTerminalLeaseMaxSec = 1800
 const defaultTerminalLeaseDefaultSec = 60
-const defaultPythonExecDockerImage = 'ghcr.io/astral-sh/uv:python3.12-bookworm-slim'
-const defaultPythonExecBoxliteImage = 'ghcr.io/astral-sh/uv:python3.12-bookworm-slim'
-const defaultTerminalExecDockerImage = 'coolfan1024/onlyboxes-runtime:default'
-const defaultTerminalExecBoxliteImage = 'coolfan1024/onlyboxes-runtime:default'
-const defaultDockerMemoryMib = 256
-const defaultDockerCpus = 1
-const defaultDockerMaxProcesses = 128
-const defaultBoxliteMemoryMib = 256
-const defaultBoxliteCpus = 1
-const defaultBoxliteMaxProcesses = 128
+const defaultPythonExecImage = 'ghcr.io/astral-sh/uv:python3.12-bookworm-slim'
+const defaultTerminalExecImage = 'coolfan1024/onlyboxes-runtime:default'
+const defaultSandboxMemoryMib = 256
+const defaultSandboxCpus = 1
+const defaultSandboxMaxProcesses = 128
 const defaultTerminalExportMaxBytes = 0
 const defaultTemporaryProbeNodeName = 'Temporary Probe'
-const defaultTemporaryProbeInstallerTag = ''
 
 type BuildState = {
   envEntries: Array<[string, string]>
@@ -41,74 +34,42 @@ type BuildState = {
   warnings: string[]
 }
 
-function emptyBuildState(): BuildState {
-  return {
-    envEntries: [],
-    labelEntries: [],
-    errors: [],
-    warnings: [],
-  }
-}
+const emptyBuildState = (): BuildState => ({
+  envEntries: [],
+  labelEntries: [],
+  errors: [],
+  warnings: [],
+})
 
-function parsePositiveInt(
+function parseBounded(
   value: number,
-  fallbackValue: number,
-): {
-  value: number
-  valid: boolean
-} {
-  const normalized = Number.isFinite(value) ? Math.floor(value) : Number.NaN
-  if (normalized > 0) {
-    return { value: normalized, valid: true }
-  }
-  return { value: fallbackValue, valid: false }
+  fallback: number,
+  opts: { floor?: boolean; min?: number; exclusiveMin?: number; max?: number },
+): { value: number; valid: boolean } {
+  const n = Number.isFinite(value) ? (opts.floor === false ? value : Math.floor(value)) : Number.NaN
+  const okMin =
+    opts.exclusiveMin !== undefined
+      ? n > opts.exclusiveMin
+      : opts.min === undefined || n >= opts.min
+  const okMax = opts.max === undefined || n <= opts.max
+  return okMin && okMax ? { value: n, valid: true } : { value: fallback, valid: false }
 }
 
-function parsePositiveNumber(
-  value: number,
-  fallbackValue: number,
-): {
-  value: number
-  valid: boolean
-} {
-  const normalized = Number.isFinite(value) ? value : Number.NaN
-  if (normalized > 0) {
-    return { value: normalized, valid: true }
-  }
-  return { value: fallbackValue, valid: false }
-}
+const parsePositiveInt = (v: number, fb: number) => parseBounded(v, fb, { exclusiveMin: 0 })
+const parsePositiveNumber = (v: number, fb: number) =>
+  parseBounded(v, fb, { floor: false, exclusiveMin: 0 })
+const parsePercentInt = (v: number, fb: number) => parseBounded(v, fb, { min: 0, max: 100 })
+const parseNonNegativeInt = (v: number, fb: number) => parseBounded(v, fb, { min: 0 })
 
-function parsePercentInt(
-  value: number,
-  fallbackValue: number,
-): {
-  value: number
-  valid: boolean
-} {
-  const normalized = Number.isFinite(value) ? Math.floor(value) : Number.NaN
-  if (normalized >= 0 && normalized <= 100) {
-    return { value: normalized, valid: true }
+function checkNumeric(
+  state: BuildState,
+  parsed: { value: number; valid: boolean },
+  errorMessage: string,
+): number {
+  if (!parsed.valid) {
+    state.errors.push(errorMessage)
   }
-  return { value: fallbackValue, valid: false }
-}
-
-function parseNonNegativeInt(
-  value: number,
-  fallbackValue: number,
-): {
-  value: number
-  valid: boolean
-} {
-  const normalized = Number.isFinite(value) ? Math.floor(value) : Number.NaN
-  if (normalized >= 0) {
-    return { value: normalized, valid: true }
-  }
-  return { value: fallbackValue, valid: false }
-}
-
-function defaultCallTimeoutSec(heartbeatSec: number): number {
-  const hb = heartbeatSec > 0 ? heartbeatSec : defaultHeartbeatIntervalSec
-  return Math.floor((hb * 5 + 1) / 2)
+  return parsed.value
 }
 
 function shellQuote(value: string): string {
@@ -119,16 +80,14 @@ function parseUniqueLineValues(input: string): string[] {
   if (input.trim() === '') {
     return []
   }
-
   const seen = new Set<string>()
   const result: string[] = []
   for (const line of input.split('\n')) {
     const trimmed = line.trim()
-    if (trimmed === '' || seen.has(trimmed)) {
-      continue
+    if (trimmed !== '' && !seen.has(trimmed)) {
+      seen.add(trimmed)
+      result.push(trimmed)
     }
-    seen.add(trimmed)
-    result.push(trimmed)
   }
   return result
 }
@@ -139,11 +98,7 @@ function parseLabelsCSV(input: string): {
   invalidCount: number
 } {
   if (input.trim() === '') {
-    return {
-      value: '',
-      entries: [],
-      invalidCount: 0,
-    }
+    return { value: '', entries: [], invalidCount: 0 }
   }
 
   const entries: Array<[string, string]> = []
@@ -155,41 +110,34 @@ function parseLabelsCSV(input: string): {
     if (line === '') {
       continue
     }
-
-    const separatorIndex = line.indexOf('=')
-    if (separatorIndex <= 0) {
+    const sep = line.indexOf('=')
+    const key = sep > 0 ? line.slice(0, sep).trim() : ''
+    if (!key) {
       invalidCount += 1
       continue
     }
-
-    const key = line.slice(0, separatorIndex).trim()
-    const value = line.slice(separatorIndex + 1).trim()
-    if (key === '') {
-      invalidCount += 1
-      continue
-    }
-
-    const existingIndex = entryIndexByKey.get(key)
-    if (existingIndex === undefined) {
+    const value = line.slice(sep + 1).trim()
+    const existing = entryIndexByKey.get(key)
+    if (existing === undefined) {
       entryIndexByKey.set(key, entries.length)
       entries.push([key, value])
-      continue
+    } else {
+      entries[existing] = [key, value]
     }
-
-    entries[existingIndex] = [key, value]
   }
 
   return {
-    value: entries.map(([key, value]) => `${key}=${value}`).join(','),
+    value: entries.map(([k, v]) => `${k}=${v}`).join(','),
     entries,
     invalidCount,
   }
 }
 
 function formatMultilineCommand(envEntries: Array<[string, string]>, binaryPath: string): string {
-  const lines = envEntries.map(([key, value]) => `${key}=${shellQuote(value)} \\`)
-  lines.push(shellQuote(binaryPath))
-  return lines.join('\n')
+  return [
+    ...envEntries.map(([key, value]) => `${key}=${shellQuote(value)} \\`),
+    shellQuote(binaryPath),
+  ].join('\n')
 }
 
 const numericEnvKeySuffixes = [
@@ -202,10 +150,6 @@ const numericEnvKeySuffixes = [
   '_MAX_INFLIGHT',
 ]
 
-function tomlKey(envKey: string): string {
-  return envKey.replace(/^WORKER_/, '').toLowerCase()
-}
-
 function tomlString(value: string): string {
   const escaped = value
     .replace(/\\/g, '\\\\')
@@ -216,18 +160,11 @@ function tomlString(value: string): string {
   return `"${escaped}"`
 }
 
-function tomlTableKey(value: string): string {
-  return /^[A-Za-z0-9_-]+$/.test(value) ? value : tomlString(value)
-}
-
 function tomlValue(envKey: string, value: string): string {
   if (value === 'true' || value === 'false') {
     return value
   }
-  if (
-    numericEnvKeySuffixes.some((suffix) => envKey.endsWith(suffix)) &&
-    /^\d+(\.\d+)?$/.test(value)
-  ) {
+  if (numericEnvKeySuffixes.some((s) => envKey.endsWith(s)) && /^\d+(\.\d+)?$/.test(value)) {
     return value
   }
   if (value.startsWith('[')) {
@@ -243,27 +180,21 @@ function tomlValue(envKey: string, value: string): string {
   return tomlString(value)
 }
 
-// formatConfigToml renders the same values as the shell command into the
-// `config.toml` form read by the worker: the env key without the WORKER_
-// prefix, lowercased, and structured labels expanded into a [labels] table.
 function formatConfigToml(
   envEntries: Array<[string, string]>,
   labelEntries: Array<[string, string]>,
 ): string {
-  const lines: string[] = []
-
-  for (const [key, value] of envEntries) {
-    if (key === 'WORKER_LABELS') {
-      continue
-    }
-    lines.push(`${tomlKey(key)} = ${tomlValue(key, value)}`)
-  }
+  const lines = envEntries
+    .filter(([key]) => key !== 'WORKER_LABELS')
+    .map(
+      ([key, value]) => `${key.replace(/^WORKER_/, '').toLowerCase()} = ${tomlValue(key, value)}`,
+    )
 
   if (labelEntries.length > 0) {
-    lines.push('')
-    lines.push('[labels]')
+    lines.push('', '[labels]')
     for (const [key, value] of labelEntries) {
-      lines.push(`${tomlTableKey(key)} = ${tomlString(value)}`)
+      const tableKey = /^[A-Za-z0-9_-]+$/.test(key) ? key : tomlString(key)
+      lines.push(`${tableKey} = ${tomlString(value)}`)
     }
   }
 
@@ -287,18 +218,10 @@ function formatTemporaryProbeCommand(config: WorkerSysStartupConfig): StartupCom
   const installerOrigin = config.temporaryProbeInstallerOrigin.trim().replace(/\/$/, '')
   const tag = config.temporaryProbeTag.trim()
 
-  if (!workerID) {
-    errors.push('WORKER_ID is required.')
-  }
-  if (!workerSecret) {
-    errors.push('WORKER_SECRET is required.')
-  }
-  if (!consoleGRPCTarget) {
-    errors.push('WORKER_CONSOLE_GRPC_TARGET is required.')
-  }
-  if (!installerOrigin) {
-    errors.push('Temporary Probe installer origin is required.')
-  }
+  if (!workerID) errors.push('WORKER_ID is required.')
+  if (!workerSecret) errors.push('WORKER_SECRET is required.')
+  if (!consoleGRPCTarget) errors.push('WORKER_CONSOLE_GRPC_TARGET is required.')
+  if (!installerOrigin) errors.push('Temporary Probe installer origin is required.')
 
   const args = [
     '--node-id',
@@ -310,7 +233,7 @@ function formatTemporaryProbeCommand(config: WorkerSysStartupConfig): StartupCom
     '--console-insecure',
     config.consoleInsecure ? 'true' : 'false',
   ]
-  if (tag && tag !== defaultTemporaryProbeInstallerTag) {
+  if (tag) {
     args.push('--tag', shellQuote(tag))
   }
 
@@ -322,12 +245,7 @@ function formatTemporaryProbeCommand(config: WorkerSysStartupConfig): StartupCom
   }
 }
 
-function appendCommonEnv(
-  state: BuildState,
-  config: WorkerDockerStartupConfig | WorkerBoxliteStartupConfig | WorkerSysStartupConfig,
-): {
-  heartbeatSec: number
-} {
+function appendCommonEnv(state: BuildState, config: WorkerStartupBaseConfig): void {
   const workerID = config.workerID.trim()
   const workerSecret = config.workerSecret.trim()
   const consoleGRPCTarget = config.consoleGRPCTarget.trim()
@@ -335,40 +253,35 @@ function appendCommonEnv(
   const labels = parseLabelsCSV(config.labelsText)
   state.labelEntries = labels.entries
 
-  if (!workerID) {
-    state.errors.push('WORKER_ID is required.')
-  }
-  if (!workerSecret) {
-    state.errors.push('WORKER_SECRET is required.')
-  }
-  if (!consoleGRPCTarget) {
-    state.errors.push('WORKER_CONSOLE_GRPC_TARGET is required.')
-  }
-  if (!config.binaryPath.trim()) {
-    state.errors.push('Binary path is required.')
-  }
+  if (!workerID) state.errors.push('WORKER_ID is required.')
+  if (!workerSecret) state.errors.push('WORKER_SECRET is required.')
+  if (!consoleGRPCTarget) state.errors.push('WORKER_CONSOLE_GRPC_TARGET is required.')
+  if (!config.binaryPath.trim()) state.errors.push('Binary path is required.')
   if (labels.invalidCount > 0) {
     state.warnings.push(
       `Ignored ${labels.invalidCount} invalid WORKER_LABELS line(s). Expected "key=value".`,
     )
   }
 
-  const heartbeatSec = parsePositiveInt(config.heartbeatIntervalSec, defaultHeartbeatIntervalSec)
-  if (!heartbeatSec.valid) {
-    state.errors.push('WORKER_HEARTBEAT_INTERVAL_SEC must be a positive integer.')
-  }
+  const heartbeatSec = checkNumeric(
+    state,
+    parsePositiveInt(config.heartbeatIntervalSec, defaultHeartbeatIntervalSec),
+    'WORKER_HEARTBEAT_INTERVAL_SEC must be a positive integer.',
+  )
+  const heartbeatJitter = checkNumeric(
+    state,
+    parsePercentInt(config.heartbeatJitterPct, defaultHeartbeatJitterPct),
+    'WORKER_HEARTBEAT_JITTER_PCT must be an integer in [0, 100].',
+  )
 
-  const heartbeatJitter = parsePercentInt(config.heartbeatJitterPct, defaultHeartbeatJitterPct)
-  if (!heartbeatJitter.valid) {
-    state.errors.push('WORKER_HEARTBEAT_JITTER_PCT must be an integer in [0, 100].')
-  }
-
-  const callTimeoutAuto = defaultCallTimeoutSec(heartbeatSec.value)
-  const callTimeoutManual = parsePositiveInt(config.callTimeoutSec, callTimeoutAuto)
+  const callTimeoutManual = parsePositiveInt(
+    config.callTimeoutSec,
+    derivedCallTimeoutSec(heartbeatSec),
+  )
   if (config.callTimeoutMode === 'manual') {
     if (!callTimeoutManual.valid) {
       state.errors.push('WORKER_CALL_TIMEOUT_SEC must be a positive integer in manual mode.')
-    } else if (callTimeoutManual.value < heartbeatSec.value * 2) {
+    } else if (callTimeoutManual.value < heartbeatSec * 2) {
       state.warnings.push(
         'WORKER_CALL_TIMEOUT_SEC is lower than 2 * WORKER_HEARTBEAT_INTERVAL_SEC; timeout may be too aggressive.',
       )
@@ -376,74 +289,68 @@ function appendCommonEnv(
   }
 
   state.envEntries.push(['WORKER_CONSOLE_GRPC_TARGET', consoleGRPCTarget])
-  if (config.consoleInsecure) {
-    state.envEntries.push(['WORKER_CONSOLE_INSECURE', 'true'])
-  }
-  state.envEntries.push(['WORKER_ID', workerID])
-  state.envEntries.push(['WORKER_SECRET', workerSecret])
-  state.envEntries.push(['WORKER_HEARTBEAT_INTERVAL_SEC', String(heartbeatSec.value)])
-  state.envEntries.push(['WORKER_HEARTBEAT_JITTER_PCT', String(heartbeatJitter.value)])
+  if (config.consoleInsecure) state.envEntries.push(['WORKER_CONSOLE_INSECURE', 'true'])
+  state.envEntries.push(
+    ['WORKER_ID', workerID],
+    ['WORKER_SECRET', workerSecret],
+    ['WORKER_HEARTBEAT_INTERVAL_SEC', String(heartbeatSec)],
+    ['WORKER_HEARTBEAT_JITTER_PCT', String(heartbeatJitter)],
+  )
   if (config.callTimeoutMode === 'manual') {
     state.envEntries.push(['WORKER_CALL_TIMEOUT_SEC', String(callTimeoutManual.value)])
   }
-  if (nodeName) {
-    state.envEntries.push(['WORKER_NODE_NAME', nodeName])
-  }
-  if (labels.value) {
-    state.envEntries.push(['WORKER_LABELS', labels.value])
-  }
+  if (nodeName) state.envEntries.push(['WORKER_NODE_NAME', nodeName])
+  if (labels.value) state.envEntries.push(['WORKER_LABELS', labels.value])
+}
 
+function createBaseStartupConfig(binaryPath: string): WorkerStartupBaseConfig {
   return {
-    heartbeatSec: heartbeatSec.value,
+    workerID: '',
+    workerSecret: '',
+    consoleGRPCTarget: defaultConsoleGRPCTarget,
+    consoleInsecure: false,
+    heartbeatIntervalSec: defaultHeartbeatIntervalSec,
+    heartbeatJitterPct: defaultHeartbeatJitterPct,
+    callTimeoutMode: 'auto',
+    callTimeoutSec: derivedCallTimeoutSec(defaultHeartbeatIntervalSec),
+    binaryPath,
+    nodeName: '',
+    labelsText: '',
+  }
+}
+
+function createSandboxStartupDefaults(binaryPath: string): WorkerSandboxStartupConfig {
+  return {
+    ...createBaseStartupConfig(binaryPath),
+    pythonExecMemoryMib: defaultSandboxMemoryMib,
+    pythonExecCpus: defaultSandboxCpus,
+    pythonExecMaxProcesses: defaultSandboxMaxProcesses,
+    terminalExecMemoryMib: defaultSandboxMemoryMib,
+    terminalExecCpus: defaultSandboxCpus,
+    terminalExecMaxProcesses: defaultSandboxMaxProcesses,
+    terminalLeaseMinSec: defaultTerminalLeaseMinSec,
+    terminalLeaseMaxSec: defaultTerminalLeaseMaxSec,
+    terminalLeaseDefaultSec: defaultTerminalLeaseDefaultSec,
+    terminalOutputLimitBytes: defaultOutputLimitBytes,
+    terminalExportMaxBytes: defaultTerminalExportMaxBytes,
   }
 }
 
 export function createDefaultWorkerDockerStartupConfig(): WorkerDockerStartupConfig {
   return {
-    workerID: '',
-    workerSecret: '',
-    consoleGRPCTarget: defaultConsoleGRPCTarget,
-    consoleInsecure: false,
-    heartbeatIntervalSec: defaultHeartbeatIntervalSec,
-    heartbeatJitterPct: defaultHeartbeatJitterPct,
-    callTimeoutMode: 'auto',
-    callTimeoutSec: defaultCallTimeoutSec(defaultHeartbeatIntervalSec),
-    binaryPath: defaultDockerBinaryPath,
-    nodeName: '',
-    labelsText: '',
-    pythonExecDockerImage: defaultPythonExecDockerImage,
-    pythonExecMemoryMib: defaultDockerMemoryMib,
-    pythonExecCpus: defaultDockerCpus,
-    pythonExecMaxProcesses: defaultDockerMaxProcesses,
-    terminalExecDockerImage: defaultTerminalExecDockerImage,
-    terminalExecMemoryMib: defaultDockerMemoryMib,
-    terminalExecCpus: defaultDockerCpus,
-    terminalExecMaxProcesses: defaultDockerMaxProcesses,
-    terminalLeaseMinSec: defaultTerminalLeaseMinSec,
-    terminalLeaseMaxSec: defaultTerminalLeaseMaxSec,
-    terminalLeaseDefaultSec: defaultTerminalLeaseDefaultSec,
-    terminalOutputLimitBytes: defaultTerminalOutputLimitBytes,
-    terminalExportMaxBytes: defaultTerminalExportMaxBytes,
+    ...createSandboxStartupDefaults('./onlyboxes-worker-docker'),
+    pythonExecDockerImage: defaultPythonExecImage,
+    terminalExecDockerImage: defaultTerminalExecImage,
   }
 }
 
 export function createDefaultWorkerSysStartupConfig(): WorkerSysStartupConfig {
   return {
-    workerID: '',
-    workerSecret: '',
-    consoleGRPCTarget: defaultConsoleGRPCTarget,
-    consoleInsecure: false,
-    heartbeatIntervalSec: defaultHeartbeatIntervalSec,
-    heartbeatJitterPct: defaultHeartbeatJitterPct,
-    callTimeoutMode: 'auto',
-    callTimeoutSec: defaultCallTimeoutSec(defaultHeartbeatIntervalSec),
-    binaryPath: defaultSysBinaryPath,
-    nodeName: '',
-    labelsText: '',
+    ...createBaseStartupConfig('./onlyboxes-worker-sys'),
     startupPreset: 'custom',
     temporaryProbeInstallerOrigin: '',
-    temporaryProbeTag: defaultTemporaryProbeInstallerTag,
-    computerUseOutputLimitBytes: defaultComputerUseOutputLimitBytes,
+    temporaryProbeTag: '',
+    computerUseOutputLimitBytes: defaultOutputLimitBytes,
     computerUseCommandWhitelistMode: 'exact',
     computerUseCommandWhitelistText: '',
     readImageAllowedPathsText: '',
@@ -452,299 +359,143 @@ export function createDefaultWorkerSysStartupConfig(): WorkerSysStartupConfig {
 
 export function createDefaultWorkerBoxliteStartupConfig(): WorkerBoxliteStartupConfig {
   return {
-    workerID: '',
-    workerSecret: '',
-    consoleGRPCTarget: defaultConsoleGRPCTarget,
-    consoleInsecure: false,
-    heartbeatIntervalSec: defaultHeartbeatIntervalSec,
-    heartbeatJitterPct: defaultHeartbeatJitterPct,
-    callTimeoutMode: 'auto',
-    callTimeoutSec: defaultCallTimeoutSec(defaultHeartbeatIntervalSec),
-    binaryPath: defaultBoxliteBinaryPath,
-    nodeName: '',
-    labelsText: '',
+    ...createSandboxStartupDefaults('./onlyboxes-worker-boxlite'),
     boxliteHome: '',
-    pythonExecBoxliteImage: defaultPythonExecBoxliteImage,
-    pythonExecMemoryMib: defaultBoxliteMemoryMib,
-    pythonExecCpus: defaultBoxliteCpus,
-    pythonExecMaxProcesses: defaultBoxliteMaxProcesses,
-    terminalExecBoxliteImage: defaultTerminalExecBoxliteImage,
-    terminalExecMemoryMib: defaultBoxliteMemoryMib,
-    terminalExecCpus: defaultBoxliteCpus,
-    terminalExecMaxProcesses: defaultBoxliteMaxProcesses,
-    terminalLeaseMinSec: defaultTerminalLeaseMinSec,
-    terminalLeaseMaxSec: defaultTerminalLeaseMaxSec,
-    terminalLeaseDefaultSec: defaultTerminalLeaseDefaultSec,
-    terminalOutputLimitBytes: defaultTerminalOutputLimitBytes,
-    terminalExportMaxBytes: defaultTerminalExportMaxBytes,
+    pythonExecBoxliteImage: defaultPythonExecImage,
+    terminalExecBoxliteImage: defaultTerminalExecImage,
   }
+}
+
+function buildSandboxStartupCommand(
+  config: WorkerSandboxStartupConfig,
+  spec: {
+    imageEnvSuffix: 'DOCKER' | 'BOXLITE'
+    pythonImage: string
+    terminalImage: string
+    integerCpus: boolean
+    extraPrefixEnv?: Array<[string, string]>
+  },
+): StartupCommandBuildResult {
+  const state = emptyBuildState()
+  appendCommonEnv(state, config)
+
+  const pythonImageKey = `WORKER_PYTHON_EXEC_${spec.imageEnvSuffix}_IMAGE`
+  const terminalImageKey = `WORKER_TERMINAL_EXEC_${spec.imageEnvSuffix}_IMAGE`
+  const pythonImage = spec.pythonImage.trim()
+  const terminalImage = spec.terminalImage.trim()
+  if (!pythonImage) state.errors.push(`${pythonImageKey} is required.`)
+  if (!terminalImage) state.errors.push(`${terminalImageKey} is required.`)
+
+  const parseCpu = spec.integerCpus ? parsePositiveInt : parsePositiveNumber
+  const cpuUnit = spec.integerCpus ? 'integer' : 'number'
+
+  const pythonMem = checkNumeric(
+    state,
+    parsePositiveInt(config.pythonExecMemoryMib, defaultSandboxMemoryMib),
+    'WORKER_PYTHON_EXEC_MEMORY_MIB must be a positive integer.',
+  )
+  const pythonCpus = checkNumeric(
+    state,
+    parseCpu(config.pythonExecCpus, defaultSandboxCpus),
+    `WORKER_PYTHON_EXEC_CPUS must be a positive ${cpuUnit}.`,
+  )
+  const pythonProcs = checkNumeric(
+    state,
+    parsePositiveInt(config.pythonExecMaxProcesses, defaultSandboxMaxProcesses),
+    'WORKER_PYTHON_EXEC_MAX_PROCESSES must be a positive integer.',
+  )
+  const terminalMem = checkNumeric(
+    state,
+    parsePositiveInt(config.terminalExecMemoryMib, defaultSandboxMemoryMib),
+    'WORKER_TERMINAL_EXEC_MEMORY_MIB must be a positive integer.',
+  )
+  const terminalCpus = checkNumeric(
+    state,
+    parseCpu(config.terminalExecCpus, defaultSandboxCpus),
+    `WORKER_TERMINAL_EXEC_CPUS must be a positive ${cpuUnit}.`,
+  )
+  const terminalProcs = checkNumeric(
+    state,
+    parsePositiveInt(config.terminalExecMaxProcesses, defaultSandboxMaxProcesses),
+    'WORKER_TERMINAL_EXEC_MAX_PROCESSES must be a positive integer.',
+  )
+  const leaseMin = checkNumeric(
+    state,
+    parsePositiveInt(config.terminalLeaseMinSec, defaultTerminalLeaseMinSec),
+    'WORKER_TERMINAL_LEASE_MIN_SEC must be a positive integer.',
+  )
+  const leaseMaxRaw = checkNumeric(
+    state,
+    parsePositiveInt(config.terminalLeaseMaxSec, defaultTerminalLeaseMaxSec),
+    'WORKER_TERMINAL_LEASE_MAX_SEC must be a positive integer.',
+  )
+  const leaseMax = Math.max(leaseMin, leaseMaxRaw)
+  if (leaseMaxRaw < leaseMin) {
+    state.warnings.push(
+      'WORKER_TERMINAL_LEASE_MAX_SEC was lower than WORKER_TERMINAL_LEASE_MIN_SEC and was raised automatically.',
+    )
+  }
+  const leaseDefaultRaw = checkNumeric(
+    state,
+    parsePositiveInt(config.terminalLeaseDefaultSec, defaultTerminalLeaseDefaultSec),
+    'WORKER_TERMINAL_LEASE_DEFAULT_SEC must be a positive integer.',
+  )
+  const leaseDefault = Math.max(leaseMin, Math.min(leaseMax, leaseDefaultRaw))
+  const outputLimit = checkNumeric(
+    state,
+    parsePositiveInt(config.terminalOutputLimitBytes, defaultOutputLimitBytes),
+    'WORKER_TERMINAL_OUTPUT_LIMIT_BYTES must be a positive integer.',
+  )
+  const exportMax = checkNumeric(
+    state,
+    parseNonNegativeInt(config.terminalExportMaxBytes, defaultTerminalExportMaxBytes),
+    'WORKER_TERMINAL_EXPORT_MAX_BYTES must be a non-negative integer.',
+  )
+
+  if (spec.extraPrefixEnv) {
+    state.envEntries.push(...spec.extraPrefixEnv)
+  }
+  state.envEntries.push(
+    [pythonImageKey, pythonImage],
+    ['WORKER_PYTHON_EXEC_MEMORY_MIB', String(pythonMem)],
+    ['WORKER_PYTHON_EXEC_CPUS', String(pythonCpus)],
+    ['WORKER_PYTHON_EXEC_MAX_PROCESSES', String(pythonProcs)],
+    [terminalImageKey, terminalImage],
+    ['WORKER_TERMINAL_EXEC_MEMORY_MIB', String(terminalMem)],
+    ['WORKER_TERMINAL_EXEC_CPUS', String(terminalCpus)],
+    ['WORKER_TERMINAL_EXEC_MAX_PROCESSES', String(terminalProcs)],
+    ['WORKER_TERMINAL_LEASE_MIN_SEC', String(leaseMin)],
+    ['WORKER_TERMINAL_LEASE_MAX_SEC', String(leaseMax)],
+    ['WORKER_TERMINAL_LEASE_DEFAULT_SEC', String(leaseDefault)],
+    ['WORKER_TERMINAL_OUTPUT_LIMIT_BYTES', String(outputLimit)],
+    ['WORKER_TERMINAL_EXPORT_MAX_BYTES', String(exportMax)],
+  )
+
+  return buildResult(state, config.binaryPath.trim())
 }
 
 export function buildWorkerDockerStartupCommand(
   config: WorkerDockerStartupConfig,
 ): StartupCommandBuildResult {
-  const state = emptyBuildState()
-  appendCommonEnv(state, config)
-
-  const pythonExecDockerImage = config.pythonExecDockerImage.trim()
-  const terminalExecDockerImage = config.terminalExecDockerImage.trim()
-  if (!pythonExecDockerImage) {
-    state.errors.push('WORKER_PYTHON_EXEC_DOCKER_IMAGE is required.')
-  }
-  if (!terminalExecDockerImage) {
-    state.errors.push('WORKER_TERMINAL_EXEC_DOCKER_IMAGE is required.')
-  }
-
-  const pythonExecMemoryMib = parsePositiveInt(config.pythonExecMemoryMib, defaultDockerMemoryMib)
-  if (!pythonExecMemoryMib.valid) {
-    state.errors.push('WORKER_PYTHON_EXEC_MEMORY_MIB must be a positive integer.')
-  }
-
-  const pythonExecCpus = parsePositiveNumber(config.pythonExecCpus, defaultDockerCpus)
-  if (!pythonExecCpus.valid) {
-    state.errors.push('WORKER_PYTHON_EXEC_CPUS must be a positive number.')
-  }
-
-  const pythonExecMaxProcesses = parsePositiveInt(
-    config.pythonExecMaxProcesses,
-    defaultDockerMaxProcesses,
-  )
-  if (!pythonExecMaxProcesses.valid) {
-    state.errors.push('WORKER_PYTHON_EXEC_MAX_PROCESSES must be a positive integer.')
-  }
-
-  const terminalExecMemoryMib = parsePositiveInt(
-    config.terminalExecMemoryMib,
-    defaultDockerMemoryMib,
-  )
-  if (!terminalExecMemoryMib.valid) {
-    state.errors.push('WORKER_TERMINAL_EXEC_MEMORY_MIB must be a positive integer.')
-  }
-
-  const terminalExecCpus = parsePositiveNumber(config.terminalExecCpus, defaultDockerCpus)
-  if (!terminalExecCpus.valid) {
-    state.errors.push('WORKER_TERMINAL_EXEC_CPUS must be a positive number.')
-  }
-
-  const terminalExecMaxProcesses = parsePositiveInt(
-    config.terminalExecMaxProcesses,
-    defaultDockerMaxProcesses,
-  )
-  if (!terminalExecMaxProcesses.valid) {
-    state.errors.push('WORKER_TERMINAL_EXEC_MAX_PROCESSES must be a positive integer.')
-  }
-
-  const terminalLeaseMinSec = parsePositiveInt(
-    config.terminalLeaseMinSec,
-    defaultTerminalLeaseMinSec,
-  )
-  if (!terminalLeaseMinSec.valid) {
-    state.errors.push('WORKER_TERMINAL_LEASE_MIN_SEC must be a positive integer.')
-  }
-
-  const terminalLeaseMaxRaw = parsePositiveInt(
-    config.terminalLeaseMaxSec,
-    defaultTerminalLeaseMaxSec,
-  )
-  if (!terminalLeaseMaxRaw.valid) {
-    state.errors.push('WORKER_TERMINAL_LEASE_MAX_SEC must be a positive integer.')
-  }
-
-  const terminalLeaseMaxSec = Math.max(terminalLeaseMinSec.value, terminalLeaseMaxRaw.value)
-  if (terminalLeaseMaxRaw.value < terminalLeaseMinSec.value) {
-    state.warnings.push(
-      'WORKER_TERMINAL_LEASE_MAX_SEC was lower than WORKER_TERMINAL_LEASE_MIN_SEC and was raised automatically.',
-    )
-  }
-
-  const terminalLeaseDefaultRaw = parsePositiveInt(
-    config.terminalLeaseDefaultSec,
-    defaultTerminalLeaseDefaultSec,
-  )
-  if (!terminalLeaseDefaultRaw.valid) {
-    state.errors.push('WORKER_TERMINAL_LEASE_DEFAULT_SEC must be a positive integer.')
-  }
-  const terminalLeaseDefaultSec = Math.max(
-    terminalLeaseMinSec.value,
-    Math.min(terminalLeaseMaxSec, terminalLeaseDefaultRaw.value),
-  )
-
-  const terminalOutputLimitBytes = parsePositiveInt(
-    config.terminalOutputLimitBytes,
-    defaultTerminalOutputLimitBytes,
-  )
-  if (!terminalOutputLimitBytes.valid) {
-    state.errors.push('WORKER_TERMINAL_OUTPUT_LIMIT_BYTES must be a positive integer.')
-  }
-
-  const terminalExportMaxBytes = parseNonNegativeInt(
-    config.terminalExportMaxBytes,
-    defaultTerminalExportMaxBytes,
-  )
-  if (!terminalExportMaxBytes.valid) {
-    state.errors.push('WORKER_TERMINAL_EXPORT_MAX_BYTES must be a non-negative integer.')
-  }
-
-  state.envEntries.push(['WORKER_PYTHON_EXEC_DOCKER_IMAGE', pythonExecDockerImage])
-  state.envEntries.push(['WORKER_PYTHON_EXEC_MEMORY_MIB', String(pythonExecMemoryMib.value)])
-  state.envEntries.push(['WORKER_PYTHON_EXEC_CPUS', String(pythonExecCpus.value)])
-  state.envEntries.push(['WORKER_PYTHON_EXEC_MAX_PROCESSES', String(pythonExecMaxProcesses.value)])
-  state.envEntries.push(['WORKER_TERMINAL_EXEC_DOCKER_IMAGE', terminalExecDockerImage])
-  state.envEntries.push(['WORKER_TERMINAL_EXEC_MEMORY_MIB', String(terminalExecMemoryMib.value)])
-  state.envEntries.push(['WORKER_TERMINAL_EXEC_CPUS', String(terminalExecCpus.value)])
-  state.envEntries.push([
-    'WORKER_TERMINAL_EXEC_MAX_PROCESSES',
-    String(terminalExecMaxProcesses.value),
-  ])
-  state.envEntries.push(['WORKER_TERMINAL_LEASE_MIN_SEC', String(terminalLeaseMinSec.value)])
-  state.envEntries.push(['WORKER_TERMINAL_LEASE_MAX_SEC', String(terminalLeaseMaxSec)])
-  state.envEntries.push(['WORKER_TERMINAL_LEASE_DEFAULT_SEC', String(terminalLeaseDefaultSec)])
-  state.envEntries.push([
-    'WORKER_TERMINAL_OUTPUT_LIMIT_BYTES',
-    String(terminalOutputLimitBytes.value),
-  ])
-  state.envEntries.push(['WORKER_TERMINAL_EXPORT_MAX_BYTES', String(terminalExportMaxBytes.value)])
-
-  return buildResult(state, config.binaryPath.trim())
+  return buildSandboxStartupCommand(config, {
+    imageEnvSuffix: 'DOCKER',
+    pythonImage: config.pythonExecDockerImage,
+    terminalImage: config.terminalExecDockerImage,
+    integerCpus: false,
+  })
 }
 
 export function buildWorkerBoxliteStartupCommand(
   config: WorkerBoxliteStartupConfig,
 ): StartupCommandBuildResult {
-  const state = emptyBuildState()
-  appendCommonEnv(state, config)
-
   const boxliteHome = config.boxliteHome.trim()
-  const pythonExecBoxliteImage = config.pythonExecBoxliteImage.trim()
-  const terminalExecBoxliteImage = config.terminalExecBoxliteImage.trim()
-  if (!pythonExecBoxliteImage) {
-    state.errors.push('WORKER_PYTHON_EXEC_BOXLITE_IMAGE is required.')
-  }
-  if (!terminalExecBoxliteImage) {
-    state.errors.push('WORKER_TERMINAL_EXEC_BOXLITE_IMAGE is required.')
-  }
-
-  const pythonExecMemoryMib = parsePositiveInt(config.pythonExecMemoryMib, defaultBoxliteMemoryMib)
-  if (!pythonExecMemoryMib.valid) {
-    state.errors.push('WORKER_PYTHON_EXEC_MEMORY_MIB must be a positive integer.')
-  }
-
-  const pythonExecCpus = parsePositiveInt(config.pythonExecCpus, defaultBoxliteCpus)
-  if (!pythonExecCpus.valid) {
-    state.errors.push('WORKER_PYTHON_EXEC_CPUS must be a positive integer.')
-  }
-
-  const pythonExecMaxProcesses = parsePositiveInt(
-    config.pythonExecMaxProcesses,
-    defaultBoxliteMaxProcesses,
-  )
-  if (!pythonExecMaxProcesses.valid) {
-    state.errors.push('WORKER_PYTHON_EXEC_MAX_PROCESSES must be a positive integer.')
-  }
-
-  const terminalExecMemoryMib = parsePositiveInt(
-    config.terminalExecMemoryMib,
-    defaultBoxliteMemoryMib,
-  )
-  if (!terminalExecMemoryMib.valid) {
-    state.errors.push('WORKER_TERMINAL_EXEC_MEMORY_MIB must be a positive integer.')
-  }
-
-  const terminalExecCpus = parsePositiveInt(config.terminalExecCpus, defaultBoxliteCpus)
-  if (!terminalExecCpus.valid) {
-    state.errors.push('WORKER_TERMINAL_EXEC_CPUS must be a positive integer.')
-  }
-
-  const terminalExecMaxProcesses = parsePositiveInt(
-    config.terminalExecMaxProcesses,
-    defaultBoxliteMaxProcesses,
-  )
-  if (!terminalExecMaxProcesses.valid) {
-    state.errors.push('WORKER_TERMINAL_EXEC_MAX_PROCESSES must be a positive integer.')
-  }
-
-  const terminalLeaseMinSec = parsePositiveInt(
-    config.terminalLeaseMinSec,
-    defaultTerminalLeaseMinSec,
-  )
-  if (!terminalLeaseMinSec.valid) {
-    state.errors.push('WORKER_TERMINAL_LEASE_MIN_SEC must be a positive integer.')
-  }
-
-  const terminalLeaseMaxRaw = parsePositiveInt(
-    config.terminalLeaseMaxSec,
-    defaultTerminalLeaseMaxSec,
-  )
-  if (!terminalLeaseMaxRaw.valid) {
-    state.errors.push('WORKER_TERMINAL_LEASE_MAX_SEC must be a positive integer.')
-  }
-
-  const terminalLeaseMaxSec = Math.max(terminalLeaseMinSec.value, terminalLeaseMaxRaw.value)
-  if (terminalLeaseMaxRaw.value < terminalLeaseMinSec.value) {
-    state.warnings.push(
-      'WORKER_TERMINAL_LEASE_MAX_SEC was lower than WORKER_TERMINAL_LEASE_MIN_SEC and was raised automatically.',
-    )
-  }
-
-  const terminalLeaseDefaultRaw = parsePositiveInt(
-    config.terminalLeaseDefaultSec,
-    defaultTerminalLeaseDefaultSec,
-  )
-  if (!terminalLeaseDefaultRaw.valid) {
-    state.errors.push('WORKER_TERMINAL_LEASE_DEFAULT_SEC must be a positive integer.')
-  }
-  const terminalLeaseDefaultSec = Math.max(
-    terminalLeaseMinSec.value,
-    Math.min(terminalLeaseMaxSec, terminalLeaseDefaultRaw.value),
-  )
-
-  const terminalOutputLimitBytes = parsePositiveInt(
-    config.terminalOutputLimitBytes,
-    defaultTerminalOutputLimitBytes,
-  )
-  if (!terminalOutputLimitBytes.valid) {
-    state.errors.push('WORKER_TERMINAL_OUTPUT_LIMIT_BYTES must be a positive integer.')
-  }
-
-  const terminalExportMaxBytes = parseNonNegativeInt(
-    config.terminalExportMaxBytes,
-    defaultTerminalExportMaxBytes,
-  )
-  if (!terminalExportMaxBytes.valid) {
-    state.errors.push('WORKER_TERMINAL_EXPORT_MAX_BYTES must be a non-negative integer.')
-  }
-
-  if (boxliteHome) {
-    state.envEntries.push(['WORKER_BOXLITE_HOME', boxliteHome])
-  }
-  state.envEntries.push(['WORKER_PYTHON_EXEC_BOXLITE_IMAGE', pythonExecBoxliteImage])
-  state.envEntries.push(['WORKER_PYTHON_EXEC_MEMORY_MIB', String(pythonExecMemoryMib.value)])
-  state.envEntries.push(['WORKER_PYTHON_EXEC_CPUS', String(pythonExecCpus.value)])
-  state.envEntries.push(['WORKER_PYTHON_EXEC_MAX_PROCESSES', String(pythonExecMaxProcesses.value)])
-  state.envEntries.push(['WORKER_TERMINAL_EXEC_BOXLITE_IMAGE', terminalExecBoxliteImage])
-  state.envEntries.push(['WORKER_TERMINAL_EXEC_MEMORY_MIB', String(terminalExecMemoryMib.value)])
-  state.envEntries.push(['WORKER_TERMINAL_EXEC_CPUS', String(terminalExecCpus.value)])
-  state.envEntries.push([
-    'WORKER_TERMINAL_EXEC_MAX_PROCESSES',
-    String(terminalExecMaxProcesses.value),
-  ])
-  state.envEntries.push(['WORKER_TERMINAL_LEASE_MIN_SEC', String(terminalLeaseMinSec.value)])
-  state.envEntries.push(['WORKER_TERMINAL_LEASE_MAX_SEC', String(terminalLeaseMaxSec)])
-  state.envEntries.push(['WORKER_TERMINAL_LEASE_DEFAULT_SEC', String(terminalLeaseDefaultSec)])
-  state.envEntries.push([
-    'WORKER_TERMINAL_OUTPUT_LIMIT_BYTES',
-    String(terminalOutputLimitBytes.value),
-  ])
-  state.envEntries.push(['WORKER_TERMINAL_EXPORT_MAX_BYTES', String(terminalExportMaxBytes.value)])
-
-  return buildResult(state, config.binaryPath.trim())
-}
-
-function normalizeWhitelistMode(mode: string): WorkerSysWhitelistMode {
-  if (mode === 'exact' || mode === 'prefix' || mode === 'allow_all') {
-    return mode
-  }
-  return 'exact'
+  return buildSandboxStartupCommand(config, {
+    imageEnvSuffix: 'BOXLITE',
+    pythonImage: config.pythonExecBoxliteImage,
+    terminalImage: config.terminalExecBoxliteImage,
+    integerCpus: true,
+    extraPrefixEnv: boxliteHome ? [['WORKER_BOXLITE_HOME', boxliteHome]] : undefined,
+  })
 }
 
 export function buildWorkerSysStartupCommand(
@@ -757,15 +508,16 @@ export function buildWorkerSysStartupCommand(
   const state = emptyBuildState()
   appendCommonEnv(state, config)
 
-  const outputLimit = parsePositiveInt(
-    config.computerUseOutputLimitBytes,
-    defaultComputerUseOutputLimitBytes,
+  const outputLimit = checkNumeric(
+    state,
+    parsePositiveInt(config.computerUseOutputLimitBytes, defaultOutputLimitBytes),
+    'WORKER_COMPUTER_USE_OUTPUT_LIMIT_BYTES must be a positive integer.',
   )
-  if (!outputLimit.valid) {
-    state.errors.push('WORKER_COMPUTER_USE_OUTPUT_LIMIT_BYTES must be a positive integer.')
-  }
-
-  const whitelistMode = normalizeWhitelistMode(config.computerUseCommandWhitelistMode)
+  const whitelistMode: WorkerSysWhitelistMode =
+    config.computerUseCommandWhitelistMode === 'prefix' ||
+    config.computerUseCommandWhitelistMode === 'allow_all'
+      ? config.computerUseCommandWhitelistMode
+      : 'exact'
   const whitelistEntries = parseUniqueLineValues(config.computerUseCommandWhitelistText)
   const readImageAllowedPaths = parseUniqueLineValues(config.readImageAllowedPathsText)
 
@@ -785,8 +537,10 @@ export function buildWorkerSysStartupCommand(
     )
   }
 
-  state.envEntries.push(['WORKER_COMPUTER_USE_OUTPUT_LIMIT_BYTES', String(outputLimit.value)])
-  state.envEntries.push(['WORKER_COMPUTER_USE_COMMAND_WHITELIST_MODE', whitelistMode])
+  state.envEntries.push(
+    ['WORKER_COMPUTER_USE_OUTPUT_LIMIT_BYTES', String(outputLimit)],
+    ['WORKER_COMPUTER_USE_COMMAND_WHITELIST_MODE', whitelistMode],
+  )
   if (whitelistMode !== 'allow_all' && whitelistEntries.length > 0) {
     state.envEntries.push([
       'WORKER_COMPUTER_USE_COMMAND_WHITELIST',
@@ -807,10 +561,7 @@ export function getCurrentSiteTemporaryProbeValues(): { origin: string; grpcTarg
   if (typeof window === 'undefined') {
     return { origin: '', grpcTarget: ':50051' }
   }
-  return {
-    origin: window.location.origin,
-    grpcTarget: `${window.location.hostname}:50051`,
-  }
+  return { origin: window.location.origin, grpcTarget: `${window.location.hostname}:50051` }
 }
 
 export function applyTemporaryProbePreset(config: WorkerSysStartupConfig): void {
@@ -823,9 +574,6 @@ export function applyTemporaryProbePreset(config: WorkerSysStartupConfig): void 
   config.computerUseCommandWhitelistText = ''
   config.readImageAllowedPathsText = '/'
   config.temporaryProbeInstallerOrigin = origin
-  if (!config.temporaryProbeTag.trim()) {
-    config.temporaryProbeTag = defaultTemporaryProbeInstallerTag
-  }
 }
 
 export interface WorkerStartupToolInitialValues {
@@ -852,29 +600,20 @@ export function useWorkerStartupTool(initial?: WorkerStartupToolInitialValues) {
         : workerKind.value === 'worker-boxlite'
           ? workerBoxliteConfig
           : workerSysConfig
-    if (initial.workerID !== undefined) {
-      target.workerID = initial.workerID
-    }
-    if (initial.workerSecret !== undefined) {
-      target.workerSecret = initial.workerSecret
-    }
-    if (initial.consoleGRPCTarget !== undefined) {
+    if (initial.workerID !== undefined) target.workerID = initial.workerID
+    if (initial.workerSecret !== undefined) target.workerSecret = initial.workerSecret
+    if (initial.consoleGRPCTarget !== undefined)
       target.consoleGRPCTarget = initial.consoleGRPCTarget
-    }
   }
-
-  const workerDockerResult = computed(() => buildWorkerDockerStartupCommand(workerDockerConfig))
-  const workerBoxliteResult = computed(() => buildWorkerBoxliteStartupCommand(workerBoxliteConfig))
-  const workerSysResult = computed(() => buildWorkerSysStartupCommand(workerSysConfig))
 
   const currentBuildResult = computed<StartupCommandBuildResult>(() => {
     if (workerKind.value === 'worker-docker') {
-      return workerDockerResult.value
+      return buildWorkerDockerStartupCommand(workerDockerConfig)
     }
     if (workerKind.value === 'worker-boxlite') {
-      return workerBoxliteResult.value
+      return buildWorkerBoxliteStartupCommand(workerBoxliteConfig)
     }
-    return workerSysResult.value
+    return buildWorkerSysStartupCommand(workerSysConfig)
   })
 
   const commandText = computed(() => currentBuildResult.value.command)
@@ -887,10 +626,6 @@ export function useWorkerStartupTool(initial?: WorkerStartupToolInitialValues) {
   const canDownloadConfigFile = computed(
     () => errorMessages.value.length === 0 && configTomlText.value.trim().length > 0,
   )
-
-  function selectWorkerKind(kind: WorkerStartupKind): void {
-    workerKind.value = kind
-  }
 
   function selectTemporaryProbePreset(): void {
     workerKind.value = 'worker-sys'
@@ -908,7 +643,6 @@ export function useWorkerStartupTool(initial?: WorkerStartupToolInitialValues) {
     warningMessages,
     canCopyCommand,
     canDownloadConfigFile,
-    selectWorkerKind,
     selectTemporaryProbePreset,
   }
 }

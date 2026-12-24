@@ -1,11 +1,10 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 
-import { requestConfirm } from '@/composables/useConfirm'
 import { deleteAccountAPI, fetchAccountsAPI } from '@/services/auth.api'
-import { isUnauthorizedError } from '@/services/http'
 import { redirectToLogin } from '@/stores/auth-redirect'
-import { createRequestGuard, isAbortError, toErrorMessage } from '@/utils/async'
+import { runConfirmedDelete, runGuardedLoad } from '@/stores/helpers'
+import { createRequestGuard } from '@/utils/async'
 import type { AccountListItem } from '@/types/auth'
 
 export const accountPageSize = 20
@@ -20,7 +19,6 @@ export const useAccountsStore = defineStore('accounts', () => {
   const deletingAccountID = ref('')
 
   const requests = createRequestGuard()
-
   const totalPages = computed(() => Math.max(1, Math.ceil(total.value / accountPageSize)))
 
   function reset(): void {
@@ -33,101 +31,64 @@ export const useAccountsStore = defineStore('accounts', () => {
     deletingAccountID.value = ''
   }
 
-  async function handleUnauthorized(): Promise<void> {
-    await redirectToLogin(reset)
-  }
+  const handleUnauthorized = () => redirectToLogin(reset)
 
   async function loadAccounts(targetPage = page.value): Promise<void> {
     page.value = Math.max(1, Math.floor(targetPage))
-
-    const token = requests.begin()
-    loading.value = true
-    errorMessage.value = ''
-
-    try {
-      const payload = await fetchAccountsAPI(page.value, accountPageSize, token.signal)
-      if (token.isStale()) {
-        return
-      }
-
-      accounts.value = payload.items ?? []
-      total.value = payload.total ?? 0
-      const serverPage = typeof payload.page === 'number' ? Math.floor(payload.page) : page.value
-      page.value = Math.min(Math.max(1, serverPage), totalPages.value)
-      refreshedAt.value = new Date()
-    } catch (error) {
-      if (isAbortError(error) || token.isStale()) {
-        return
-      }
-      if (isUnauthorizedError(error)) {
-        await handleUnauthorized()
-        return
-      }
-      errorMessage.value = toErrorMessage(error, 'Failed to load accounts.')
-    } finally {
-      if (token.release()) {
-        loading.value = false
-      }
-    }
-  }
-
-  function setPage(targetPage: number): void {
-    const nextPage = Math.max(1, Math.floor(targetPage))
-    if (nextPage === page.value) {
-      return
-    }
-    void loadAccounts(nextPage)
+    await runGuardedLoad(
+      requests,
+      loading,
+      errorMessage,
+      handleUnauthorized,
+      'Failed to load accounts.',
+      async (signal, isStale) => {
+        const payload = await fetchAccountsAPI(page.value, accountPageSize, signal)
+        if (isStale()) {
+          return
+        }
+        accounts.value = payload.items ?? []
+        total.value = payload.total ?? 0
+        const serverPage = typeof payload.page === 'number' ? Math.floor(payload.page) : page.value
+        page.value = Math.min(Math.max(1, serverPage), totalPages.value)
+        refreshedAt.value = new Date()
+      },
+    )
   }
 
   function previousPage(): void {
-    if (page.value <= 1) {
-      return
+    if (page.value > 1) {
+      void loadAccounts(page.value - 1)
     }
-    void loadAccounts(page.value - 1)
   }
 
   function nextPage(): void {
-    if (page.value >= totalPages.value) {
-      return
+    if (page.value < totalPages.value) {
+      void loadAccounts(page.value + 1)
     }
-    void loadAccounts(page.value + 1)
   }
 
   async function deleteAccount(accountID: string): Promise<void> {
-    if (!accountID || deletingAccountID.value === accountID) {
-      return
-    }
-
     const target = accounts.value.find((item) => item.account_id === accountID)
-    const confirmed = await requestConfirm({
-      title: 'Delete Account',
-      message: 'The account and all of its console sessions are removed permanently.',
-      detail: target ? `${target.username} (${accountID})` : accountID,
-      confirmLabel: 'Delete Account',
-      destructive: true,
-    })
-    if (!confirmed) {
-      return
-    }
-
-    deletingAccountID.value = accountID
-    errorMessage.value = ''
-
-    try {
-      await deleteAccountAPI(accountID)
-      const targetPage = accounts.value.length === 1 && page.value > 1 ? page.value - 1 : page.value
-      await loadAccounts(targetPage)
-    } catch (error) {
-      if (isUnauthorizedError(error)) {
-        await handleUnauthorized()
-        return
-      }
-      errorMessage.value = toErrorMessage(error, 'Failed to delete account.')
-    } finally {
-      if (deletingAccountID.value === accountID) {
-        deletingAccountID.value = ''
-      }
-    }
+    await runConfirmedDelete(
+      accountID,
+      deletingAccountID,
+      errorMessage,
+      {
+        title: 'Delete Account',
+        message: 'The account and all of its console sessions are removed permanently.',
+        detail: target ? `${target.username} (${accountID})` : accountID,
+        confirmLabel: 'Delete Account',
+        destructive: true,
+      },
+      handleUnauthorized,
+      'Failed to delete account.',
+      async () => {
+        await deleteAccountAPI(accountID)
+        const targetPage =
+          accounts.value.length === 1 && page.value > 1 ? page.value - 1 : page.value
+        await loadAccounts(targetPage)
+      },
+    )
   }
 
   function teardown(): void {
@@ -146,7 +107,6 @@ export const useAccountsStore = defineStore('accounts', () => {
     refreshedAt,
     deletingAccountID,
     loadAccounts,
-    setPage,
     previousPage,
     nextPage,
     deleteAccount,

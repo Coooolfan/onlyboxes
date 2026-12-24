@@ -1,7 +1,6 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 
-import { requestConfirm } from '@/composables/useConfirm'
 import { isUnauthorizedError } from '@/services/http'
 import {
   createWorkerAPI,
@@ -12,7 +11,8 @@ import {
 } from '@/services/workers.api'
 import { redirectToLogin } from '@/stores/auth-redirect'
 import { useAuthStore } from '@/stores/auth'
-import { createRequestGuard, isAbortError, toErrorMessage } from '@/utils/async'
+import { runConfirmedDelete, runGuardedLoad } from '@/stores/helpers'
+import { createRequestGuard, toErrorMessage } from '@/utils/async'
 import type {
   WorkerInflightResponse,
   WorkerListResponse,
@@ -27,24 +27,14 @@ export const workersPageSize = 25
 const staleAfterDefaultSec = 30
 const autoRefreshMs = 5000
 
-function emptyStats(): WorkerStatsResponse {
-  return {
-    total: 0,
-    online: 0,
-    offline: 0,
-    stale: 0,
-    stale_after_sec: staleAfterDefaultSec,
-    generated_at: '',
-  }
-}
-
-function parseTimestamp(value: string): Date | null {
-  const parsed = Date.parse(value)
-  if (Number.isNaN(parsed)) {
-    return null
-  }
-  return new Date(parsed)
-}
+const emptyStats = (): WorkerStatsResponse => ({
+  total: 0,
+  online: 0,
+  offline: 0,
+  stale: 0,
+  stale_after_sec: staleAfterDefaultSec,
+  generated_at: '',
+})
 
 export const useWorkersStore = defineStore('workers', () => {
   const statusFilter = ref<WorkerStatus>('all')
@@ -52,7 +42,6 @@ export const useWorkersStore = defineStore('workers', () => {
   const loading = ref(false)
   const errorMessage = ref('')
   const refreshedAt = ref<Date | null>(null)
-
   const creatingWorker = ref(false)
   const deletingNodeID = ref('')
 
@@ -68,10 +57,7 @@ export const useWorkersStore = defineStore('workers', () => {
   const offlineWorkers = computed(() => dashboardStats.value.offline)
   const staleWorkers = computed(() => dashboardStats.value.stale)
   const activeSessions = computed(() =>
-    inflightData.value.workers.reduce(
-      (total, worker) => total + (worker.active_session_count ?? 0),
-      0,
-    ),
+    inflightData.value.workers.reduce((sum, worker) => sum + (worker.active_session_count ?? 0), 0),
   )
   const staleWorkersLabel = computed(() => `Heartbeat > ${dashboardStats.value.stale_after_sec}s`)
 
@@ -87,53 +73,41 @@ export const useWorkersStore = defineStore('workers', () => {
     page.value = 1
   }
 
-  async function handleUnauthorized(): Promise<void> {
-    await redirectToLogin(() => {
+  const handleUnauthorized = () =>
+    redirectToLogin(() => {
       resetDashboard()
       errorMessage.value = ''
     })
-  }
 
   async function loadDashboard(): Promise<void> {
-    const token = requests.begin()
+    await runGuardedLoad(
+      requests,
+      loading,
+      errorMessage,
+      handleUnauthorized,
+      'Failed to load workers.',
+      async (signal, isStale) => {
+        const [statsRes, listRes, inflightRes] = await Promise.all([
+          fetchWorkerStatsAPI(staleAfterDefaultSec, signal),
+          fetchWorkersAPI(statusFilter.value, page.value, workersPageSize, signal),
+          fetchWorkerInflightAPI(signal),
+        ])
+        if (isStale()) {
+          return
+        }
 
-    loading.value = true
-    errorMessage.value = ''
+        dashboardStats.value = statsRes
+        currentList.value = listRes
+        inflightData.value = inflightRes
+        const parsedTime = Date.parse(statsRes.generated_at)
+        refreshedAt.value = Number.isNaN(parsedTime) ? new Date() : new Date(parsedTime)
 
-    try {
-      const [statsRes, listRes, inflightRes] = await Promise.all([
-        fetchWorkerStatsAPI(staleAfterDefaultSec, token.signal),
-        fetchWorkersAPI(statusFilter.value, page.value, workersPageSize, token.signal),
-        fetchWorkerInflightAPI(token.signal),
-      ])
-
-      if (token.isStale()) {
-        return
-      }
-
-      dashboardStats.value = statsRes
-      currentList.value = listRes
-      inflightData.value = inflightRes
-      refreshedAt.value = parseTimestamp(statsRes.generated_at) ?? new Date()
-
-      if (page.value > totalPages.value) {
-        page.value = totalPages.value
-        await loadDashboard()
-      }
-    } catch (error) {
-      if (isAbortError(error) || token.isStale()) {
-        return
-      }
-      if (isUnauthorizedError(error)) {
-        await handleUnauthorized()
-        return
-      }
-      errorMessage.value = toErrorMessage(error, 'Failed to load workers.')
-    } finally {
-      if (token.release()) {
-        loading.value = false
-      }
-    }
+        if (page.value > totalPages.value) {
+          page.value = totalPages.value
+          await loadDashboard()
+        }
+      },
+    )
   }
 
   function setFilter(status: WorkerStatus, options: { load?: boolean } = {}): void {
@@ -152,7 +126,6 @@ export const useWorkersStore = defineStore('workers', () => {
     if (nextPage === page.value) {
       return
     }
-
     page.value = nextPage
     if (options.load !== false) {
       void loadDashboard()
@@ -160,19 +133,17 @@ export const useWorkersStore = defineStore('workers', () => {
   }
 
   function previousPage(): void {
-    if (page.value <= 1) {
-      return
+    if (page.value > 1) {
+      page.value -= 1
+      void loadDashboard()
     }
-    page.value -= 1
-    void loadDashboard()
   }
 
   function nextPage(): void {
-    if (page.value >= totalPages.value) {
-      return
+    if (page.value < totalPages.value) {
+      page.value += 1
+      void loadDashboard()
     }
-    page.value += 1
-    void loadDashboard()
   }
 
   async function createWorker(
@@ -181,10 +152,8 @@ export const useWorkersStore = defineStore('workers', () => {
     if (creatingWorker.value) {
       return null
     }
-
     errorMessage.value = ''
     creatingWorker.value = true
-
     try {
       const payload = await createWorkerAPI(workerType)
       await loadDashboard()
@@ -202,42 +171,24 @@ export const useWorkersStore = defineStore('workers', () => {
   }
 
   async function deleteWorker(nodeID: string): Promise<void> {
-    if (!nodeID || deletingNodeID.value === nodeID) {
-      return
-    }
-
-    const confirmed = await requestConfirm({
-      title: 'Delete Worker',
-      message: 'The execution node will be unregistered and must be started again to rejoin.',
-      detail: nodeID,
-      confirmLabel: 'Delete Worker',
-      destructive: true,
-    })
-    if (!confirmed) {
-      return
-    }
-
-    errorMessage.value = ''
-    deletingNodeID.value = nodeID
-
-    try {
-      await deleteWorkerAPI(nodeID)
-      await loadDashboard()
-      if (page.value > totalPages.value) {
-        page.value = totalPages.value
+    await runConfirmedDelete(
+      nodeID,
+      deletingNodeID,
+      errorMessage,
+      {
+        title: 'Delete Worker',
+        message: 'The execution node will be unregistered and must be started again to rejoin.',
+        detail: nodeID,
+        confirmLabel: 'Delete Worker',
+        destructive: true,
+      },
+      handleUnauthorized,
+      'Failed to delete worker.',
+      async () => {
+        await deleteWorkerAPI(nodeID)
         await loadDashboard()
-      }
-    } catch (error) {
-      if (isUnauthorizedError(error)) {
-        await handleUnauthorized()
-        return
-      }
-      errorMessage.value = toErrorMessage(error, 'Failed to delete worker.')
-    } finally {
-      if (deletingNodeID.value === nodeID) {
-        deletingNodeID.value = ''
-      }
-    }
+      },
+    )
   }
 
   function shouldAutoRefresh(): boolean {

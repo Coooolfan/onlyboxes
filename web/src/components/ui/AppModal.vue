@@ -16,14 +16,11 @@ const props = withDefaults(
     panelClass?: string
     /** Disables overlay click, escape key and the close button. */
     persistent?: boolean
-    /** Hides the header close button while keeping escape / overlay dismissal. */
-    hideCloseButton?: boolean
   }>(),
   {
     open: true,
     size: 'md',
     persistent: false,
-    hideCloseButton: false,
   },
 )
 
@@ -136,7 +133,7 @@ onBeforeUnmount(teardown)
     <Transition name="modal">
       <div
         v-if="open"
-        class="ui-modal-overlay fixed inset-0 z-50 flex items-center justify-center overflow-y-auto p-6"
+        class="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-overlay p-6 backdrop-blur-[10px]"
         @click.self="requestClose"
         @keydown="handleTabTrap"
       >
@@ -158,7 +155,7 @@ onBeforeUnmount(teardown)
               </p>
             </div>
             <AppButton
-              v-if="!hideCloseButton && !persistent"
+              v-if="!persistent"
               variant="ghost"
               size="sm"
               icon="close"

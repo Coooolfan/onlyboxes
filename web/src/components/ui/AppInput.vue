@@ -1,13 +1,11 @@
-<script lang="ts">
-export default { inheritAttrs: false }
-</script>
-
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 
 import AppButton from '@/components/ui/AppButton.vue'
 
-type InputType = 'text' | 'password' | 'number' | 'email'
+defineOptions({ inheritAttrs: false })
+
+type InputType = 'text' | 'password' | 'number'
 
 const props = withDefaults(
   defineProps<{

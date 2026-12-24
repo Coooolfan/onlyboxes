@@ -50,20 +50,12 @@ const whitelistModeDescription = computed(() => {
   }
 })
 
-function handlePresetUpdate(value: string): void {
+function handlePresetUpdate(value: WorkerSysStartupPreset): void {
   if (value === 'temporary-probe') {
     emit('applyTemporaryProbe')
     return
   }
-  if (value === 'custom') {
-    props.config.startupPreset = 'custom'
-  }
-}
-
-function handleWhitelistModeUpdate(value: string): void {
-  if (value === 'exact' || value === 'prefix' || value === 'allow_all') {
-    props.config.computerUseCommandWhitelistMode = value
-  }
+  props.config.startupPreset = 'custom'
 }
 </script>
 
@@ -117,11 +109,10 @@ function handleWhitelistModeUpdate(value: string): void {
         <span class="text-sm text-secondary">WORKER_COMPUTER_USE_COMMAND_WHITELIST_MODE</span>
         <span class="text-xs text-secondary">{{ whitelistModeDescription }}</span>
         <AppSegmented
-          :model-value="props.config.computerUseCommandWhitelistMode"
+          v-model="props.config.computerUseCommandWhitelistMode"
           :options="whitelistModeOptions"
           size="sm"
           aria-label="computerUse whitelist mode"
-          @update:model-value="handleWhitelistModeUpdate"
         />
       </div>
 

@@ -1,63 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { flushPromises, mount } from '@vue/test-utils'
-import { createPinia, setActivePinia } from 'pinia'
-
-import App from '../App.vue'
 import router from '../router'
 import { setPrefill } from '../composables/useWorkerStartupPrefill'
-import { jsonResponse, memberSessionPayload } from './testkit'
+import { jsonResponse, memberSessionPayload, mountApp, settleUI, stubFetch } from './testkit'
 
-async function settleUI(rounds = 4) {
-  for (let i = 0; i < rounds; i += 1) {
-    await flushPromises()
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 0)
-    })
-  }
-}
-
-async function mountRoute(path: string) {
-  const pinia = createPinia()
-  setActivePinia(pinia)
-  const wrapper = mount(App, {
-    global: {
-      plugins: [pinia, router],
-    },
-  })
-
-  await router.push(path)
-  await settleUI()
-  return wrapper
-}
+const mountTool = () => mountApp('/tools/worker-startup', { skipLoginBounce: true })
+const stubMemberSession = () =>
+  stubFetch((url) =>
+    url === '/api/v1/auth/session' ? jsonResponse(memberSessionPayload) : undefined,
+  )
 
 describe('Worker Startup Tool Page', () => {
-  beforeEach(() => {
-    vi.restoreAllMocks()
-  })
-
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
+  beforeEach(() => vi.restoreAllMocks())
+  afterEach(() => vi.unstubAllGlobals())
 
   it('allows non-admin users to access the route without loading workers/accounts/tokens APIs', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url === '/api/v1/auth/session') {
-        return jsonResponse(memberSessionPayload)
-      }
-      if (
-        url.startsWith('/api/v1/workers') ||
-        url.startsWith('/api/v1/accounts') ||
-        url.startsWith('/api/v1/tokens')
-      ) {
-        throw new Error(`unexpected dashboard api call: ${url}`)
-      }
-      throw new Error(`unexpected url: ${url}`)
-    })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
-
-    const wrapper = await mountRoute('/tools/worker-startup')
+    const fetchMock = stubMemberSession()
+    const wrapper = await mountTool()
 
     expect(router.currentRoute.value.path).toBe('/tools/worker-startup')
     expect(wrapper.text()).toContain('Worker Startup Tool')
@@ -67,47 +26,27 @@ describe('Worker Startup Tool Page', () => {
     expect(requestedURLs.some((url) => url.startsWith('/api/v1/workers'))).toBe(false)
     expect(requestedURLs.some((url) => url.startsWith('/api/v1/accounts'))).toBe(false)
     expect(requestedURLs.some((url) => url.startsWith('/api/v1/tokens'))).toBe(false)
-
     wrapper.unmount()
   })
 
   it('updates command preview after switching worker type', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url === '/api/v1/auth/session') {
-        return jsonResponse(memberSessionPayload)
-      }
-      throw new Error(`unexpected url: ${url}`)
-    })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
-
-    const wrapper = await mountRoute('/tools/worker-startup')
+    stubMemberSession()
+    const wrapper = await mountTool()
 
     expect(wrapper.get('[data-testid="startup-command-preview"]').text()).toContain(
       './onlyboxes-worker-docker',
     )
-
     await wrapper.get('[data-testid="worker-kind-sys-btn"]').trigger('click')
     await settleUI()
-
     expect(wrapper.get('[data-testid="startup-command-preview"]').text()).toContain(
       './onlyboxes-worker-sys',
     )
-
     wrapper.unmount()
   })
 
   it('updates command preview after switching to worker-boxlite', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url === '/api/v1/auth/session') {
-        return jsonResponse(memberSessionPayload)
-      }
-      throw new Error(`unexpected url: ${url}`)
-    })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
-
-    const wrapper = await mountRoute('/tools/worker-startup')
+    stubMemberSession()
+    const wrapper = await mountTool()
 
     await wrapper.get('[data-testid="worker-kind-boxlite-btn"]').trigger('click')
     await settleUI()
@@ -115,21 +54,12 @@ describe('Worker Startup Tool Page', () => {
     const previewText = wrapper.get('[data-testid="startup-command-preview"]').text()
     expect(previewText).toContain('./onlyboxes-worker-boxlite')
     expect(previewText).toContain('WORKER_PYTHON_EXEC_BOXLITE_IMAGE')
-
     wrapper.unmount()
   })
 
   it('renders and downloads config.toml from the preview panel', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url === '/api/v1/auth/session') {
-        return jsonResponse(memberSessionPayload)
-      }
-      throw new Error(`unexpected url: ${url}`)
-    })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
-
-    const wrapper = await mountRoute('/tools/worker-startup')
+    stubMemberSession()
+    const wrapper = await mountTool()
 
     await wrapper.get('[data-testid="preview-mode-config-file-btn"]').trigger('click')
     await settleUI()
@@ -142,7 +72,6 @@ describe('Worker Startup Tool Page', () => {
     await wrapper.get('[data-testid="worker-id-input"]').setValue('node-docker-1')
     await wrapper.get('[data-testid="worker-secret-input"]').setValue('secret-docker-1')
     await settleUI()
-
     expect(
       wrapper.get('[data-testid="download-config-file"]').attributes('disabled'),
     ).toBeUndefined()
@@ -155,7 +84,6 @@ describe('Worker Startup Tool Page', () => {
       .mockImplementation(() => undefined)
 
     await wrapper.get('[data-testid="download-config-file"]').trigger('click')
-
     expect(createObjectURL).toHaveBeenCalledTimes(1)
     expect(clickSpy).toHaveBeenCalledTimes(1)
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:config-toml')
@@ -165,14 +93,7 @@ describe('Worker Startup Tool Page', () => {
   })
 
   it('shows prefilled credential hints and blocks route leave when opened from goToStartupTool', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url === '/api/v1/auth/session') {
-        return jsonResponse(memberSessionPayload)
-      }
-      throw new Error(`unexpected url: ${url}`)
-    })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
+    stubMemberSession()
     const confirmMock = vi.fn(() => false)
     vi.stubGlobal('confirm', confirmMock)
 
@@ -183,8 +104,7 @@ describe('Worker Startup Tool Page', () => {
       consoleGRPCTarget: '127.0.0.1:50051',
     })
 
-    const wrapper = await mountRoute('/tools/worker-startup')
-
+    const wrapper = await mountTool()
     expect(wrapper.get('[data-testid="prefilled-credentials-notice"]').text()).toContain(
       'WORKER_ID and WORKER_SECRET are already filled in',
     )
@@ -202,20 +122,11 @@ describe('Worker Startup Tool Page', () => {
       'WORKER_ID and WORKER_SECRET are already filled in. This is the last time the key will be visible. Please confirm you have saved them before leaving this page.',
     )
     expect(router.currentRoute.value.path).toBe('/tools/worker-startup')
-
     wrapper.unmount()
   })
 
   it('applies Temporary Probe preset without clearing prefilled credentials', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url === '/api/v1/auth/session') {
-        return jsonResponse(memberSessionPayload)
-      }
-      throw new Error(`unexpected url: ${url}`)
-    })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
-
+    stubMemberSession()
     setPrefill({
       workerKind: 'worker-sys',
       workerID: 'prefilled-id',
@@ -223,16 +134,12 @@ describe('Worker Startup Tool Page', () => {
       consoleGRPCTarget: 'old.example.test:50051',
     })
 
-    const wrapper = await mountRoute('/tools/worker-startup')
-
+    const wrapper = await mountTool()
     const temporaryProbeButton = wrapper
       .findAll('button')
-      .find((node) => node.text().trim() === 'Temporary Probe')
-    if (!temporaryProbeButton) {
-      throw new Error('Temporary Probe preset button not found')
-    }
-
-    await temporaryProbeButton.trigger('click')
+      .find((n) => n.text().trim() === 'Temporary Probe')
+    expect(temporaryProbeButton).toBeTruthy()
+    await temporaryProbeButton!.trigger('click')
     await settleUI()
 
     const expectedGRPCTarget = `${window.location.hostname}:50051`
@@ -252,27 +159,16 @@ describe('Worker Startup Tool Page', () => {
     expect(labelTexts.some((text) => text.includes('WORKER_NODE_NAME'))).toBe(false)
     expect(labelTexts.some((text) => text.includes('Worker Binary Path'))).toBe(false)
     expect(labelTexts.some((text) => text.includes('WORKER_CONSOLE_INSECURE'))).toBe(true)
-
     wrapper.unmount()
   })
 
   it('reflects advanced sys inputs into command preview', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url === '/api/v1/auth/session') {
-        return jsonResponse(memberSessionPayload)
-      }
-      throw new Error(`unexpected url: ${url}`)
-    })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
-
-    const wrapper = await mountRoute('/tools/worker-startup')
+    stubMemberSession()
+    const wrapper = await mountTool()
 
     await wrapper.get('[data-testid="worker-kind-sys-btn"]').trigger('click')
     await settleUI()
-
-    const details = wrapper.get('[data-testid="sys-advanced-section"]')
-    ;(details.element as HTMLDetailsElement).open = true
+    ;(wrapper.get('[data-testid="sys-advanced-section"]').element as HTMLDetailsElement).open = true
     await settleUI()
 
     await wrapper.get('[data-testid="sys-whitelist-textarea"]').setValue('echo\ntime')
@@ -282,46 +178,32 @@ describe('Worker Startup Tool Page', () => {
     const previewText = wrapper.get('[data-testid="startup-command-preview"]').text()
     expect(previewText).toContain('WORKER_COMPUTER_USE_COMMAND_WHITELIST=\'["echo","time"]\' \\')
     expect(previewText).toContain('WORKER_READ_IMAGE_ALLOWED_PATHS=\'["/tmp/a.png"]\' \\')
-
     wrapper.unmount()
   })
 
   it('disables whitelist textarea in allow_all mode', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url === '/api/v1/auth/session') {
-        return jsonResponse(memberSessionPayload)
-      }
-      throw new Error(`unexpected url: ${url}`)
-    })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
-
-    const wrapper = await mountRoute('/tools/worker-startup')
+    stubMemberSession()
+    const wrapper = await mountTool()
 
     await wrapper.get('[data-testid="worker-kind-sys-btn"]').trigger('click')
     await settleUI()
-
-    const details = wrapper.get('[data-testid="sys-advanced-section"]')
-    ;(details.element as HTMLDetailsElement).open = true
+    ;(wrapper.get('[data-testid="sys-advanced-section"]').element as HTMLDetailsElement).open = true
     await settleUI()
 
-    const whitelist = wrapper.get('[data-testid="sys-whitelist-textarea"]')
-    expect(whitelist.attributes('disabled')).toBeUndefined()
-
+    expect(
+      wrapper.get('[data-testid="sys-whitelist-textarea"]').attributes('disabled'),
+    ).toBeUndefined()
     const allowAllButton = wrapper
       .findAll('button')
       .find((node) => node.text().trim() === 'allow_all')
-    if (!allowAllButton) {
-      throw new Error('allow_all mode button not found')
-    }
-    await allowAllButton.trigger('click')
+    expect(allowAllButton).toBeTruthy()
+    await allowAllButton!.trigger('click')
     await settleUI()
 
     expect(
       wrapper.get('[data-testid="sys-whitelist-textarea"]').attributes('disabled'),
     ).toBeDefined()
     expect(wrapper.text()).toContain('Disabled because allow_all mode ignores whitelist entries.')
-
     wrapper.unmount()
   })
 })

@@ -1,5 +1,5 @@
 import { defaultConsoleRepoURL, defaultConsoleVersion } from '@/constants/console'
-import { parseAPIError, request } from '@/services/http'
+import { parseAPIError, requestJSON, requestVoid } from '@/services/http'
 import type {
   AccountListItem,
   AccountListResponse,
@@ -23,15 +23,10 @@ function parseAccountProfile(payload: unknown): AccountProfile {
   const value = payload as Partial<AccountProfile> | null
   const accountID = value?.account_id?.trim() ?? ''
   const username = value?.username?.trim() ?? ''
-  const isAdmin = value?.is_admin === true
   if (!accountID || !username) {
     throw new Error('API returned invalid account profile.')
   }
-  return {
-    account_id: accountID,
-    username,
-    is_admin: isAdmin,
-  }
+  return { account_id: accountID, username, is_admin: value?.is_admin === true }
 }
 
 function parseSessionPayload(payload: unknown): ConsoleSessionPayload {
@@ -51,73 +46,49 @@ function parseSessionPayload(payload: unknown): ConsoleSessionPayload {
 
 function parseAccountListItem(payload: unknown): AccountListItem {
   const value = payload as Partial<AccountListItem> | null
-  const profile = parseAccountProfile(value)
-  const createdAt = typeof value?.created_at === 'string' ? value.created_at : ''
-  const updatedAt = typeof value?.updated_at === 'string' ? value.updated_at : ''
-
   return {
-    ...profile,
-    created_at: createdAt,
-    updated_at: updatedAt,
+    ...parseAccountProfile(value),
+    created_at: typeof value?.created_at === 'string' ? value.created_at : '',
+    updated_at: typeof value?.updated_at === 'string' ? value.updated_at : '',
   }
 }
 
 export async function loginAPI(username: string, password: string): Promise<ConsoleSessionPayload> {
   const response = await fetch('/api/v1/auth/login', {
     method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    },
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
     credentials: 'same-origin',
     body: JSON.stringify({ username, password }),
   })
-
   if (response.status === 401) {
     throw new InvalidCredentialsError()
   }
   if (!response.ok) {
     throw new Error(await parseAPIError(response))
   }
-
   return parseSessionPayload(await response.json())
 }
 
 export async function logoutAPI(): Promise<void> {
   await fetch('/api/v1/auth/logout', {
     method: 'POST',
-    headers: {
-      Accept: 'application/json',
-    },
+    headers: { Accept: 'application/json' },
     credentials: 'same-origin',
   })
 }
 
 export async function probeSessionAPI(): Promise<ConsoleSessionPayload> {
-  const response = await request('/api/v1/auth/session')
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
-  return parseSessionPayload(await response.json())
+  return parseSessionPayload(await requestJSON('/api/v1/auth/session'))
 }
 
 export async function createAccountAPI(
   username: string,
   password: string,
 ): Promise<RegisterAccountPayload> {
-  const response = await request('/api/v1/accounts', {
+  const payload = await requestJSON<Partial<RegisterAccountPayload> | null>('/api/v1/accounts', {
     method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ username, password }),
+    json: { username, password },
   })
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
-
-  const payload = (await response.json()) as Partial<RegisterAccountPayload> | null
   return {
     account: parseAccountProfile(payload?.account),
     created_at: typeof payload?.created_at === 'string' ? payload.created_at : '',
@@ -129,20 +100,10 @@ export async function changePasswordAPI(
   currentPassword: string,
   newPassword: string,
 ): Promise<void> {
-  const response = await request('/api/v1/auth/password', {
+  await requestVoid('/api/v1/auth/password', {
     method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      current_password: currentPassword,
-      new_password: newPassword,
-    }),
+    json: { current_password: currentPassword, new_password: newPassword },
   })
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
 }
 
 export async function fetchAccountsAPI(
@@ -150,15 +111,11 @@ export async function fetchAccountsAPI(
   pageSize: number,
   signal: AbortSignal,
 ): Promise<AccountListResponse> {
-  const query = new URLSearchParams({
-    page: String(page),
-    page_size: String(pageSize),
-  })
-  const response = await request(`/api/v1/accounts?${query.toString()}`, { signal })
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
-  const payload = (await response.json()) as Partial<AccountListResponse> | null
+  const query = new URLSearchParams({ page: String(page), page_size: String(pageSize) })
+  const payload = await requestJSON<Partial<AccountListResponse> | null>(
+    `/api/v1/accounts?${query}`,
+    { signal },
+  )
   const items = Array.isArray(payload?.items) ? payload.items.map(parseAccountListItem) : []
   return {
     items,
@@ -169,13 +126,5 @@ export async function fetchAccountsAPI(
 }
 
 export async function deleteAccountAPI(accountID: string): Promise<void> {
-  const response = await request(`/api/v1/accounts/${encodeURIComponent(accountID)}`, {
-    method: 'DELETE',
-  })
-  if (response.status === 204) {
-    return
-  }
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
+  await requestVoid(`/api/v1/accounts/${encodeURIComponent(accountID)}`, { method: 'DELETE' })
 }

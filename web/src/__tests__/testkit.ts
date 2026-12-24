@@ -1,5 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { vi } from 'vitest'
 
 import App from '../App.vue'
 import router from '../router'
@@ -122,21 +123,11 @@ export function defaultAccountsPayload() {
 }
 
 export function jsonResponse(payload: unknown) {
-  return {
-    ok: true,
-    status: 200,
-    statusText: 'OK',
-    json: async () => payload,
-  }
+  return { ok: true, status: 200, statusText: 'OK', json: async () => payload }
 }
 
 export function noContentResponse() {
-  return {
-    ok: true,
-    status: 204,
-    statusText: 'No Content',
-    json: async () => ({}),
-  }
+  return { ok: true, status: 204, statusText: 'No Content', json: async () => ({}) }
 }
 
 export function unauthorizedResponse() {
@@ -148,27 +139,41 @@ export function unauthorizedResponse() {
   }
 }
 
-export async function mountApp(path: string) {
+export type FetchRouteHandler = (
+  url: string,
+  method: string,
+  init?: RequestInit,
+) => unknown | undefined
+
+export function stubFetch(handler: FetchRouteHandler) {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = String(init?.method ?? 'GET').toUpperCase()
+    const result = handler(url, method, init)
+    if (result !== undefined) {
+      return result
+    }
+    throw new Error(`unexpected url: ${url} method=${method}`)
+  })
+  vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
+  return fetchMock
+}
+
+export async function mountApp(path: string, options: { skipLoginBounce?: boolean } = {}) {
   const pinia = createPinia()
   setActivePinia(pinia)
-  const wrapper = mount(App, {
-    global: {
-      plugins: [pinia, router],
-    },
-  })
+  const wrapper = mount(App, { global: { plugins: [pinia, router] } })
 
-  await router.push('/login')
-  await settleUI()
+  if (!options.skipLoginBounce) {
+    await router.push('/login')
+    await settleUI()
+  }
   await router.push(path)
   await settleUI()
 
   return wrapper
 }
 
-/**
- * Destructive actions now open the in-app confirmation dialog instead of
- * `window.confirm`. Call this after triggering the action to accept it.
- */
 export async function confirmDestructiveAction() {
   for (let i = 0; i < 10; i += 1) {
     const acceptBtn = document.body.querySelector<HTMLButtonElement>(
@@ -190,17 +195,13 @@ export async function waitForRoute(path: string, maxAttempts = 30) {
       return
     }
     await flushPromises()
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 0)
-    })
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
   }
 }
 
-async function settleUI(rounds = 4) {
+export async function settleUI(rounds = 4) {
   for (let i = 0; i < rounds; i += 1) {
     await flushPromises()
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 0)
-    })
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
   }
 }

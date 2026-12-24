@@ -55,7 +55,7 @@ function emitAndClose(action: MenuAction): void {
       @click="open = !open"
     >
       <span
-        class="ui-on-accent flex h-8 w-8 items-center justify-center rounded-full bg-accent text-sm font-bold"
+        class="flex h-8 w-8 items-center justify-center rounded-full bg-accent text-sm font-bold text-accent-contrast"
         aria-hidden="true"
       >
         {{ initial }}

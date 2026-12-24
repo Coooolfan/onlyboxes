@@ -1,29 +1,29 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
+import AppAlert from '@/components/ui/AppAlert.vue'
 import AppButton from '@/components/ui/AppButton.vue'
 import AppSegmented from '@/components/ui/AppSegmented.vue'
 import CopyButton from '@/components/ui/CopyButton.vue'
-import WorkerIssueList from '@/components/worker-tool/WorkerIssueList.vue'
-import type { WorkerIssue } from '@/components/worker-tool/issues'
 import type { CopyStatus } from '@/composables/useCopyFeedback'
 
 export type PreviewMode = 'command' | 'config-file'
 
-const props = defineProps<{
+defineProps<{
   commandText: string
   configTomlText: string
-  previewMode: PreviewMode
-  issues: WorkerIssue[]
+  errors: string[]
+  warnings: string[]
   copyStatus: CopyStatus
   copyDisabled: boolean
   downloadDisabled: boolean
 }>()
 
+const previewMode = defineModel<PreviewMode>('previewMode', { required: true })
+
 const emit = defineEmits<{
   copy: []
   download: []
-  'update:previewMode': [value: PreviewMode]
 }>()
 
 const previewModeOptions = [
@@ -31,37 +31,30 @@ const previewModeOptions = [
   { value: 'config-file', label: 'config.toml', testId: 'preview-mode-config-file-btn' },
 ] as const satisfies ReadonlyArray<{ value: PreviewMode; label: string; testId: string }>
 
-const isCommandMode = computed(() => props.previewMode === 'command')
-
-const title = computed(() =>
-  isCommandMode.value ? 'Startup Command Preview' : 'config.toml Preview',
-)
-
-const description = computed(() =>
-  isCommandMode.value
-    ? 'Rendered in multiline shell format.'
-    : 'Place the file next to the worker binary. Environment variables override it.',
-)
-
-function handlePreviewModeUpdate(value: string): void {
-  emit('update:previewMode', value === 'config-file' ? 'config-file' : 'command')
-}
+const isCommandMode = computed(() => previewMode.value === 'command')
 </script>
 
 <template>
   <div class="flex flex-col rounded-lg border border-stroke bg-surface shadow-card">
     <div class="flex flex-wrap items-center justify-between gap-3 border-b border-stroke px-4 py-3">
       <div>
-        <p class="m-0 text-sm font-medium text-primary">{{ title }}</p>
-        <p class="m-0 text-xs text-secondary">{{ description }}</p>
+        <p class="m-0 text-sm font-medium text-primary">
+          {{ isCommandMode ? 'Startup Command Preview' : 'config.toml Preview' }}
+        </p>
+        <p class="m-0 text-xs text-secondary">
+          {{
+            isCommandMode
+              ? 'Rendered in multiline shell format.'
+              : 'Place the file next to the worker binary. Environment variables override it.'
+          }}
+        </p>
       </div>
       <div class="flex items-center gap-2">
         <AppSegmented
-          :model-value="previewMode"
+          v-model="previewMode"
           :options="previewModeOptions"
           size="sm"
           aria-label="Preview mode"
-          @update:model-value="handlePreviewModeUpdate"
         />
         <CopyButton
           v-if="isCommandMode"
@@ -100,7 +93,21 @@ function handlePreviewModeUpdate(value: string): void {
         >{{ configTomlText || 'config.toml is not available for this startup preset.' }}</code
       >
 
-      <WorkerIssueList :issues="issues" compact />
+      <AppAlert
+        v-if="errors.length > 0 || warnings.length > 0"
+        :tone="errors.length > 0 ? 'error' : 'warning'"
+        title="Validation"
+        class="text-xs"
+      >
+        <ul class="m-0 grid list-disc gap-1 pl-4">
+          <li v-for="message in errors" :key="`error-${message}`" class="text-offline">
+            {{ message }}
+          </li>
+          <li v-for="message in warnings" :key="`warning-${message}`" class="text-stale">
+            {{ message }}
+          </li>
+        </ul>
+      </AppAlert>
     </div>
   </div>
 </template>

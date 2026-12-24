@@ -1,7 +1,6 @@
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
 
-import { requestConfirm } from '@/composables/useConfirm'
 import { isUnauthorizedError } from '@/services/http'
 import {
   createTrustedTokenAPI,
@@ -9,7 +8,8 @@ import {
   fetchTrustedTokensAPI,
 } from '@/services/workers.api'
 import { redirectToLogin } from '@/stores/auth-redirect'
-import { createRequestGuard, isAbortError, toErrorMessage } from '@/utils/async'
+import { runConfirmedDelete, runGuardedLoad } from '@/stores/helpers'
+import { createRequestGuard } from '@/utils/async'
 import type { TrustedTokenCreateResponse, TrustedTokenItem } from '@/types/workers'
 
 export const useTokensStore = defineStore('tokens', () => {
@@ -31,43 +31,29 @@ export const useTokensStore = defineStore('tokens', () => {
     creatingTrustedToken.value = false
   }
 
-  async function handleUnauthorized(): Promise<void> {
-    await redirectToLogin(reset)
-  }
+  const handleUnauthorized = () => redirectToLogin(reset)
 
   async function loadTokens(): Promise<void> {
-    const token = requests.begin()
-    loading.value = true
-    errorMessage.value = ''
-
-    try {
-      const payload = await fetchTrustedTokensAPI(token.signal)
-      if (token.isStale()) {
-        return
-      }
-      trustedTokens.value = payload.items ?? []
-      refreshedAt.value = new Date()
-    } catch (error) {
-      if (isAbortError(error) || token.isStale()) {
-        return
-      }
-      if (isUnauthorizedError(error)) {
-        await handleUnauthorized()
-        return
-      }
-      errorMessage.value = toErrorMessage(error, 'Failed to load trusted tokens.')
-    } finally {
-      if (token.release()) {
-        loading.value = false
-      }
-    }
+    await runGuardedLoad(
+      requests,
+      loading,
+      errorMessage,
+      handleUnauthorized,
+      'Failed to load trusted tokens.',
+      async (signal, isStale) => {
+        const payload = await fetchTrustedTokensAPI(signal)
+        if (!isStale()) {
+          trustedTokens.value = payload.items ?? []
+          refreshedAt.value = new Date()
+        }
+      },
+    )
   }
 
   async function createTrustedToken(name: string): Promise<TrustedTokenCreateResponse> {
     if (creatingTrustedToken.value) {
       throw new Error('Trusted token creation already in progress.')
     }
-
     const trimmedName = name.trim()
     if (!trimmedName) {
       throw new Error('name is required')
@@ -94,38 +80,25 @@ export const useTokensStore = defineStore('tokens', () => {
   }
 
   async function deleteTrustedToken(tokenID: string): Promise<void> {
-    if (!tokenID || deletingTrustedTokenID.value === tokenID) {
-      return
-    }
-
     const target = trustedTokens.value.find((item) => item.id === tokenID)
-    const confirmed = await requestConfirm({
-      title: 'Delete Trusted Token',
-      message: 'Clients still using this token lose MCP access immediately.',
-      detail: target ? `${target.name} (${tokenID})` : tokenID,
-      confirmLabel: 'Delete Token',
-      destructive: true,
-    })
-    if (!confirmed) {
-      return
-    }
-
-    deletingTrustedTokenID.value = tokenID
-    errorMessage.value = ''
-    try {
-      await deleteTrustedTokenAPI(tokenID)
-      await loadTokens()
-    } catch (error) {
-      if (isUnauthorizedError(error)) {
-        await handleUnauthorized()
-        return
-      }
-      errorMessage.value = toErrorMessage(error, 'Failed to delete trusted token.')
-    } finally {
-      if (deletingTrustedTokenID.value === tokenID) {
-        deletingTrustedTokenID.value = ''
-      }
-    }
+    await runConfirmedDelete(
+      tokenID,
+      deletingTrustedTokenID,
+      errorMessage,
+      {
+        title: 'Delete Trusted Token',
+        message: 'Clients still using this token lose MCP access immediately.',
+        detail: target ? `${target.name} (${tokenID})` : tokenID,
+        confirmLabel: 'Delete Token',
+        destructive: true,
+      },
+      handleUnauthorized,
+      'Failed to delete trusted token.',
+      async () => {
+        await deleteTrustedTokenAPI(tokenID)
+        await loadTokens()
+      },
+    )
   }
 
   function teardown(): void {

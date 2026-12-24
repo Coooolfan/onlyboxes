@@ -18,9 +18,9 @@ const props = withDefaults(
 )
 
 const toneClass: Record<AlertTone, string> = {
-  error: 'ui-alert-error',
-  success: 'ui-alert-success',
-  warning: 'ui-alert-warning',
+  error: 'bg-offline-surface text-offline border-offline-border',
+  success: 'bg-success-surface text-success border-success-border',
+  warning: 'bg-stale-surface text-stale border-stale-border',
 }
 
 const toneIcon: Record<AlertTone, IconName> = {
@@ -32,7 +32,7 @@ const toneIcon: Record<AlertTone, IconName> = {
 
 <template>
   <div
-    class="ui-alert rounded-default px-4 py-2.5 text-sm"
+    class="rounded-default border px-4 py-2.5 text-sm"
     :class="toneClass[props.tone]"
     role="alert"
   >

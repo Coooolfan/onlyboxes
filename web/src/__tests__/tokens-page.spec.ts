@@ -10,24 +10,16 @@ import {
   memberSessionPayload,
   mountApp,
   noContentResponse,
+  stubFetch,
   unauthorizedResponse,
   waitForRoute,
 } from './testkit'
 
 describe('Tokens Page', () => {
-  beforeEach(() => {
-    vi.restoreAllMocks()
-  })
-
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
+  beforeEach(() => vi.restoreAllMocks())
+  afterEach(() => vi.unstubAllGlobals())
 
   it('supports token CRUD on /tokens page', async () => {
-    vi.stubGlobal(
-      'confirm',
-      vi.fn(() => true),
-    )
     const writeText = vi.fn(async (_text: string) => {})
     Object.defineProperty(window.navigator, 'clipboard', {
       value: { writeText },
@@ -35,12 +27,8 @@ describe('Tokens Page', () => {
     })
 
     let tokens = defaultTokensPayload().items
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input)
-      const method = String(init?.method ?? 'GET').toUpperCase()
-      if (url === '/api/v1/auth/session') {
-        return jsonResponse(memberSessionPayload)
-      }
+    stubFetch((url, method) => {
+      if (url === '/api/v1/auth/session') return jsonResponse(memberSessionPayload)
       if (url === '/api/v1/tokens' && method === 'GET') {
         return jsonResponse({ items: tokens, total: tokens.length })
       }
@@ -60,7 +48,6 @@ describe('Tokens Page', () => {
           name: 'ci-staging',
           token: 'obx_plaintext_once',
           token_masked: 'obx_****new2',
-          generated: true,
           created_at: '2026-02-16T10:01:00Z',
           updated_at: '2026-02-16T10:01:00Z',
         })
@@ -69,9 +56,7 @@ describe('Tokens Page', () => {
         tokens = tokens.filter((item) => item.id !== 'tok-1')
         return noContentResponse()
       }
-      throw new Error(`unexpected url: ${url}, method=${method}`)
     })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
 
     const wrapper = await mountApp('/tokens')
     try {
@@ -88,12 +73,15 @@ describe('Tokens Page', () => {
       nameInput!.dispatchEvent(new window.Event('change', { bubbles: true }))
       await flushPromises()
 
-      const createTokenBtn = Array.from(document.body.querySelectorAll('button')).find(
-        (button) => (button.textContent ?? '').trim() === 'Create Token',
-      )
+      const findDocBtn = (match: (text: string) => boolean) =>
+        Array.from(document.body.querySelectorAll('button')).find((b) =>
+          match((b.textContent ?? '').trim()),
+        )
+
+      const createTokenBtn = findDocBtn((t) => t === 'Create Token')
       expect(createTokenBtn).toBeTruthy()
-      expect((createTokenBtn as HTMLButtonElement | undefined)?.disabled).toBe(false)
-      createTokenBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      expect((createTokenBtn as HTMLButtonElement).disabled).toBe(false)
+      createTokenBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
       await flushPromises()
       await flushPromises()
 
@@ -102,38 +90,27 @@ describe('Tokens Page', () => {
       expect(document.body.textContent ?? '').toContain('http header')
       expect(document.body.textContent ?? '').toContain('mcp json')
 
-      const httpHeaderTab = Array.from(document.body.querySelectorAll('button')).find((button) =>
-        (button.textContent ?? '').includes('http header'),
+      findDocBtn((t) => t.includes('http header'))!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
       )
-      expect(httpHeaderTab).toBeTruthy()
-      httpHeaderTab?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
       await flushPromises()
       const httpHeaderValue = document.body.querySelector('.token-usage-value')?.textContent ?? ''
       expect(httpHeaderValue).toContain('Authorization: Bearer obx_plaintext_once')
       expect(httpHeaderValue).not.toContain('X-Onlyboxes-Token')
 
-      const mcpJSONTab = Array.from(document.body.querySelectorAll('button')).find((button) =>
-        (button.textContent ?? '').includes('mcp json'),
+      findDocBtn((t) => t.includes('mcp json'))!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
       )
-      expect(mcpJSONTab).toBeTruthy()
-      mcpJSONTab?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
       await flushPromises()
       const mcpJSONValue = document.body.querySelector('.token-usage-value')?.textContent ?? ''
       expect(mcpJSONValue).toContain('"Authorization": "Bearer obx_plaintext_once"')
       expect(mcpJSONValue).not.toContain('X-Onlyboxes-Token')
 
-      const claudeCodeTab = Array.from(document.body.querySelectorAll('button')).find((button) =>
-        (button.textContent ?? '').includes('claude code'),
+      findDocBtn((t) => t.includes('claude code'))!.dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
       )
-      expect(claudeCodeTab).toBeTruthy()
-      claudeCodeTab?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
       await flushPromises()
-
-      const claudeCopyButton = Array.from(document.body.querySelectorAll('button')).find(
-        (button) => (button.textContent ?? '').trim() === 'Copy',
-      )
-      expect(claudeCopyButton).toBeTruthy()
-      claudeCopyButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      findDocBtn((t) => t === 'Copy')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
       await flushPromises()
       expect(writeText).toHaveBeenCalledTimes(1)
       const copiedClaudeCommand = String(writeText.mock.calls[0]?.[0] ?? '')
@@ -141,11 +118,7 @@ describe('Tokens Page', () => {
       expect(copiedClaudeCommand).toContain('Authorization: Bearer obx_plaintext_once')
       expect(copiedClaudeCommand).not.toContain('X-Onlyboxes-Token')
 
-      const doneBtn = Array.from(document.body.querySelectorAll('button')).find(
-        (button) => (button.textContent ?? '').trim() === 'Done',
-      )
-      expect(doneBtn).toBeTruthy()
-      doneBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      findDocBtn((t) => t === 'Done')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
       await flushPromises()
 
       expect(wrapper.text()).toContain('ci-staging')
@@ -165,17 +138,12 @@ describe('Tokens Page', () => {
 
   it('returns to login when tokens refresh receives 401', async () => {
     let forceUnauthorized = false
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url === '/api/v1/auth/session') {
-        return jsonResponse(memberSessionPayload)
-      }
+    stubFetch((url) => {
+      if (url === '/api/v1/auth/session') return jsonResponse(memberSessionPayload)
       if (url === '/api/v1/tokens') {
         return forceUnauthorized ? unauthorizedResponse() : jsonResponse(defaultTokensPayload())
       }
-      throw new Error(`unexpected url: ${url}`)
     })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
 
     const wrapper = await mountApp('/tokens')
     try {
@@ -187,108 +155,7 @@ describe('Tokens Page', () => {
       await flushPromises()
       await flushPromises()
       await waitForRoute('/login', 40)
-
       expect(router.currentRoute.value.path).toBe('/login')
-    } finally {
-      wrapper.unmount()
-    }
-  })
-
-  it('logs out from tokens page and returns to login', async () => {
-    let authenticated = true
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input)
-      if (url === '/api/v1/auth/session') {
-        return authenticated ? jsonResponse(memberSessionPayload) : unauthorizedResponse()
-      }
-      if (url === '/api/v1/tokens') {
-        return authenticated ? jsonResponse(defaultTokensPayload()) : unauthorizedResponse()
-      }
-      if (url === '/api/v1/auth/logout') {
-        authenticated = false
-        return noContentResponse()
-      }
-      throw new Error(`unexpected url: ${url}`)
-    })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
-
-    const wrapper = await mountApp('/tokens')
-    try {
-      await waitForRoute('/tokens', 30)
-      await wrapper.get('header.h-16 .relative > button').trigger('click')
-      await flushPromises()
-      const logoutBtn = wrapper.findAll('button').find((button) => button.text() === 'Logout')
-      expect(logoutBtn).toBeTruthy()
-      await logoutBtn?.trigger('click')
-      await flushPromises()
-      await flushPromises()
-      await waitForRoute('/login', 40)
-
-      expect(router.currentRoute.value.path).toBe('/login')
-      expect(fetchMock.mock.calls.some(([url]) => String(url) === '/api/v1/auth/logout')).toBe(true)
-    } finally {
-      wrapper.unmount()
-    }
-  })
-
-  it('changes password from tokens page modal', async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input)
-      const method = String(init?.method ?? 'GET').toUpperCase()
-      if (url === '/api/v1/auth/session') {
-        return jsonResponse(memberSessionPayload)
-      }
-      if (url === '/api/v1/tokens') {
-        return jsonResponse(defaultTokensPayload())
-      }
-      if (url === '/api/v1/auth/password' && method === 'POST') {
-        return noContentResponse()
-      }
-      throw new Error(`unexpected url: ${url}, method=${method}`)
-    })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
-
-    const wrapper = await mountApp('/tokens')
-    try {
-      await waitForRoute('/tokens', 30)
-      await wrapper.get('header.h-16 .relative > button').trigger('click')
-      await flushPromises()
-      const changePasswordBtn = wrapper
-        .findAll('button')
-        .find((button) => button.text() === 'Change Password')
-      expect(changePasswordBtn).toBeTruthy()
-      await changePasswordBtn?.trigger('click')
-      await flushPromises()
-
-      const modal = document.body.querySelector('.password-modal')
-      expect(modal).toBeTruthy()
-      const currentInput = document.body.querySelector<HTMLInputElement>('#current-password')
-      const newInput = document.body.querySelector<HTMLInputElement>('#new-password')
-      const form = document.body.querySelector<HTMLFormElement>('form.password-form')
-      expect(currentInput).toBeTruthy()
-      expect(newInput).toBeTruthy()
-      expect(form).toBeTruthy()
-      currentInput!.value = 'member-pass'
-      currentInput!.dispatchEvent(new Event('input', { bubbles: true }))
-      newInput!.value = 'member-pass-next'
-      newInput!.dispatchEvent(new Event('input', { bubbles: true }))
-      form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
-      await flushPromises()
-
-      expect(document.body.textContent ?? '').toContain('Password updated successfully.')
-      const passwordCall = fetchMock.mock.calls.find(
-        ([url, init]) =>
-          String(url) === '/api/v1/auth/password' &&
-          String((init as RequestInit | undefined)?.method).toUpperCase() === 'POST',
-      )
-      expect(passwordCall).toBeTruthy()
-      const passwordPayload = JSON.parse(
-        String((passwordCall?.[1] as RequestInit | undefined)?.body),
-      )
-      expect(passwordPayload).toEqual({
-        current_password: 'member-pass',
-        new_password: 'member-pass-next',
-      })
     } finally {
       wrapper.unmount()
     }

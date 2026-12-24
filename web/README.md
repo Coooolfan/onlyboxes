@@ -34,7 +34,7 @@ Onlyboxes worker registry dashboard (Vue 3 + Vite + TypeScript).
 ```
 src/
 ├── components/
-│   ├── ui/            # 无业务语义的基础组件：AppButton / AppModal / AppCard /
+│   ├── ui/            # 无业务语义的基础组件：AppButton / AppModal / AppAlert /
 │   │                  # AppField / AppPagination / CopyButton / ConfirmDialogHost 等，
 │   │                  # 图标由 icons.ts 数据驱动，经 AppIcon 渲染
 │   ├── layout/        # ConsoleSidebar / PageHeader / UserMenu 等外壳组件

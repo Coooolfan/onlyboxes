@@ -11,6 +11,7 @@ import {
   memberSessionPayload,
   mountApp,
   noContentResponse,
+  stubFetch,
   unauthorizedResponse,
   waitForRoute,
 } from './testkit'
@@ -26,10 +27,6 @@ describe('API Keys Modal', () => {
   })
 
   it('supports api key create, copy, delete, and logout reset', async () => {
-    vi.stubGlobal(
-      'confirm',
-      vi.fn(() => true),
-    )
     const writeText = vi.fn(async (_text: string) => {})
     Object.defineProperty(window.navigator, 'clipboard', {
       value: { writeText },
@@ -38,19 +35,16 @@ describe('API Keys Modal', () => {
 
     let authenticated = true
     let apiKeys = defaultAPIKeysPayload().items
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input)
-      const method = String(init?.method ?? 'GET').toUpperCase()
-      if (url === '/api/v1/auth/session') {
-        return authenticated ? jsonResponse(memberSessionPayload) : unauthorizedResponse()
+    stubFetch((url, method) => {
+      if (url === '/api/v1/auth/logout') {
+        authenticated = false
+        return noContentResponse()
       }
-      if (url === '/api/v1/tokens') {
-        return authenticated ? jsonResponse(defaultTokensPayload()) : unauthorizedResponse()
-      }
+      if (!authenticated) return unauthorizedResponse()
+      if (url === '/api/v1/auth/session') return jsonResponse(memberSessionPayload)
+      if (url === '/api/v1/tokens') return jsonResponse(defaultTokensPayload())
       if (url === '/api/v1/api-keys' && method === 'GET') {
-        return authenticated
-          ? jsonResponse({ items: apiKeys, total: apiKeys.length })
-          : unauthorizedResponse()
+        return jsonResponse({ items: apiKeys, total: apiKeys.length })
       }
       if (url === '/api/v1/api-keys' && method === 'POST') {
         apiKeys = [
@@ -76,13 +70,7 @@ describe('API Keys Modal', () => {
         apiKeys = apiKeys.filter((item) => item.id !== 'apik-1')
         return noContentResponse()
       }
-      if (url === '/api/v1/auth/logout') {
-        authenticated = false
-        return noContentResponse()
-      }
-      throw new Error(`unexpected url: ${url}, method=${method}`)
     })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
 
     const wrapper = await mountApp('/tokens')
     try {
@@ -180,21 +168,13 @@ describe('API Keys Modal', () => {
 
   it('redirects to login when api key list returns 401', async () => {
     let forceUnauthorized = false
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input)
-      const method = String(init?.method ?? 'GET').toUpperCase()
-      if (url === '/api/v1/auth/session') {
-        return jsonResponse(memberSessionPayload)
-      }
-      if (url === '/api/v1/tokens') {
-        return jsonResponse(defaultTokensPayload())
-      }
+    stubFetch((url, method) => {
+      if (url === '/api/v1/auth/session') return jsonResponse(memberSessionPayload)
+      if (url === '/api/v1/tokens') return jsonResponse(defaultTokensPayload())
       if (url === '/api/v1/api-keys' && method === 'GET') {
         return forceUnauthorized ? unauthorizedResponse() : jsonResponse(defaultAPIKeysPayload())
       }
-      throw new Error(`unexpected url: ${url}, method=${method}`)
     })
-    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
 
     const wrapper = await mountApp('/tokens')
     try {
