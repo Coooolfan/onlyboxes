@@ -578,6 +578,17 @@ func TestTrustedTokenEndpointsRejectDashboardJIT(t *testing.T) {
 	}
 }
 
+func TestNewRouterReturnsErrorWhenConsoleAuthIsNil(t *testing.T) {
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	router, err := NewRouter(handler, nil, newTestMCPAuth(t), nil, nil, nil)
+	if !errors.Is(err, ErrConsoleAuthRequired) {
+		t.Fatalf("expected ErrConsoleAuthRequired, got %v", err)
+	}
+	if router != nil {
+		t.Fatalf("expected nil router when consoleAuth is nil")
+	}
+}
+
 func TestNewRouterReturnsErrorWhenMCPAuthIsNil(t *testing.T) {
 	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
 	router, err := NewRouter(handler, newTestConsoleAuth(t), nil, nil, nil, nil)

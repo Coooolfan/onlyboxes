@@ -205,7 +205,7 @@ func TestOpenCreatesParentDirectoryWhenMissing(t *testing.T) {
 func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "console-rollback.db")
-	rawDB, err := sql.Open("sqlite", dbPath)
+	rawDB, err := sql.Open("sqlite", buildSQLiteDSN(dbPath, 5000))
 	if err != nil {
 		t.Fatalf("open raw db: %v", err)
 	}
@@ -213,9 +213,6 @@ func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.
 		_ = rawDB.Close()
 	}()
 	rawDB.SetMaxOpenConns(1)
-	if err := applyPragmas(ctx, rawDB, 5000); err != nil {
-		t.Fatalf("apply pragmas: %v", err)
-	}
 	gooseSetupOnce.Do(func() {
 		goose.SetBaseFS(migrations.Files)
 		goose.SetVerbose(false)
@@ -281,14 +278,11 @@ func TestUpgradeFrom0150ToSchemaCleanup(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "console-upgrade-0150.db")
 
-	rawDB, err := sql.Open("sqlite", dbPath)
+	rawDB, err := sql.Open("sqlite", buildSQLiteDSN(dbPath, 5000))
 	if err != nil {
 		t.Fatalf("open raw sqlite: %v", err)
 	}
 	rawDB.SetMaxOpenConns(1)
-	if err := applyPragmas(ctx, rawDB, 5000); err != nil {
-		t.Fatalf("apply pragmas: %v", err)
-	}
 	gooseSetupOnce.Do(func() {
 		goose.SetBaseFS(migrations.Files)
 		goose.SetVerbose(false)
@@ -509,5 +503,49 @@ func TestUpgradeFrom0150ToSchemaCleanup(t *testing.T) {
 	}
 	if !usedCapIdx {
 		t.Fatal("expected LOWER(capability_name) query to use idx_worker_caps_lookup")
+	}
+}
+
+func TestOpenAppliesConnectionLevelPragmasAndConstraints(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "pragmas.db")
+	db, err := Open(ctx, Options{
+		Path:             dbPath,
+		BusyTimeoutMS:    4321,
+		HashKey:          "test-hash-key",
+		TaskRetentionDay: 30,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	// Force database/sql to discard idle connections so the next query opens a
+	// brand-new SQLite connection and proves DSN-level pragmas persist.
+	db.SQL.SetMaxIdleConns(0)
+
+	var fkEnabled int
+	if err := db.SQL.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fkEnabled); err != nil || fkEnabled != 1 {
+		t.Fatalf("expected foreign_keys=1 on new connection, got %d err=%v", fkEnabled, err)
+	}
+	var busyTimeout int
+	if err := db.SQL.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout); err != nil || busyTimeout != 4321 {
+		t.Fatalf("expected busy_timeout=4321 on new connection, got %d err=%v", busyTimeout, err)
+	}
+
+	var tasksOwnerIdx int
+	if err := db.SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_tasks_owner'").Scan(&tasksOwnerIdx); err != nil || tasksOwnerIdx != 1 {
+		t.Fatalf("expected idx_tasks_owner index to exist, got %d err=%v", tasksOwnerIdx, err)
+	}
+
+	nowMS := time.Now().UnixMilli()
+	if _, err := db.SQL.ExecContext(ctx, `INSERT INTO accounts (account_id, username, username_key, password_hash, hash_algo, is_admin, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc1', 'u1', 'u1', 'h', 'a', 0, ?, ?)`, nowMS, nowMS); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+	if _, err := db.SQL.ExecContext(ctx, `INSERT INTO worker_nodes (node_id, registered_at_unix_ms, last_seen_at_unix_ms) VALUES ('n1', ?, ?)`, nowMS, nowMS); err != nil {
+		t.Fatalf("insert worker: %v", err)
+	}
+	if _, err := db.SQL.ExecContext(ctx, `INSERT INTO terminal_session_routes (owner_id, session_id, node_id, lease_expires_unix_ms, last_used_unix_ms, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc1', 's1', 'n1', 0, ?, ?, ?)`, nowMS, nowMS, nowMS); err == nil {
+		t.Fatal("expected CHECK (lease_expires_unix_ms > 0) to reject 0")
 	}
 }

@@ -18,7 +18,10 @@ const (
 	maxPageSize = 100
 )
 
-var ErrMCPAuthRequired = errors.New("mcp auth is required")
+var (
+	ErrConsoleAuthRequired = errors.New("console auth is required")
+	ErrMCPAuthRequired     = errors.New("mcp auth is required")
+)
 
 type WorkerHandler struct {
 	store                      *registry.Store
@@ -117,6 +120,9 @@ func (h *WorkerHandler) SetProxyRouteHandler(handler *ProxyRouteHandler) {
 }
 
 func NewRouter(workerHandler *WorkerHandler, consoleAuth *ConsoleAuth, mcpAuth *MCPAuth, apiKeyAuth *APIKeyAuth, hiddenTools map[string]bool, mcpToolOverrides map[string]config.MCPToolOverride) (*gin.Engine, error) {
+	if consoleAuth == nil {
+		return nil, ErrConsoleAuthRequired
+	}
 	if mcpAuth == nil {
 		return nil, ErrMCPAuthRequired
 	}
@@ -152,18 +158,6 @@ func NewRouter(workerHandler *WorkerHandler, consoleAuth *ConsoleAuth, mcpAuth *
 	execAPI.POST("/tasks", workerHandler.SubmitTask)
 	execAPI.GET("/tasks/:task_id", workerHandler.GetTask)
 	execAPI.POST("/tasks/:task_id/cancel", workerHandler.CancelTask)
-
-	if consoleAuth == nil {
-		api.GET("/workers", workerHandler.ListWorkers)
-		api.GET("/workers/stats", workerHandler.WorkerStats)
-		api.GET("/workers/inflight", workerHandler.WorkerInflight)
-		api.POST("/workers", workerHandler.CreateWorker)
-		api.DELETE("/workers/:node_id", workerHandler.DeleteWorker)
-		if err := registerEmbeddedWebRoutes(router); err != nil {
-			return nil, err
-		}
-		return router, nil
-	}
 
 	api.POST("/auth/login", consoleAuth.Login)
 	api.POST("/auth/logout", consoleAuth.Logout)
@@ -416,6 +410,5 @@ func resolveWorkerAccessScope(c *gin.Context) (string, bool) {
 	if account, ok := requestSessionAccountFromGin(c); ok {
 		return account.AccountID, account.IsAdmin
 	}
-	// Fallback for deployments/tests without dashboard auth.
-	return "system", true
+	return "", false
 }

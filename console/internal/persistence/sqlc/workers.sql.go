@@ -61,6 +61,11 @@ const deleteOfflineRuntimeWorkers = `-- name: DeleteOfflineRuntimeWorkers :execr
 DELETE FROM worker_nodes
 WHERE provisioned = 0
   AND last_seen_at_unix_ms < ?
+  AND NOT EXISTS (
+      SELECT 1
+      FROM terminal_session_routes t
+      WHERE t.node_id = worker_nodes.node_id
+  )
 `
 
 func (q *Queries) DeleteOfflineRuntimeWorkers(ctx context.Context, lastSeenAtUnixMs int64) (int64, error) {

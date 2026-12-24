@@ -181,7 +181,12 @@ ORDER BY wn.node_id ASC;
 -- name: DeleteOfflineRuntimeWorkers :execrows
 DELETE FROM worker_nodes
 WHERE provisioned = 0
-  AND last_seen_at_unix_ms < ?;
+  AND last_seen_at_unix_ms < ?
+  AND NOT EXISTS (
+      SELECT 1
+      FROM terminal_session_routes t
+      WHERE t.node_id = worker_nodes.node_id
+  );
 
 -- name: GetWorkerCredentialByNode :one
 SELECT

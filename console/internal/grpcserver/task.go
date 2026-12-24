@@ -407,6 +407,8 @@ func (s *RegistryService) executeTask(
 	intent terminalSessionIntent,
 	targetNodeID string,
 ) {
+	defer s.completeTaskRuntime(taskID)
+
 	if err := s.markTaskDispatched(taskID); err != nil {
 		s.handleTaskTransitionError(taskID, "mark_dispatched", "failed to mark task dispatched", err)
 		return
@@ -746,5 +748,5 @@ func isTaskOwnerRequestConflict(err error) bool {
 		return false
 	}
 	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "idx_tasks_owner_request_unique") || strings.Contains(lower, "tasks.owner_id")
+	return strings.Contains(lower, "idx_tasks_owner_request") || strings.Contains(lower, "unique constraint failed: tasks.owner_id")
 }

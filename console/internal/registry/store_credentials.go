@@ -51,23 +51,3 @@ func (s *Store) DeleteCredential(nodeID string) bool {
 	deleted, err := s.queries.DeleteWorkerCredentialByNode(context.Background(), trimmedNodeID)
 	return err == nil && deleted == 1
 }
-
-func (s *Store) ListCredentialHashes() map[string]string {
-	if s == nil || s.queries == nil {
-		return map[string]string{}
-	}
-	credentials, err := s.queries.ListWorkerCredentials(context.Background())
-	if err != nil {
-		return map[string]string{}
-	}
-	values := make(map[string]string, len(credentials))
-	for _, credential := range credentials {
-		nodeID := strings.TrimSpace(credential.NodeID)
-		secretHash := strings.TrimSpace(credential.SecretHash)
-		if nodeID == "" || secretHash == "" {
-			continue
-		}
-		values[nodeID] = secretHash
-	}
-	return values
-}

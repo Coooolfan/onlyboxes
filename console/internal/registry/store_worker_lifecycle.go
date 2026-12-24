@@ -30,39 +30,39 @@ func (s *Store) Upsert(req *registryv1.ConnectHello, sessionID string, now time.
 		return errors.New("session_id is required")
 	}
 	nodeName := strings.TrimSpace(req.GetNodeName())
-
-	existingNode, err := s.queries.GetWorkerNodeByID(ctx, nodeID)
-	hasExisting := err == nil
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if nodeName == "" && hasExisting {
-		nodeName = existingNode.NodeName
-	}
-
 	labels := stripReservedWorkerLabels(req.GetLabels())
-	provisioned := int64(0)
-	var ownerID sql.NullString
-	workerType := ""
-	if hasExisting {
-		ownerID = existingNode.OwnerID
-		workerType = existingNode.WorkerType
-		if existingNode.Provisioned != 0 {
-			provisioned = 1
-		}
-	}
-
 	capabilities := cloneProtoCapabilities(req.GetCapabilities())
 	nowMS := now.UnixMilli()
 
 	return s.db.WithTx(ctx, func(q *sqlc.Queries) error {
+		existingNode, err := q.GetWorkerNodeByID(ctx, nodeID)
+		hasExisting := err == nil
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		resolvedNodeName := nodeName
+		if resolvedNodeName == "" && hasExisting {
+			resolvedNodeName = existingNode.NodeName
+		}
+
+		provisioned := int64(0)
+		var ownerID sql.NullString
+		workerType := ""
+		if hasExisting {
+			ownerID = existingNode.OwnerID
+			workerType = existingNode.WorkerType
+			if existingNode.Provisioned != 0 {
+				provisioned = 1
+			}
+		}
+
 		if err := q.UpsertWorkerNode(ctx, sqlc.UpsertWorkerNodeParams{
 			NodeID:             nodeID,
 			SessionID:          sessionID,
 			Provisioned:        provisioned,
 			OwnerID:            ownerID,
 			WorkerType:         workerType,
-			NodeName:           nodeName,
+			NodeName:           resolvedNodeName,
 			ExecutorKind:       req.GetExecutorKind(),
 			Version:            req.GetVersion(),
 			RegisteredAtUnixMs: nowMS,
@@ -98,9 +98,13 @@ func (s *Store) Upsert(req *registryv1.ConnectHello, sessionID string, now time.
 	})
 }
 
-func (s *Store) SeedProvisionedWorkers(workers []ProvisionedWorker, now time.Time, offlineTTL time.Duration) int {
-	if len(workers) == 0 || s == nil || s.db == nil {
-		return 0
+func (s *Store) SeedProvisionedWorker(worker ProvisionedWorker, now time.Time, offlineTTL time.Duration) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, errors.New("registry store is unavailable")
+	}
+	nodeID := strings.TrimSpace(worker.NodeID)
+	if nodeID == "" {
+		return false, nil
 	}
 
 	lastSeenAt := now.Add(-time.Second)
@@ -109,48 +113,54 @@ func (s *Store) SeedProvisionedWorkers(workers []ProvisionedWorker, now time.Tim
 	}
 	registeredMS := now.UnixMilli()
 	lastSeenMS := lastSeenAt.UnixMilli()
+	nodeName := fmt.Sprintf("worker-%s", shortNodeID(nodeID))
+	ownerID := nullableOwnerID(worker.OwnerID)
+	workerType := normalizeWorkerType(worker.WorkerType)
+	labels := stripReservedWorkerLabels(worker.Labels)
+
+	inserted := int64(0)
+	err := s.db.WithTx(context.Background(), func(q *sqlc.Queries) error {
+		rows, err := q.InsertProvisionedWorkerNodeIfAbsent(context.Background(), sqlc.InsertProvisionedWorkerNodeIfAbsentParams{
+			NodeID:             nodeID,
+			OwnerID:            ownerID,
+			WorkerType:         workerType,
+			NodeName:           nodeName,
+			RegisteredAtUnixMs: registeredMS,
+			LastSeenAtUnixMs:   lastSeenMS,
+		})
+		if err != nil {
+			return err
+		}
+		inserted = rows
+		if rows == 0 {
+			return nil
+		}
+		for key, value := range labels {
+			if err := q.InsertWorkerLabel(context.Background(), sqlc.InsertWorkerLabelParams{
+				NodeID:     nodeID,
+				LabelKey:   key,
+				LabelValue: value,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return inserted == 1, nil
+}
+
+func (s *Store) SeedProvisionedWorkers(workers []ProvisionedWorker, now time.Time, offlineTTL time.Duration) int {
+	if len(workers) == 0 || s == nil || s.db == nil {
+		return 0
+	}
 
 	added := 0
 	for _, worker := range workers {
-		nodeID := strings.TrimSpace(worker.NodeID)
-		if nodeID == "" {
-			continue
-		}
-
-		nodeName := fmt.Sprintf("worker-%s", shortNodeID(nodeID))
-		ownerID := nullableOwnerID(worker.OwnerID)
-		workerType := normalizeWorkerType(worker.WorkerType)
-		labels := stripReservedWorkerLabels(worker.Labels)
-
-		inserted := int64(0)
-		err := s.db.WithTx(context.Background(), func(q *sqlc.Queries) error {
-			rows, err := q.InsertProvisionedWorkerNodeIfAbsent(context.Background(), sqlc.InsertProvisionedWorkerNodeIfAbsentParams{
-				NodeID:             nodeID,
-				OwnerID:            ownerID,
-				WorkerType:         workerType,
-				NodeName:           nodeName,
-				RegisteredAtUnixMs: registeredMS,
-				LastSeenAtUnixMs:   lastSeenMS,
-			})
-			if err != nil {
-				return err
-			}
-			inserted = rows
-			if rows == 0 {
-				return nil
-			}
-			for key, value := range labels {
-				if err := q.InsertWorkerLabel(context.Background(), sqlc.InsertWorkerLabelParams{
-					NodeID:     nodeID,
-					LabelKey:   key,
-					LabelValue: value,
-				}); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		if err == nil && inserted == 1 {
+		inserted, err := s.SeedProvisionedWorker(worker, now, offlineTTL)
+		if err == nil && inserted {
 			added++
 		}
 	}

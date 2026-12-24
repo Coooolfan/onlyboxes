@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,7 +60,7 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 		return nil, err
 	}
 
-	db, err := sql.Open("sqlite", path)
+	db, err := sql.Open("sqlite", buildSQLiteDSN(path, busyTimeout))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -74,11 +75,10 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
 
-	if err := applyPragmas(ctx, db, busyTimeout); err != nil {
+	if err := runMigrations(ctx, db); err != nil {
 		return nil, err
 	}
-
-	if err := runMigrations(ctx, db); err != nil {
+	if err := verifyForeignKeys(ctx, db); err != nil {
 		return nil, err
 	}
 
@@ -111,19 +111,43 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 	}, nil
 }
 
-func applyPragmas(ctx context.Context, db *sql.DB, busyTimeoutMS int) error {
-	statements := []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA synchronous=NORMAL",
-		"PRAGMA foreign_keys=ON",
-		fmt.Sprintf("PRAGMA busy_timeout=%d", busyTimeoutMS),
+func buildSQLiteDSN(path string, busyTimeoutMS int) string {
+	params := url.Values{}
+	params.Add("_pragma", "foreign_keys(1)")
+	params.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busyTimeoutMS))
+	params.Add("_pragma", "journal_mode(WAL)")
+	params.Add("_pragma", "synchronous(NORMAL)")
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
 	}
-	for _, stmt := range statements {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("apply %q: %w", stmt, err)
+	return path + sep + params.Encode()
+}
+
+func verifyForeignKeys(ctx context.Context, db *sql.DB) error {
+	var enabled int
+	if err := db.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&enabled); err != nil {
+		return fmt.Errorf("check pragma foreign_keys: %w", err)
+	}
+	if enabled != 1 {
+		return fmt.Errorf("sqlite foreign_keys pragma is disabled")
+	}
+	rows, err := db.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return fmt.Errorf("run pragma foreign_key_check: %w", err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		var table string
+		var rowID sql.NullInt64
+		var parent string
+		var fkID int
+		if scanErr := rows.Scan(&table, &rowID, &parent, &fkID); scanErr != nil {
+			return fmt.Errorf("sqlite foreign_key_check reported violations")
 		}
+		return fmt.Errorf("sqlite foreign_key_check violation: table=%s rowid=%v parent=%s fkid=%d", table, rowID.Int64, parent, fkID)
 	}
-	return nil
+	return rows.Err()
 }
 
 func runMigrations(ctx context.Context, db *sql.DB) error {

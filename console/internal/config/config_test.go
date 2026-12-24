@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -479,5 +481,18 @@ func TestExportFileEnabledRequiresAllFields(t *testing.T) {
 	cfg := Load()
 	if cfg.ExportFileEnabled() {
 		t.Fatalf("expected exportFile disabled when secret key is missing")
+	}
+}
+
+func TestLoadTOMLProxyAllowedWorkerPortsIntegerArray(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(configPath, []byte("proxy_allowed_worker_ports = [8091, 18091]\n"), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+	t.Setenv("CONSOLE_CONFIG_FILE", configPath)
+
+	cfg := Load()
+	if len(cfg.ProxyAllowedWorkerPorts) != 2 || cfg.ProxyAllowedWorkerPorts[0] != 8091 || cfg.ProxyAllowedWorkerPorts[1] != 18091 {
+		t.Fatalf("expected ports [8091 18091] from TOML integer array, got %#v", cfg.ProxyAllowedWorkerPorts)
 	}
 }

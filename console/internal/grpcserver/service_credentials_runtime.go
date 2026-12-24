@@ -64,17 +64,15 @@ func (s *RegistryService) CreateProvisionedWorkerForOwner(
 			return "", "", fmt.Errorf("generate worker_secret: %w", err)
 		}
 
-		seeded := s.store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
-			{
-				NodeID:     workerID,
-				OwnerID:    normalizedOwnerID,
-				WorkerType: normalizedWorkerType,
-				Labels: map[string]string{
-					"source": "console-ui",
-				},
-			},
+		inserted, err := s.store.SeedProvisionedWorker(registry.ProvisionedWorker{
+			NodeID:     workerID,
+			OwnerID:    normalizedOwnerID,
+			WorkerType: normalizedWorkerType,
 		}, now, offlineTTL)
-		if seeded != 1 {
+		if err != nil {
+			return "", "", fmt.Errorf("seed provisioned worker: %w", err)
+		}
+		if !inserted {
 			continue
 		}
 		credentialValue := workerSecret
@@ -91,12 +89,7 @@ func (s *RegistryService) CreateProvisionedWorkerForOwner(
 			credentialValue = hasher.Hash(workerSecret)
 		}
 
-		if !s.putCredentialIfAbsent(workerID, credentialValue) {
-			s.store.Delete(workerID)
-			continue
-		}
 		if !s.store.PutCredentialHashIfAbsent(workerID, credentialValue, hashAlgo, now) {
-			s.deleteCredential(workerID)
 			s.store.Delete(workerID)
 			continue
 		}
@@ -138,8 +131,8 @@ func (s *RegistryService) DeleteProvisionedWorker(nodeID string) (bool, error) {
 }
 
 // EvictAccountRuntime drops in-memory terminal routes owned by a deleted
-// account and disconnects any active worker sessions whose backing row was
-// removed by foreign-key cascade.
+// account or bound to cascade-deleted workers, and disconnects any active
+// worker sessions whose backing row was removed by foreign-key cascade.
 func (s *RegistryService) EvictAccountRuntime(accountID string) {
 	if s == nil {
 		return
@@ -149,6 +142,7 @@ func (s *RegistryService) EvictAccountRuntime(accountID string) {
 		return
 	}
 
+	candidateNodes := make(map[string]struct{})
 	s.terminalRoutesMu.Lock()
 	for scopedSessionID, route := range s.terminalSessionToNode {
 		ownerID, _, ok := parseScopedTerminalSessionID(scopedSessionID)
@@ -156,19 +150,41 @@ func (s *RegistryService) EvictAccountRuntime(accountID string) {
 			s.deleteTerminalSessionRouteLocked(scopedSessionID, route)
 		}
 	}
+	for nodeID := range s.terminalNodeToSessionIDIndex {
+		candidateNodes[nodeID] = struct{}{}
+	}
 	s.terminalRoutesMu.Unlock()
 
 	if s.store == nil {
 		return
 	}
-	var orphanedNodes []string
+
 	s.sessionsMu.RLock()
 	for nodeID := range s.sessions {
-		if _, found := s.store.GetByNodeID(nodeID, s.nowFn(), time.Duration(s.offlineTTLSec)*time.Second); !found {
+		candidateNodes[nodeID] = struct{}{}
+	}
+	s.sessionsMu.RUnlock()
+
+	now := s.nowFn()
+	offlineTTL := time.Duration(s.offlineTTLSec) * time.Second
+	var orphanedNodes []string
+	for nodeID := range candidateNodes {
+		if _, found := s.store.GetByNodeID(nodeID, now, offlineTTL); !found {
 			orphanedNodes = append(orphanedNodes, nodeID)
 		}
 	}
-	s.sessionsMu.RUnlock()
+
+	if len(orphanedNodes) > 0 {
+		s.terminalRoutesMu.Lock()
+		for _, nodeID := range orphanedNodes {
+			for sessionID := range s.terminalNodeToSessionIDIndex[nodeID] {
+				if route, ok := s.terminalSessionToNode[sessionID]; ok && route.NodeID == nodeID {
+					s.deleteTerminalSessionRouteLocked(sessionID, route)
+				}
+			}
+		}
+		s.terminalRoutesMu.Unlock()
+	}
 
 	for _, nodeID := range orphanedNodes {
 		s.deleteCredential(nodeID)
@@ -182,45 +198,16 @@ func (s *RegistryService) getCredential(nodeID string) (string, bool) {
 		return "", false
 	}
 
-	secret, ok := func() (string, bool) {
-		s.credentialsMu.RLock()
-		defer s.credentialsMu.RUnlock()
-		secret, ok := s.credentials[trimmedNodeID]
-		return secret, ok
-	}()
-	if ok {
-		return secret, true
-	}
-	if s.store == nil {
-		return "", false
-	}
-	hash, exists := s.store.GetCredentialHash(trimmedNodeID)
-	if !exists {
-		return "", false
-	}
-	func() {
-		s.credentialsMu.Lock()
-		defer s.credentialsMu.Unlock()
-		s.credentials[trimmedNodeID] = hash
-	}()
-	return hash, true
-}
-
-func (s *RegistryService) putCredentialIfAbsent(nodeID string, secret string) bool {
-	trimmedNodeID := strings.TrimSpace(nodeID)
-	trimmedSecret := strings.TrimSpace(secret)
-	if trimmedNodeID == "" || trimmedSecret == "" {
-		return false
+	if s.store != nil {
+		if hash, exists := s.store.GetCredentialHash(trimmedNodeID); exists {
+			return hash, true
+		}
 	}
 
-	s.credentialsMu.Lock()
-	defer s.credentialsMu.Unlock()
-
-	if _, exists := s.credentials[trimmedNodeID]; exists {
-		return false
-	}
-	s.credentials[trimmedNodeID] = trimmedSecret
-	return true
+	s.credentialsMu.RLock()
+	defer s.credentialsMu.RUnlock()
+	secret, ok := s.credentials[trimmedNodeID]
+	return secret, ok
 }
 
 func (s *RegistryService) deleteCredential(nodeID string) bool {

@@ -87,11 +87,9 @@ func main() {
 	if err != nil {
 		fatal("failed to initialize registry store", "error", err)
 	}
-	initialCredentialHashes := store.ListCredentialHashes()
-
 	registryService := grpcserver.NewRegistryService(
 		store,
-		initialCredentialHashes,
+		nil,
 		cfg.HeartbeatIntervalSec,
 		int32(cfg.OfflineTTL/time.Second),
 	)

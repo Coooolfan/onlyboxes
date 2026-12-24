@@ -469,6 +469,64 @@ func TestDeleteExpiredTerminalSessionRoutesDeletesProxyRoutes(t *testing.T) {
 	}
 }
 
+func TestStorePruneOfflineKeepsRuntimeWorkerWithTerminalSessionRoute(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	now := time.Unix(1_700_005_000, 0)
+
+	if _, err := store.Persistence().SQL.ExecContext(ctx, `
+		INSERT INTO accounts (
+			account_id, username, username_key, password_hash, hash_algo,
+			is_admin, created_at_unix_ms, updated_at_unix_ms
+		) VALUES ('owner-prune', 'owner-prune', 'owner-prune', 'hash', 'test', 0, ?, ?)
+	`, now.UnixMilli(), now.UnixMilli()); err != nil {
+		t.Fatalf("insert account: %v", err)
+	}
+
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "rt-with-session"}, "s1", now.Add(-time.Minute)); err != nil {
+		t.Fatalf("upsert rt-with-session: %v", err)
+	}
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "rt-idle"}, "s2", now.Add(-time.Minute)); err != nil {
+		t.Fatalf("upsert rt-idle: %v", err)
+	}
+	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, TerminalSessionRoute{
+		OwnerID:            "owner-prune",
+		SessionID:          "sess-1",
+		NodeID:             "rt-with-session",
+		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
+		LastUsedUnixMs:     now.UnixMilli(),
+		CreatedAtUnixMs:    now.UnixMilli(),
+		UpdatedAtUnixMs:    now.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("upsert terminal session route: %v", err)
+	}
+
+	removed := store.PruneOffline(now, 15*time.Second)
+	if removed != 1 {
+		t.Fatalf("expected only idle offline runtime worker to be pruned, got removed=%d", removed)
+	}
+	if _, found := store.GetByNodeID("rt-with-session", now, 15*time.Second); !found {
+		t.Fatal("expected rt-with-session to remain while terminal session route exists")
+	}
+	if _, found := store.GetByNodeID("rt-idle", now, 15*time.Second); found {
+		t.Fatal("expected rt-idle to be pruned")
+	}
+}
+
+func TestStoreSeedProvisionedWorkerPropagatesFKError(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Unix(1_700_005_500, 0)
+
+	inserted, err := store.SeedProvisionedWorker(ProvisionedWorker{
+		NodeID:     "fk-fail-node",
+		OwnerID:    "nonexistent-account",
+		WorkerType: WorkerTypeNormal,
+	}, now, 15*time.Second)
+	if err == nil || inserted {
+		t.Fatalf("expected FK error for nonexistent owner, got inserted=%v err=%v", inserted, err)
+	}
+}
+
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 

@@ -160,7 +160,7 @@ CREATE TABLE terminal_session_routes_new (
     owner_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
     session_id TEXT NOT NULL,
     node_id TEXT NOT NULL REFERENCES worker_nodes(node_id) ON DELETE CASCADE,
-    lease_expires_unix_ms INTEGER NOT NULL,
+    lease_expires_unix_ms INTEGER NOT NULL CHECK (lease_expires_unix_ms > 0),
     last_used_unix_ms INTEGER NOT NULL,
     created_at_unix_ms INTEGER NOT NULL,
     updated_at_unix_ms INTEGER NOT NULL,
@@ -186,6 +186,7 @@ SELECT
     updated_at_unix_ms
 FROM terminal_session_routes
 WHERE scoped_session_id LIKE 'obx:%:%'
+  AND lease_expires_unix_ms > 0
   AND instr(substr(scoped_session_id, 5), ':') > 1
   AND length(substr(scoped_session_id, 5 + instr(substr(scoped_session_id, 5), ':'))) > 0
   AND EXISTS (
@@ -316,6 +317,8 @@ WHERE EXISTS (
 DROP TABLE tasks;
 ALTER TABLE tasks_new RENAME TO tasks;
 
+CREATE INDEX idx_tasks_owner
+    ON tasks(owner_id);
 CREATE INDEX idx_tasks_status_expires
     ON tasks(status, expires_at_unix_ms);
 CREATE UNIQUE INDEX idx_tasks_owner_request
@@ -501,7 +504,7 @@ CREATE INDEX idx_worker_caps_lookup
 CREATE TABLE terminal_session_routes_old (
     scoped_session_id TEXT PRIMARY KEY,
     node_id TEXT NOT NULL,
-    lease_expires_unix_ms INTEGER NOT NULL,
+    lease_expires_unix_ms INTEGER NOT NULL CHECK (lease_expires_unix_ms > 0),
     last_used_unix_ms INTEGER NOT NULL,
     created_at_unix_ms INTEGER NOT NULL,
     updated_at_unix_ms INTEGER NOT NULL
@@ -522,13 +525,13 @@ FROM terminal_session_routes;
 
 CREATE TABLE proxy_routes_old (
     route_key TEXT PRIMARY KEY,
-    owner_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
     session_id TEXT NOT NULL,
     scoped_session_id TEXT NOT NULL,
     worker_id TEXT NOT NULL,
-    port INTEGER NOT NULL,
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
     created_at_unix_ms INTEGER NOT NULL,
-    expires_at_unix_ms INTEGER NOT NULL,
+    expires_at_unix_ms INTEGER NOT NULL CHECK (expires_at_unix_ms > created_at_unix_ms),
     FOREIGN KEY (scoped_session_id, worker_id)
         REFERENCES terminal_session_routes(scoped_session_id, node_id)
         ON DELETE CASCADE
@@ -559,7 +562,7 @@ CREATE INDEX idx_terminal_session_routes_node
     ON terminal_session_routes(node_id);
 CREATE INDEX idx_terminal_session_routes_lease
     ON terminal_session_routes(lease_expires_unix_ms);
-CREATE UNIQUE INDEX idx_terminal_session_routes_session_node
+CREATE UNIQUE INDEX idx_terminal_session_routes_scoped_node
     ON terminal_session_routes(scoped_session_id, node_id);
 
 CREATE INDEX idx_proxy_routes_owner
@@ -609,7 +612,7 @@ CREATE INDEX idx_tasks_expires
     ON tasks(expires_at_unix_ms);
 CREATE INDEX idx_tasks_status
     ON tasks(status);
-CREATE UNIQUE INDEX idx_tasks_owner_request
+CREATE UNIQUE INDEX idx_tasks_owner_request_unique
     ON tasks(owner_id, request_id)
     WHERE request_id <> '';
 
