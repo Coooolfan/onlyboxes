@@ -311,9 +311,9 @@ func encodeValue(value any) (string, bool) {
 }
 
 func encodeArray(items []any) (string, bool) {
-	encoded := make([]string, 0, len(items))
+	encoded := make([]any, 0, len(items))
 	for _, item := range items {
-		value, ok := encodeValue(item)
+		value, ok := normalizeJSONArrayItem(item)
 		if !ok {
 			return "", false
 		}
@@ -324,6 +324,33 @@ func encodeArray(items []any) (string, bool) {
 		return "", false
 	}
 	return string(payload), true
+}
+
+func normalizeJSONArrayItem(value any) (any, bool) {
+	switch typed := value.(type) {
+	case string, bool, int64, float64:
+		return typed, true
+	case []any:
+		encoded := make([]any, 0, len(typed))
+		for _, item := range typed {
+			normalized, ok := normalizeJSONArrayItem(item)
+			if !ok {
+				return nil, false
+			}
+			encoded = append(encoded, normalized)
+		}
+		return encoded, true
+	case map[string]any:
+		encoded := make(map[string]any, len(typed))
+		for key, rawValue := range typed {
+			if normalized, ok := normalizeJSONArrayItem(rawValue); ok {
+				encoded[key] = normalized
+			}
+		}
+		return encoded, true
+	default:
+		return nil, false
+	}
 }
 
 func encodeTable(table map[string]any) string {

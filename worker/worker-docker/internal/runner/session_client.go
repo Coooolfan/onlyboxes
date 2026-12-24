@@ -46,10 +46,11 @@ func newSessionHooks(cfg config.Config) workerbase.SessionHooks {
 				commandDispatchSummaryForLog(capability, payload),
 			)
 		},
-		ExecuteCommand: buildCommandResultWithContext,
-		WaitReconnect:  waitReconnect,
-		ApplyJitter:    applyJitter,
-		IsFatalError:   func(err error) bool { return errors.Is(err, errPersistentVolumeConfig) },
+		ExecuteCommand:      buildCommandResultWithContext,
+		WaitReconnect:       waitReconnect,
+		ApplyJitter:         applyJitter,
+		ResetDelayOnConnect: true,
+		IsFatalError:        func(err error) bool { return errors.Is(err, errPersistentVolumeConfig) },
 	}
 }
 

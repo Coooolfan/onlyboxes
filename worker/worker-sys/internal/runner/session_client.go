@@ -75,9 +75,13 @@ func (s *commandSlots) release(capability string) {
 }
 
 func newSessionHooks(cfg config.Config) workerbase.SessionHooks {
+	// Shared across reconnects so per-capability concurrency caps continue to
+	// guard host executions that are still running when a stream drops.
+	slots := newCommandSlots(cfg)
 	return workerbase.SessionHooks{
-		BuildHello:         func() (*registryv1.ConnectHello, error) { return buildHello(cfg) },
-		ActiveSessionCount: func() int32 { return 1 },
+		BuildHello:          func() (*registryv1.ConnectHello, error) { return buildHello(cfg) },
+		ActiveSessionCount:  func() int32 { return 1 },
+		ResetDelayOnConnect: true,
 		LogDispatch: func(commandID, capability string, payload []byte) {
 			workerbase.Infof(
 				"command dispatch received: command_id=%s capability=%s command=%s",
@@ -86,12 +90,9 @@ func newSessionHooks(cfg config.Config) workerbase.SessionHooks {
 				commandDispatchTextForLog(capability, payload),
 			)
 		},
-		HandleDispatch: func() func(context.Context, chan<- *registryv1.ConnectRequest, chan<- error, *registryv1.CommandDispatch) bool {
-			slots := newCommandSlots(cfg)
-			return func(ctx context.Context, outbound chan<- *registryv1.ConnectRequest, errCh chan<- error, dispatch *registryv1.CommandDispatch) bool {
-				return handleCommandDispatch(ctx, outbound, errCh, slots, dispatch, buildCommandResultWithContext)
-			}
-		}(),
+		HandleDispatch: func(ctx context.Context, outbound chan<- *registryv1.ConnectRequest, errCh chan<- error, dispatch *registryv1.CommandDispatch) bool {
+			return handleCommandDispatch(ctx, outbound, errCh, slots, dispatch, buildCommandResultWithContext)
+		},
 	}
 }
 

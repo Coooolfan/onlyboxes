@@ -23,6 +23,7 @@ addr = ":9000"
 enabled = true
 count = 7
 items = ["a", "b"]
+ports = [8091, 8092]
 secret = "from-file"
 
 [labels]
@@ -60,6 +61,9 @@ key = "val"
 	}
 	if got := ParseUniqueJSONStringList(src.Get("TEST_ITEMS")); !reflect.DeepEqual(got, []string{"a", "b"}) {
 		t.Fatalf("unexpected items %v", got)
+	}
+	if got := src.Get("TEST_PORTS"); got != "[8091,8092]" {
+		t.Fatalf("expected native JSON integer array [8091,8092], got %q", got)
 	}
 	wantLabels := map[string]string{"region": "cn", "desc": "gpu,shared"}
 	if got := ParseLabels(src.Get("TEST_LABELS")); !reflect.DeepEqual(got, wantLabels) {

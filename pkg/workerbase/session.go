@@ -41,7 +41,20 @@ type SessionHooks struct {
 	IsFatalError            func(error) bool
 }
 
+func validateSessionHooks(hooks SessionHooks) error {
+	if hooks.BuildHello == nil {
+		return errors.New("workerbase: BuildHello hook is required")
+	}
+	if hooks.HandleDispatch == nil && hooks.ExecuteCommand == nil {
+		return errors.New("workerbase: HandleDispatch or ExecuteCommand hook is required")
+	}
+	return nil
+}
+
 func RunReconnectLoop(ctx context.Context, base BaseConfig, hooks SessionHooks) error {
+	if err := validateSessionHooks(hooks); err != nil {
+		return err
+	}
 	waitReconnect := hooks.WaitReconnect
 	if waitReconnect == nil {
 		waitReconnect = WaitReconnectDelay
@@ -79,18 +92,31 @@ func RunReconnectLoop(ctx context.Context, base BaseConfig, hooks SessionHooks) 
 }
 
 func RunSession(ctx context.Context, base BaseConfig, hooks SessionHooks) (bool, error) {
+	if err := validateSessionHooks(hooks); err != nil {
+		return false, err
+	}
 	conn, err := Dial(ctx, base.ConsoleGRPCTarget, base.ConsoleTLS)
 	if err != nil {
 		return false, fmt.Errorf("dial console: %w", err)
 	}
 	defer conn.Close()
 
+	sessionCtx, cancel := context.WithCancel(ctx)
 	client := registryv1.NewWorkerRegistryServiceClient(conn)
-	stream, err := client.Connect(ctx)
+	stream, err := client.Connect(sessionCtx)
 	if err != nil {
+		cancel()
 		return false, fmt.Errorf("open connect stream: %w", err)
 	}
-	defer stream.CloseSend()
+	senderDone := make(chan struct{})
+	senderStarted := false
+	defer func() {
+		if senderStarted {
+			<-senderDone
+		}
+		_ = stream.CloseSend()
+	}()
+	defer cancel()
 
 	hello, err := hooks.BuildHello()
 	if err != nil {
@@ -145,14 +171,15 @@ func RunSession(ctx context.Context, base BaseConfig, hooks SessionHooks) (bool,
 	}
 	Infof("worker connected: node_id=%s node_name=%s session_id=%s", hello.GetNodeId(), hello.GetNodeName(), sessionID)
 
-	sessionCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	outbound := make(chan *registryv1.ConnectRequest, 64)
 	heartbeatAckCh := make(chan *registryv1.HeartbeatAck, 16)
 	sessionErrCh := make(chan error, 4)
 
-	go senderLoop(sessionCtx, stream, outbound, sessionErrCh)
+	senderStarted = true
+	go func() {
+		defer close(senderDone)
+		senderLoop(sessionCtx, stream, outbound, sessionErrCh)
+	}()
 	go receiverLoop(sessionCtx, stream, outbound, heartbeatAckCh, sessionErrCh, hooks)
 
 	return true, HeartbeatLoop(
@@ -176,7 +203,15 @@ func RecoverTerminalSessionsWithTimeout(
 	candidates []*registryv1.TerminalSessionRecoveryCandidate,
 	recoverFn func(context.Context, []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult,
 ) ([]*registryv1.TerminalSessionRecoveryResult, error) {
-	recoveryCtx, cancel := context.WithTimeout(ctx, timeout)
+	var (
+		recoveryCtx context.Context
+		cancel      context.CancelFunc
+	)
+	if timeout > 0 {
+		recoveryCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		recoveryCtx, cancel = context.WithCancel(ctx)
+	}
 	defer cancel()
 	resultCh := make(chan []*registryv1.TerminalSessionRecoveryResult, 1)
 	go func() {
