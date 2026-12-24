@@ -158,7 +158,7 @@ async fn test_terminal_service_is_reachable_through_box_tunnel() {
         &litebox,
         BoxCommand::new("sh").args([
             "-lc",
-            "printf tunnel-ok > /tmp/index.html && python3 -m http.server 8080 --directory /tmp >/tmp/http.log 2>&1 &",
+            "printf tunnel-ok > /tmp/index.html; python3 -m http.server 8080 --directory /tmp >/tmp/http.log 2>&1 &",
         ]),
     )
     .await;

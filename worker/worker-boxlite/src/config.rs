@@ -398,4 +398,21 @@ mod tests {
             vec![3000, 8080]
         );
     }
+
+    #[test]
+    fn load_parses_proxy_sandbox_ports_from_toml_file() {
+        let path = std::env::temp_dir().join(format!(
+            "obx-boxlite-config-ports-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "proxy_sandbox_ports = [8080, 3000]\n").expect("write toml");
+        std::env::remove_var("WORKER_PROXY_SANDBOX_PORTS");
+        std::env::set_var("WORKER_CONFIG_FILE", &path);
+
+        let cfg = Config::load();
+
+        std::env::remove_var("WORKER_CONFIG_FILE");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.proxy_sandbox_ports, vec![3000, 8080]);
+    }
 }

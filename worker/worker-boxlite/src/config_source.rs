@@ -167,10 +167,7 @@ fn encode_value(value: &toml::Value) -> Option<String> {
         toml::Value::Float(value) => Some(value.to_string()),
         toml::Value::Boolean(value) => Some(value.to_string()),
         toml::Value::Array(items) => {
-            let encoded = items
-                .iter()
-                .map(encode_value)
-                .collect::<Option<Vec<String>>>()?;
+            let encoded = items.iter().map(toml_to_json).collect::<Option<Vec<_>>>()?;
             serde_json::to_string(&encoded).ok()
         }
         toml::Value::Table(table) => {
@@ -179,6 +176,32 @@ fn encode_value(value: &toml::Value) -> Option<String> {
                 .filter_map(|(key, value)| encode_value(value).map(|value| (key.clone(), value)))
                 .collect::<BTreeMap<String, String>>();
             serde_json::to_string(&encoded).ok()
+        }
+        toml::Value::Datetime(_) => None,
+    }
+}
+
+fn toml_to_json(value: &toml::Value) -> Option<serde_json::Value> {
+    match value {
+        toml::Value::String(value) => Some(serde_json::Value::String(value.clone())),
+        toml::Value::Integer(value) => Some(serde_json::Value::from(*value)),
+        toml::Value::Float(value) => {
+            serde_json::Number::from_f64(*value).map(serde_json::Value::Number)
+        }
+        toml::Value::Boolean(value) => Some(serde_json::Value::Bool(*value)),
+        toml::Value::Array(items) => items
+            .iter()
+            .map(toml_to_json)
+            .collect::<Option<Vec<_>>>()
+            .map(serde_json::Value::Array),
+        toml::Value::Table(table) => {
+            let mut map = serde_json::Map::new();
+            for (key, value) in table {
+                if let Some(json_value) = toml_to_json(value) {
+                    map.insert(key.clone(), json_value);
+                }
+            }
+            Some(serde_json::Value::Object(map))
         }
         toml::Value::Datetime(_) => None,
     }
@@ -238,6 +261,7 @@ console_grpc_target = "10.0.0.1:50051"
 heartbeat_interval_sec = 7
 console_insecure = true
 read_image_allowed_paths = ["/tmp", "/var"]
+proxy_sandbox_ports = [3000, 8080]
 
 [labels]
 owner = "team-a"
@@ -264,6 +288,10 @@ region = "cn"
                 .get("read_image_allowed_paths")
                 .map(String::as_str),
             Some(r#"["/tmp","/var"]"#)
+        );
+        assert_eq!(
+            src.values.get("proxy_sandbox_ports").map(String::as_str),
+            Some("[3000,8080]")
         );
         assert_eq!(
             src.values.get("labels").map(String::as_str),
