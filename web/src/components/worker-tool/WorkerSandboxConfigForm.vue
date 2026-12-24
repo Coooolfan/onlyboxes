@@ -13,12 +13,15 @@ import type {
   WorkerDockerStartupConfig,
 } from '@/types/worker-startup-tool'
 
-defineProps<{
-  kind: 'docker' | 'boxlite'
-  config: WorkerDockerStartupConfig | WorkerBoxliteStartupConfig
+type WorkerSandboxConfigFormProps = (
+  | { kind: 'docker'; config: WorkerDockerStartupConfig }
+  | { kind: 'boxlite'; config: WorkerBoxliteStartupConfig }
+) & {
   autoCallTimeoutSec: number
   showPrefilledCredentialHint: boolean
-}>()
+}
+
+const props = defineProps<WorkerSandboxConfigFormProps>()
 </script>
 
 <template>
@@ -26,29 +29,29 @@ defineProps<{
     <h2 class="m-0 text-base font-semibold">Core Configuration</h2>
 
     <WorkerCoreConfigFields
-      :config="config"
-      :auto-call-timeout-sec="autoCallTimeoutSec"
-      :show-prefilled-credential-hint="showPrefilledCredentialHint"
-      :binary-path-placeholder="`./onlyboxes-worker-${kind}`"
+      :config="props.config"
+      :auto-call-timeout-sec="props.autoCallTimeoutSec"
+      :show-prefilled-credential-hint="props.showPrefilledCredentialHint"
+      :binary-path-placeholder="`./onlyboxes-worker-${props.kind}`"
     >
       <AppField
-        v-if="kind === 'boxlite'"
+        v-if="props.kind === 'boxlite'"
         label="WORKER_BOXLITE_HOME"
         hint="Optional home directory for local Boxlite state."
         span
       >
         <AppInput
-          v-model="(config as WorkerBoxliteStartupConfig).boxliteHome"
+          v-model="props.config.boxliteHome"
           trim
           placeholder="/var/lib/onlyboxes/boxlite"
         />
       </AppField>
     </WorkerCoreConfigFields>
 
-    <WorkerAdvancedSection :test-id="`${kind}-advanced-section`">
+    <WorkerAdvancedSection :test-id="`${props.kind}-advanced-section`">
       <WorkerFieldGrid
-        :config="config"
-        :fields="kind === 'docker' ? dockerAdvancedFields : boxliteAdvancedFields"
+        :config="props.config"
+        :fields="props.kind === 'docker' ? dockerAdvancedFields : boxliteAdvancedFields"
       />
     </WorkerAdvancedSection>
   </div>

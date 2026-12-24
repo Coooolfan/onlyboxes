@@ -5,7 +5,7 @@ import AppInput from '@/components/ui/AppInput.vue'
 import AppSegmented from '@/components/ui/AppSegmented.vue'
 import type { WorkerCallTimeoutMode, WorkerStartupBaseConfig } from '@/types/worker-startup-tool'
 
-const props = withDefaults(
+withDefaults(
   defineProps<{
     config: WorkerStartupBaseConfig
     autoCallTimeoutSec: number

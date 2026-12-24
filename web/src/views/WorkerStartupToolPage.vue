@@ -108,6 +108,7 @@ onBeforeUnmount(() => {
 
         <WorkerSandboxConfigForm
           v-if="workerKind === 'worker-docker'"
+          key="docker"
           kind="docker"
           :config="workerDockerConfig"
           :auto-call-timeout-sec="dockerAutoCallTimeoutSec"
@@ -115,6 +116,7 @@ onBeforeUnmount(() => {
         />
         <WorkerSandboxConfigForm
           v-else-if="workerKind === 'worker-boxlite'"
+          key="boxlite"
           kind="boxlite"
           :config="workerBoxliteConfig"
           :auto-call-timeout-sec="boxliteAutoCallTimeoutSec"

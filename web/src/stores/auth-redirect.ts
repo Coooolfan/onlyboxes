@@ -1,10 +1,12 @@
 import router from '@/router'
 import { useAuthStore } from '@/stores/auth'
+import { clearFeatureStores } from '@/stores/session'
 
-export async function redirectToLogin(resetState: () => void): Promise<void> {
+export async function redirectToLogin(resetState?: () => void): Promise<void> {
   const authStore = useAuthStore()
   authStore.clearSession()
-  resetState()
+  clearFeatureStores()
+  resetState?.()
 
   if (router.currentRoute.value.path !== '/login') {
     await router.replace({
