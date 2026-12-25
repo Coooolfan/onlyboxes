@@ -10,12 +10,16 @@ interface CopyButtonProps {
 
 export function CopyButton({ getText, ariaLabel, className, iconClassName = 'h-3.5 w-3.5' }: CopyButtonProps) {
   const [copied, setCopied] = useState(false)
+  const mountedRef = useRef(true)
   const resetTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       if (resetTimerRef.current !== null) {
         window.clearTimeout(resetTimerRef.current)
+        resetTimerRef.current = null
       }
     }
   }, [])
@@ -26,13 +30,18 @@ export function CopyButton({ getText, ariaLabel, className, iconClassName = 'h-3
     } catch {
       return
     }
+    if (!mountedRef.current) {
+      return
+    }
     setCopied(true)
     if (resetTimerRef.current !== null) {
       window.clearTimeout(resetTimerRef.current)
     }
     resetTimerRef.current = window.setTimeout(() => {
       resetTimerRef.current = null
-      setCopied(false)
+      if (mountedRef.current) {
+        setCopied(false)
+      }
     }, 2000)
   }
 

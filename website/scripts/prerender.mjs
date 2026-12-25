@@ -161,13 +161,10 @@ for (const page of pages) {
   writeHtmlFile(outputFile, renderDocument(renderedPage, clientEntry))
 
   if (page.pathname !== '/404' && !renderedPage.seo.robots?.includes('noindex')) {
-    const alternates = renderedPage.seo.alternates.length > 0
-      ? renderedPage.seo.alternates
-      : [{ hrefLang: 'x-default', href: renderedPage.seo.canonical }]
     sitemapEntries.push([
       '  <url>',
       `    <loc>${escapeXml(renderedPage.seo.canonical)}</loc>`,
-      ...alternates.map((alt) => `    <xhtml:link rel="alternate" hreflang="${escapeXml(alt.hrefLang)}" href="${escapeXml(alt.href)}"/>`),
+      ...renderedPage.seo.alternates.map((alt) => `    <xhtml:link rel="alternate" hreflang="${escapeXml(alt.hrefLang)}" href="${escapeXml(alt.href)}"/>`),
       '  </url>',
     ].join('\n'))
   }
