@@ -13,6 +13,7 @@ if sys.version_info < MIN_PYTHON:
 
 import argparse
 import atexit
+import contextlib
 import hashlib
 import json
 import os
@@ -29,7 +30,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Dict, List, NoReturn, Optional, Tuple
+from typing import Callable, Dict, List, NoReturn, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -246,6 +247,37 @@ def run_cmd(args: List[str], cwd: Optional[str] = None, check: bool = True) -> s
     return result
 
 
+@contextlib.contextmanager
+def open_url(
+    req: urllib.request.Request,
+    timeout: int,
+    stage: str,
+    action: str,
+    include_http_body: bool = False,
+    on_error: Optional[Callable[[], None]] = None,
+    reraise_http_codes: Tuple[int, ...] = (),
+):
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            yield resp
+    except urllib.error.HTTPError as exc:
+        if exc.code in reraise_http_codes:
+            raise
+        if on_error:
+            on_error()
+        detail = exc.read().decode(errors="replace") if include_http_body and exc.fp else ""
+        suffix = f": {detail}" if detail else ""
+        fatal(stage, f"{action} (HTTP {exc.code}){suffix}")
+    except urllib.error.URLError as exc:
+        if on_error:
+            on_error()
+        fatal(stage, f"{action}: {exc.reason}")
+    except OSError as exc:
+        if on_error:
+            on_error()
+        fatal(stage, f"{action}: {exc}")
+
+
 def api_request(
     url: str,
     method: str = "GET",
@@ -258,17 +290,8 @@ def api_request(
         req.add_header("Content-Type", "application/json")
     if api_key:
         req.add_header("Authorization", f"Bearer {api_key}")
-    try:
-        with urllib.request.urlopen(req, timeout=API_REQUEST_TIMEOUT) as resp:
-            return json.loads(resp.read().decode())
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace") if exc.fp else ""
-        fatal("api", f"{method} {url} returned {exc.code}: {detail}")
-    except urllib.error.URLError as exc:
-        fatal("api", f"{method} {url} failed: {exc.reason}")
-    except OSError as exc:
-        fatal("api", f"{method} {url} failed: {exc}")
-    return {}  # unreachable
+    with open_url(req, API_REQUEST_TIMEOUT, "api", f"{method} {url} failed", include_http_body=True) as resp:
+        return json.loads(resp.read().decode())
 
 
 # ---------------------------------------------------------------------------
@@ -401,27 +424,26 @@ def parse_sha256sums(content: str) -> Dict[str, str]:
 def fetch_release_sha256sums(tag: str, allow_missing: bool = False) -> Optional[Dict[str, str]]:
     url = RELEASE_ASSET_URL.format(repo=GITHUB_REPO, tag=tag, filename="SHA256SUMS")
     try:
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=CHECKSUM_TIMEOUT) as resp:
+        with open_url(
+            urllib.request.Request(url),
+            CHECKSUM_TIMEOUT,
+            "verify",
+            f"Failed to download SHA256SUMS ({url})",
+            reraise_http_codes=(404,),
+        ) as resp:
             raw = resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            if allow_missing:
-                warn(
-                    f"SHA256SUMS not found for release {tag} (HTTP 404); "
-                    "skipping checksum verification (--allow-missing-checksum)."
-                )
-                return None
-            fatal(
-                "verify",
-                f"SHA256SUMS not found for release {tag} (HTTP 404): {url}\n"
-                "  Pass --allow-missing-checksum to install a release without SHA256SUMS.",
+    except urllib.error.HTTPError:
+        if allow_missing:
+            warn(
+                f"SHA256SUMS not found for release {tag} (HTTP 404); "
+                "skipping checksum verification (--allow-missing-checksum)."
             )
-        fatal("verify", f"Failed to download SHA256SUMS (HTTP {exc.code}): {url}")
-    except urllib.error.URLError as exc:
-        fatal("verify", f"Failed to download SHA256SUMS: {exc.reason}")
-    except OSError as exc:
-        fatal("verify", f"Failed to download SHA256SUMS: {exc}")
+            return None
+        fatal(
+            "verify",
+            f"SHA256SUMS not found for release {tag} (HTTP 404): {url}\n"
+            "  Pass --allow-missing-checksum to install a release without SHA256SUMS.",
+        )
 
     try:
         checksums = parse_sha256sums(raw)
@@ -458,34 +480,29 @@ def download_and_extract_release(
     info(f"Downloading {url}")
 
     hasher = hashlib.sha256()
-    try:
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp, open(zip_path, "wb") as out:
-            total = int(resp.headers.get("Content-Length", 0) or 0)
-            downloaded = 0
-            while True:
-                chunk = resp.read(64 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-                hasher.update(chunk)
-                downloaded += len(chunk)
-                if total and sys.stdout.isatty():
-                    pct = downloaded * 100 // total
-                    mb = downloaded / 1024 / 1024
-                    total_mb = total / 1024 / 1024
-                    print(f"\r  Downloading... {mb:.1f}/{total_mb:.1f} MB ({pct}%)", end="", flush=True)
+    with open_url(
+        urllib.request.Request(url),
+        DOWNLOAD_TIMEOUT,
+        "download",
+        f"Failed to download release asset ({filename})",
+        on_error=lambda: _unlink_quiet(zip_path),
+    ) as resp, open(zip_path, "wb") as out:
+        total = int(resp.headers.get("Content-Length", 0) or 0)
+        downloaded = 0
+        while True:
+            chunk = resp.read(64 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+            hasher.update(chunk)
+            downloaded += len(chunk)
             if total and sys.stdout.isatty():
-                print()
-    except urllib.error.HTTPError as exc:
-        _unlink_quiet(zip_path)
-        fatal("download", f"Failed to download release asset (HTTP {exc.code}): {filename}")
-    except urllib.error.URLError as exc:
-        _unlink_quiet(zip_path)
-        fatal("download", f"Failed to download release asset: {exc.reason}")
-    except OSError as exc:
-        _unlink_quiet(zip_path)
-        fatal("download", f"Failed to download release asset: {exc}")
+                pct = downloaded * 100 // total
+                mb = downloaded / 1024 / 1024
+                total_mb = total / 1024 / 1024
+                print(f"\r  Downloading... {mb:.1f}/{total_mb:.1f} MB ({pct}%)", end="", flush=True)
+        if total and sys.stdout.isatty():
+            print()
 
     if checksums is not None:
         try:

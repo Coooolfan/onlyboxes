@@ -236,6 +236,30 @@ log_field() {
     printf '%s' "$value"
 }
 
+atomic_write_secret() {
+    local dest="$1" prefix="$2" tmp
+    shift 2
+    mkdir -p "$LOG_DIR" "$(dirname "$dest")"
+    tmp="$( (umask 077 && mktemp "$LOG_DIR/.${prefix}.XXXXXX") )"
+    if ! (umask 077 && "$@" >"$tmp") || ! chmod 600 "$tmp" || ! mv "$tmp" "$dest"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+sync_creds_cache() {
+    local log="$LOG_DIR/console.log" log_line="" cached_line="" username password
+    [ -f "$log" ] && log_line="$(grep -F 'console admin account initialized' "$log" | tail -n 1 || true)"
+    [ -f "$CREDS_FILE" ] && cached_line="$(cat "$CREDS_FILE")"
+    if [ -n "$log_line" ] && [ "$log_line" != "$cached_line" ]; then
+        username="$(log_field "$log_line" username)"
+        password="$(log_field "$log_line" password)"
+        if [ -n "$username" ] && [ -n "$password" ]; then
+            atomic_write_secret "$CREDS_FILE" console-creds printf '%s\n' "$log_line" || die "写入管理员凭据失败"
+        fi
+    fi
+}
+
 credential_field() {
     local key="$1" value line
     [ -f "$CREDS_FILE" ] || return 0
@@ -264,6 +288,7 @@ authenticate_console() {
         fi
     done
 
+    sync_creds_cache
     username="$(credential_field username)"
     password="$(credential_field password)"
     [ -n "$username" ] && [ -n "$password" ] || die "没有可用的 Console API Key 或管理员凭据；先执行 scripts/dev.sh creds"
@@ -292,17 +317,13 @@ console_api() {
 }
 
 upsert_env() {
-    local file="$1" key="$2" value="$3" tmp
-    tmp="$( (umask 077 && mktemp "$LOG_DIR/.worker-env.XXXXXX") )"
-    if ! awk -v key="$key" -v value="$value" '
+    local file="$1" key="$2" value="$3"
+    atomic_write_secret "$file" worker-env awk -v key="$key" -v value="$value" '
         BEGIN { found = 0 }
         index($0, key "=") == 1 { print key "=" value; found = 1; next }
         { print }
         END { if (!found) print key "=" value }
-    ' "$file" >"$tmp" || ! chmod 600 "$tmp" || ! mv "$tmp" "$file"; then
-        rm -f "$tmp"
-        return 1
-    fi
+    ' "$file"
 }
 
 sync_worker_env() {
@@ -318,26 +339,16 @@ sync_worker_env() {
 }
 
 write_worker_env() {
-    local node_id="$1" secret="$2" tmp
-    mkdir -p "$LOG_DIR"
-    tmp="$( (umask 077 && mktemp "$LOG_DIR/.worker-env.XXXXXX") )"
-    if ! {
-        cat >"$tmp" <<EOF &&
-WORKER_ID=$node_id
-WORKER_SECRET=$secret
-WORKER_CONSOLE_INSECURE=true
-WORKER_NODE_NAME=local-proxy-docker
-WORKER_HEARTBEAT_INTERVAL_SEC=5
-WORKER_HEARTBEAT_JITTER_PCT=20
-WORKER_LOG_LEVEL=info
-WORKER_LOG_FORMAT=json
-EOF
-        chmod 600 "$tmp" &&
-        mv "$tmp" "$WORKER_ENV"
-    }; then
-        rm -f "$tmp"
-        return 1
-    fi
+    local node_id="$1" secret="$2"
+    atomic_write_secret "$WORKER_ENV" worker-env printf '%s\n' \
+        "WORKER_ID=$node_id" \
+        "WORKER_SECRET=$secret" \
+        "WORKER_CONSOLE_INSECURE=true" \
+        "WORKER_NODE_NAME=local-proxy-docker" \
+        "WORKER_HEARTBEAT_INTERVAL_SEC=5" \
+        "WORKER_HEARTBEAT_JITTER_PCT=20" \
+        "WORKER_LOG_LEVEL=info" \
+        "WORKER_LOG_FORMAT=json"
     sync_worker_env
 }
 
@@ -419,7 +430,7 @@ stop_container() {
 }
 
 render_nginx_config() {
-    local domain token domain_regex http_port tmp placeholder
+    local domain token domain_regex http_port rendered placeholder
     domain="$(env_value "$ENV_FILE" CONSOLE_PROXY_PUBLIC_BASE_DOMAIN)"
     token="$(env_value "$ENV_FILE" CONSOLE_PROXY_INTERNAL_AUTH_TOKEN)"
     [ -n "$domain" ] || die "scripts/dev.env 缺少 CONSOLE_PROXY_PUBLIC_BASE_DOMAIN"
@@ -432,50 +443,46 @@ render_nginx_config() {
         'replace-with-console-proxy-internal-token'; do
         grep -qF "$placeholder" "$NGINX_EXAMPLE" || die "Nginx 配置模板缺少预期占位符：$placeholder"
     done
-    mkdir -p "$LOG_DIR"
     case "$domain" in *[!A-Za-z0-9.-]*) die "公共预览域名包含不支持的字符：$domain" ;; esac
     case "$token" in *$'\n'* | *'"'* | *'#'* | *'&'* | *'\'* | *'$'*) die "CONSOLE_PROXY_INTERNAL_AUTH_TOKEN 包含不支持的字符" ;; esac
     domain_regex="$(printf '%s' "$domain" | sed 's/\./\\\\./g')"
     http_port="$(configured_port CONSOLE_HTTP_ADDR 8089)"
-    tmp="$( (umask 077 && mktemp "$LOG_DIR/.public-preview-nginx.XXXXXX") )"
-    if ! (
-        umask 077
-        {
-            printf 'events {}\n\nhttp {\n'
-            sed \
-                -e 's/listen 443 ssl;/listen 80;/' \
-                -e '/^[[:space:]]*http2 on;/d' \
-                -e '/^[[:space:]]*ssl_certificate/d' \
-                -e "s#public-preview\\\\\\.example\\\\\\.com#${domain_regex}#g" \
-                -e "s#public-preview\\.example\\.com#${domain}#g" \
-                -e 's#resolver .*;#resolver 127.0.0.11 valid=30s ipv6=off;#' \
-                -e "s#http://127\\.0\\.0\\.1:8089/internal/v1/proxy/resolve#http://host.docker.internal:${http_port}/internal/v1/proxy/resolve#" \
-                -e "s#replace-with-console-proxy-internal-token#${token}#g" \
-                "$NGINX_EXAMPLE" | sed 's/^/    /'
-            printf '}\n'
-        } >"$tmp"
-    ); then
-        rm -f "$tmp"
-        die "渲染 Nginx 配置失败"
-    fi
-    if grep -qF 'replace-with-console-proxy-internal-token' "$tmp" ||
-        grep -qF 'http://127.0.0.1:8089/internal/v1/proxy/resolve' "$tmp" ||
-        { [ "$domain" != "public-preview.example.com" ] && { grep -qF 'public-preview.example.com' "$tmp" || grep -qF 'public-preview\.example\.com' "$tmp"; }; }; then
-        rm -f "$tmp"
+    rendered="$({
+        printf 'events {}\n\nhttp {\n'
+        sed \
+            -e 's/listen 443 ssl;/listen 80;/' \
+            -e '/^[[:space:]]*http2 on;/d' \
+            -e '/^[[:space:]]*ssl_certificate/d' \
+            -e "s#public-preview\\\\\\.example\\\\\\.com#${domain_regex}#g" \
+            -e "s#public-preview\\.example\\.com#${domain}#g" \
+            -e 's#resolver .*;#resolver 127.0.0.11 valid=30s ipv6=off;#' \
+            -e "s#http://127\\.0\\.0\\.1:8089/internal/v1/proxy/resolve#http://host.docker.internal:${http_port}/internal/v1/proxy/resolve#" \
+            -e "s#replace-with-console-proxy-internal-token#${token}#g" \
+            "$NGINX_EXAMPLE" | sed 's/^/    /'
+        printf '}\n'
+    })" || die "渲染 Nginx 配置失败"
+    if printf '%s\n' "$rendered" | grep -qF 'replace-with-console-proxy-internal-token' ||
+        printf '%s\n' "$rendered" | grep -qF 'http://127.0.0.1:8089/internal/v1/proxy/resolve' ||
+        { [ "$domain" != "public-preview.example.com" ] && { printf '%s\n' "$rendered" | grep -qF 'public-preview.example.com' || printf '%s\n' "$rendered" | grep -qF 'public-preview\.example\.com'; }; }; then
         die "渲染后的 Nginx 配置仍包含未替换的占位符"
     fi
-    chmod 600 "$tmp"
-    mv "$tmp" "$NGINX_CONFIG"
+    atomic_write_secret "$NGINX_CONFIG" public-preview-nginx printf '%s\n' "$rendered" || die "写入 Nginx 配置失败"
 }
 
 start_nginx() {
+    local prev_cksum="" next_cksum=""
     require_docker
     wait_console
     ensure_network
+    [ -f "$NGINX_CONFIG" ] && prev_cksum="$(cksum "$NGINX_CONFIG")"
     render_nginx_config
+    next_cksum="$(cksum "$NGINX_CONFIG")"
     if container_running "$NGINX_CONTAINER"; then
-        echo "• nginx 已在运行，跳过"
-        return
+        if [ "$prev_cksum" = "$next_cksum" ]; then
+            echo "• nginx 已在运行，跳过"
+            return
+        fi
+        echo "• nginx 配置已更新，正在重启容器"
     fi
     docker rm -f "$NGINX_CONTAINER" >/dev/null 2>&1 || true
     docker run -d --name "$NGINX_CONTAINER" \
@@ -647,6 +654,7 @@ cmd_logs() {
 
 cmd_creds() {
     local line="" log="$LOG_DIR/console.log" username password api_key_name api_key
+    sync_creds_cache
     if [ -f "$CREDS_FILE" ]; then
         line="$(cat "$CREDS_FILE")"
     elif [ -f "$log" ]; then
@@ -657,15 +665,6 @@ cmd_creds() {
         username="$(log_field "$line" username)"
         password="$(log_field "$line" password)"
         if [ -n "$username" ] && [ -n "$password" ]; then
-            if [ ! -f "$CREDS_FILE" ]; then
-                local tmp_creds
-                mkdir -p "$LOG_DIR"
-                tmp_creds="$( (umask 077 && mktemp "$LOG_DIR/.console-creds.XXXXXX") )"
-                if ! (umask 077 && printf '%s\n' "$line" >"$tmp_creds") || ! chmod 600 "$tmp_creds" || ! mv "$tmp_creds" "$CREDS_FILE"; then
-                    rm -f "$tmp_creds"
-                    die "写入管理员凭据失败"
-                fi
-            fi
             api_key_name="$(log_field "$line" api_key_name)"
             api_key="$(log_field "$line" api_key)"
             echo "console 管理员账号（首次初始化时生成）"
