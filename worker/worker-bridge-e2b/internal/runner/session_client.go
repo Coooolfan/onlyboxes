@@ -26,10 +26,9 @@ func newSessionHooks(cfg config.Config) workerbase.SessionHooks {
 				commandDispatchSummaryForLog(capability, payload),
 			)
 		},
-		ExecuteCommand:      buildCommandResultWithContext,
-		WaitReconnect:       waitReconnect,
-		ApplyJitter:         applyJitter,
-		ResetDelayOnConnect: true,
+		ExecuteCommand: buildCommandResultWithContext,
+		WaitReconnect:  waitReconnect,
+		ApplyJitter:    applyJitter,
 	}
 }
 

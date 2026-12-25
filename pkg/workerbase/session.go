@@ -37,7 +37,6 @@ type SessionHooks struct {
 	ExecuteCommand          func(context.Context, *registryv1.CommandDispatch) *registryv1.ConnectRequest
 	WaitReconnect           func(context.Context, time.Duration) error
 	ApplyJitter             func(time.Duration, int) time.Duration
-	ResetDelayOnConnect     bool
 	IsFatalError            func(error) bool
 }
 
@@ -69,7 +68,7 @@ func RunReconnectLoop(ctx context.Context, base BaseConfig, hooks SessionHooks) 
 		if err == nil {
 			return nil
 		}
-		if connected && hooks.ResetDelayOnConnect {
+		if connected {
 			reconnectDelay = InitialReconnectDelay
 		}
 		if errCtx := ctx.Err(); errCtx != nil {

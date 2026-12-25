@@ -178,16 +178,6 @@ func PositiveIntValue(raw string, fallback int) int {
 	return value
 }
 
-func ClampInt(value, minValue, maxValue int) int {
-	if value < minValue {
-		return minValue
-	}
-	if value > maxValue {
-		return maxValue
-	}
-	return value
-}
-
 // DefaultCallTimeoutSec returns ceil(2.5 * heartbeatSec) without floating point.
 func DefaultCallTimeoutSec(heartbeatSec, defaultHeartbeatSec int) int {
 	if heartbeatSec <= 0 {
@@ -318,84 +308,21 @@ func encodeValue(value any) (string, bool) {
 	case time.Time:
 		return typed.Format(time.RFC3339Nano), true
 	case []any:
-		return encodeArray(typed)
+		if len(typed) == 0 {
+			return "[]", true
+		}
+		payload, err := json.Marshal(typed)
+		return string(payload), err == nil
 	case []map[string]any:
-		return encodeTableArray(typed)
+		if len(typed) == 0 {
+			return "[]", true
+		}
+		payload, err := json.Marshal(typed)
+		return string(payload), err == nil
 	case map[string]any:
 		return encodeTable(typed), true
 	default:
 		return "", false
-	}
-}
-
-func encodeArray(items []any) (string, bool) {
-	encoded := make([]any, 0, len(items))
-	for _, item := range items {
-		value, ok := normalizeJSONArrayItem(item)
-		if !ok {
-			return "", false
-		}
-		encoded = append(encoded, value)
-	}
-	payload, err := json.Marshal(encoded)
-	if err != nil {
-		return "", false
-	}
-	return string(payload), true
-}
-
-func encodeTableArray(items []map[string]any) (string, bool) {
-	encoded := make([]any, 0, len(items))
-	for _, item := range items {
-		value, ok := normalizeJSONArrayItem(item)
-		if !ok {
-			return "", false
-		}
-		encoded = append(encoded, value)
-	}
-	payload, err := json.Marshal(encoded)
-	if err != nil {
-		return "", false
-	}
-	return string(payload), true
-}
-
-func normalizeJSONArrayItem(value any) (any, bool) {
-	switch typed := value.(type) {
-	case string, bool, int64, float64:
-		return typed, true
-	case time.Time:
-		return typed.Format(time.RFC3339Nano), true
-	case []any:
-		encoded := make([]any, 0, len(typed))
-		for _, item := range typed {
-			normalized, ok := normalizeJSONArrayItem(item)
-			if !ok {
-				return nil, false
-			}
-			encoded = append(encoded, normalized)
-		}
-		return encoded, true
-	case []map[string]any:
-		encoded := make([]any, 0, len(typed))
-		for _, item := range typed {
-			normalized, ok := normalizeJSONArrayItem(item)
-			if !ok {
-				return nil, false
-			}
-			encoded = append(encoded, normalized)
-		}
-		return encoded, true
-	case map[string]any:
-		encoded := make(map[string]any, len(typed))
-		for key, rawValue := range typed {
-			if normalized, ok := normalizeJSONArrayItem(rawValue); ok {
-				encoded[key] = normalized
-			}
-		}
-		return encoded, true
-	default:
-		return nil, false
 	}
 }
 

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
-	"github.com/onlyboxes/onlyboxes/pkg/configsource"
 )
 
 const (
@@ -61,7 +60,7 @@ func NewLeasePolicy(minSec, maxSec, defaultSec, fallbackDefault int) LeasePolicy
 	return LeasePolicy{
 		MinSec:     minSec,
 		MaxSec:     maxSec,
-		DefaultSec: configsource.ClampInt(defaultSec, minSec, maxSec),
+		DefaultSec: max(minSec, min(defaultSec, maxSec)),
 	}
 }
 

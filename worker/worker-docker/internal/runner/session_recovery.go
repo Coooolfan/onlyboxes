@@ -64,6 +64,7 @@ func (m *terminalSessionManager) Recover(
 	}
 
 	discovered, orphanCleaned := m.cleanupOrphanContainers(ctx, expectedNames)
+	m.evictOrphanSessions(expectedNames)
 	workerbase.Infof(
 		"terminal recovery completed: executor_kind=docker discovered=%d candidate=%d recovered=%d missing=%d invalid=%d orphan_cleaned=%d duration_ms=%d recovery_failures=%d",
 		discovered, len(results), recoveredCount, missingCount, invalidCount, orphanCleaned,
@@ -103,17 +104,11 @@ func (m *terminalSessionManager) recoverOneAttempt(
 	leaseExpiresAt time.Time,
 ) (registryv1.TerminalSessionRecoveryResult_Status, bool) {
 	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
-	if existing := m.sessions[sessionID]; existing != nil && !existing.destroying {
-		existing.leaseExpiresAt = leaseExpiresAt
-		m.scheduleSessionLeaseTimerLocked(existing)
-		m.mu.Unlock()
-		return registryv1.TerminalSessionRecoveryResult_RECOVERED, false
-	}
-	m.mu.Unlock()
 
 	inspect := runDockerCommand(ctx,
 		"inspect",
@@ -122,12 +117,14 @@ func (m *terminalSessionManager) recoverOneAttempt(
 	)
 	if inspect.Err != nil || inspect.ExitCode != 0 {
 		if inspect.Err == nil && isNoSuchContainerMessage(inspect.Stderr) {
+			m.evictSessionByID(sessionID)
 			return registryv1.TerminalSessionRecoveryResult_MISSING, false
 		}
 		return registryv1.TerminalSessionRecoveryResult_MISSING, true
 	}
 	parts := strings.SplitN(strings.TrimSpace(inspect.Stdout), "\t", 2)
 	if len(parts) != 2 {
+		m.evictSessionByID(sessionID)
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
 	labels := map[string]string{}
@@ -135,6 +132,7 @@ func (m *terminalSessionManager) recoverOneAttempt(
 		labels[terminalExecSessionLabelKey] != terminalSessionIDHash(sessionID) ||
 		labels[terminalExecSchemaLabelKey] != terminalExecSchemaVersion {
 		m.forceRemoveContainer(containerName)
+		m.evictSessionByID(sessionID)
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
 	matching := runDockerCommand(ctx,
@@ -151,12 +149,14 @@ func (m *terminalSessionManager) recoverOneAttempt(
 		for _, name := range matchingNames {
 			m.forceRemoveContainer(name)
 		}
+		m.evictSessionByID(sessionID)
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
 
 	if key := labels[volumeKeyLabel]; key != "" {
 		helper := labels[volumeLeaseLabel]
 		if helper == "" {
+			m.evictSessionByID(sessionID)
 			return registryv1.TerminalSessionRecoveryResult_INVALID, false
 		}
 		if err := volume.Verify(ctx, helper); err != nil {
@@ -172,6 +172,7 @@ func (m *terminalSessionManager) recoverOneAttempt(
 		}
 	default:
 		m.forceRemoveContainer(containerName)
+		m.evictSessionByID(sessionID)
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
 	containerIP := ""
@@ -197,6 +198,7 @@ func (m *terminalSessionManager) recoverOneAttempt(
 		if existing.containerName != containerName || existing.destroying {
 			return registryv1.TerminalSessionRecoveryResult_INVALID, false
 		}
+		existing.containerIP = containerIP
 		existing.leaseExpiresAt = leaseExpiresAt
 		m.scheduleSessionLeaseTimerLocked(existing)
 		return registryv1.TerminalSessionRecoveryResult_RECOVERED, false
@@ -271,4 +273,41 @@ func (m *terminalSessionManager) cleanupOrphanContainers(ctx context.Context, ex
 		cleaned++
 	}
 	return discovered, cleaned
+}
+
+func (m *terminalSessionManager) evictSessionByID(sessionID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if existing := m.sessions[sessionID]; existing != nil {
+		m.evictSessionLocked(sessionID, existing)
+	}
+}
+
+func (m *terminalSessionManager) evictOrphanSessions(expectedNames map[string]struct{}) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for sessionID, session := range m.sessions {
+		if session == nil {
+			delete(m.sessions, sessionID)
+			continue
+		}
+		if _, expected := expectedNames[session.containerName]; expected {
+			continue
+		}
+		m.evictSessionLocked(sessionID, session)
+	}
+}
+
+func (m *terminalSessionManager) evictSessionLocked(sessionID string, session *terminalSession) {
+	delete(m.sessions, sessionID)
+	m.stopSessionLeaseTimerLocked(session)
+	if session.proxyCancel != nil {
+		session.proxyCancel()
+	}
+	if session.capacityReserved {
+		session.capacityReserved = false
+		if m.activeSessionReservations > 0 {
+			m.activeSessionReservations--
+		}
+	}
 }

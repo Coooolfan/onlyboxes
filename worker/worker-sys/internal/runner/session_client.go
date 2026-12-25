@@ -74,9 +74,8 @@ func newSessionHooks(cfg config.Config) workerbase.SessionHooks {
 	// guard host executions that are still running when a stream drops.
 	slots := newCommandSlots(cfg)
 	return workerbase.SessionHooks{
-		BuildHello:          func() (*registryv1.ConnectHello, error) { return buildHello(cfg) },
-		ActiveSessionCount:  func() int32 { return 1 },
-		ResetDelayOnConnect: true,
+		BuildHello:         func() (*registryv1.ConnectHello, error) { return buildHello(cfg) },
+		ActiveSessionCount: func() int32 { return 1 },
 		LogDispatch: func(commandID, capability string, payload []byte) {
 			workerbase.Infof(
 				"command dispatch received: command_id=%s capability=%s command=%s",

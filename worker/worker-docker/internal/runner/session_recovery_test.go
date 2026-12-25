@@ -231,11 +231,20 @@ func TestTerminalRecoveryIsIdempotentAndCleansOnlyOwnedOrphans(t *testing.T) {
 			t.Fatalf("unexpected recovery result: %#v", results)
 		}
 	}
-	if inspectCalls != 1 || manager.ActiveSessionCount() != 1 {
-		t.Fatalf("recovery was not idempotent: inspect_calls=%d active=%d", inspectCalls, manager.ActiveSessionCount())
+	if inspectCalls != 2 || manager.ActiveSessionCount() != 1 {
+		t.Fatalf("recovery must verify container state without duplicating reservations: inspect_calls=%d active=%d", inspectCalls, manager.ActiveSessionCount())
 	}
 	if !removed[orphan] || removed[name] || removed["foreign-container"] {
 		t.Fatalf("unsafe orphan cleanup: %#v", removed)
+	}
+
+	// Dropping the candidate on a subsequent reconnect must evict both container and in-memory session.
+	manager.Recover(context.Background(), nil)
+	if manager.ActiveSessionCount() != 0 {
+		t.Fatalf("expected orphan eviction to release active session count, got %d", manager.ActiveSessionCount())
+	}
+	if !removed[name] {
+		t.Fatalf("expected dropped session container %s to be removed", name)
 	}
 }
 

@@ -98,11 +98,7 @@ func LoadTerminal(src configsource.Source, d TerminalDefaults) TerminalConfig {
 	if leaseMax < leaseMin {
 		leaseMax = leaseMin
 	}
-	leaseDefault := configsource.ClampInt(
-		src.PositiveInt("WORKER_TERMINAL_LEASE_DEFAULT_SEC", d.LeaseDefaultSec),
-		leaseMin,
-		leaseMax,
-	)
+	leaseDefault := max(leaseMin, min(src.PositiveInt("WORKER_TERMINAL_LEASE_DEFAULT_SEC", d.LeaseDefaultSec), leaseMax))
 	return TerminalConfig{
 		TerminalLeaseMinSec:         leaseMin,
 		TerminalLeaseMaxSec:         leaseMax,

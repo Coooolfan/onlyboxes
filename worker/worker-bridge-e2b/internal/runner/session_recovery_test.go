@@ -192,8 +192,13 @@ func TestE2BTerminalRecoveryIsIdempotent(t *testing.T) {
 			t.Fatalf("unexpected recovery result: %#v", results)
 		}
 	}
-	if listCalls != 1 || connectCalls != 1 || manager.ActiveSessionCount() != 1 {
-		t.Fatalf("recovery was not idempotent: list=%d connect=%d active=%d", listCalls, connectCalls, manager.ActiveSessionCount())
+	if listCalls != 1 || connectCalls != 2 || manager.ActiveSessionCount() != 1 {
+		t.Fatalf("recovery must re-verify remote sandbox without duplicating reservations: list=%d connect=%d active=%d", listCalls, connectCalls, manager.ActiveSessionCount())
+	}
+	// Dropping the candidate on a subsequent reconnect must evict the in-memory session.
+	manager.Recover(context.Background(), nil)
+	if manager.ActiveSessionCount() != 0 {
+		t.Fatalf("expected dropped session to release active reservation, got %d", manager.ActiveSessionCount())
 	}
 }
 
