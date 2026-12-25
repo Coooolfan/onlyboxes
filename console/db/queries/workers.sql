@@ -1,7 +1,6 @@
 -- name: GetWorkerNodeByID :one
 SELECT
     node_id,
-    session_id,
     provisioned,
     owner_id,
     worker_type,
@@ -17,7 +16,6 @@ LIMIT 1;
 -- name: ListWorkerNodesOrdered :many
 SELECT
     node_id,
-    session_id,
     provisioned,
     owner_id,
     worker_type,
@@ -32,7 +30,6 @@ ORDER BY registered_at_unix_ms ASC, node_id ASC;
 -- name: UpsertWorkerNode :exec
 INSERT INTO worker_nodes (
     node_id,
-    session_id,
     provisioned,
     owner_id,
     worker_type,
@@ -41,9 +38,8 @@ INSERT INTO worker_nodes (
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(node_id) DO UPDATE SET
-    session_id = excluded.session_id,
     provisioned = excluded.provisioned,
     owner_id = excluded.owner_id,
     worker_type = excluded.worker_type,
@@ -56,7 +52,6 @@ ON CONFLICT(node_id) DO UPDATE SET
 -- name: InsertProvisionedWorkerNodeIfAbsent :execrows
 INSERT INTO worker_nodes (
     node_id,
-    session_id,
     provisioned,
     owner_id,
     worker_type,
@@ -65,32 +60,17 @@ INSERT INTO worker_nodes (
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, '', 1, ?, ?, ?, '', '', ?, ?)
+) VALUES (?, 1, ?, ?, ?, '', '', ?, ?)
 ON CONFLICT(node_id) DO NOTHING;
 
 -- name: DeleteWorkerNodeByID :execrows
 DELETE FROM worker_nodes
 WHERE node_id = ?;
 
--- name: UpdateWorkerHeartbeatBySession :execrows
+-- name: UpdateWorkerLastSeen :execrows
 UPDATE worker_nodes
 SET last_seen_at_unix_ms = ?
-WHERE node_id = ? AND session_id = ?;
-
--- name: ClearWorkerSessionByNode :execrows
-UPDATE worker_nodes
-SET session_id = ''
 WHERE node_id = ?;
-
--- name: ClearWorkerSessionByNodeAndSession :execrows
-UPDATE worker_nodes
-SET session_id = ''
-WHERE node_id = ? AND session_id = ?;
-
--- name: ClearAllWorkerSessions :execrows
-UPDATE worker_nodes
-SET session_id = ''
-WHERE session_id <> '';
 
 -- name: ListWorkerCapabilitiesAll :many
 SELECT
@@ -150,33 +130,12 @@ INSERT INTO worker_labels (
 ON CONFLICT(node_id, label_key) DO UPDATE SET
     label_value = excluded.label_value;
 
--- name: ListOnlineWorkerNodeIDsByCapability :many
-SELECT wn.node_id
-FROM worker_nodes wn
-JOIN worker_capabilities wc ON wc.node_id = wn.node_id
-WHERE LOWER(wc.capability_name) = ?
-  AND wn.last_seen_at_unix_ms >= ?
-  AND wn.session_id <> ''
-ORDER BY wn.node_id ASC;
-
 -- name: ListWorkerNodeIDsByOwnerAndType :many
 SELECT node_id
 FROM worker_nodes
 WHERE owner_id = ?
   AND worker_type = ?
 ORDER BY node_id ASC;
-
--- name: ListOnlineWorkerNodeIDsByOwnerTypeAndCapability :many
-SELECT wn.node_id
-FROM worker_nodes wn
-JOIN worker_capabilities wc
-  ON wc.node_id = wn.node_id
-WHERE LOWER(wc.capability_name) = ?
-  AND wn.owner_id = ?
-  AND wn.worker_type = ?
-  AND wn.last_seen_at_unix_ms >= ?
-  AND wn.session_id <> ''
-ORDER BY wn.node_id ASC;
 
 -- name: DeleteOfflineRuntimeWorkers :execrows
 DELETE FROM worker_nodes

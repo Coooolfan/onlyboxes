@@ -311,110 +311,185 @@ func (a *MCPAuth) GetTokenValue(c *gin.Context) {
 	})
 }
 
-func (a *MCPAuth) createToken(ctx context.Context, accountID string, name string, tokenInput *string) (trustedTokenRecord, bool, error) {
-	normalizedAccountID := strings.TrimSpace(accountID)
+type accessCredentialSpec struct {
+	kind            string
+	accountID       string
+	name            string
+	secretOverride  *string
+	normalizeSecret func(string) (string, error)
+	idPrefix        string
+	idByteLength    int
+	secretPrefix    string
+	secretByteLen   int
+	errNameRequired error
+	errNameTooLong  error
+	errNameConflict error
+	errValConflict  error
+	errGenFailed    error
+	errIDGenFailed  error
+}
+
+type createdAccessCredential struct {
+	id           string
+	accountID    string
+	name         string
+	nameKey      string
+	secret       string
+	secretHash   string
+	secretMasked string
+	generated    bool
+	createdAt    time.Time
+	updatedAt    time.Time
+}
+
+func createAccessCredential(
+	ctx context.Context,
+	queries *sqlc.Queries,
+	hasher *persistence.Hasher,
+	nowFn func() time.Time,
+	spec accessCredentialSpec,
+) (createdAccessCredential, error) {
+	normalizedAccountID := strings.TrimSpace(spec.accountID)
 	if normalizedAccountID == "" {
-		return trustedTokenRecord{}, false, errors.New("account_id is required")
+		return createdAccessCredential{}, errors.New("account_id is required")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	normalizedName, nameKey, err := normalizeNamedEntity(name, errTrustedTokenNameRequired, errTrustedTokenNameTooLong)
+	normalizedName, nameKey, err := normalizeNamedEntity(spec.name, spec.errNameRequired, spec.errNameTooLong)
 	if err != nil {
-		return trustedTokenRecord{}, false, err
+		return createdAccessCredential{}, err
 	}
 
-	generated := tokenInput == nil
-	tokenValue := ""
-	if tokenInput != nil {
-		tokenValue, err = normalizeTokenValue(*tokenInput)
-		if err != nil {
-			return trustedTokenRecord{}, false, err
+	generated := spec.secretOverride == nil
+	secretValue := ""
+	if !generated {
+		secretValue = *spec.secretOverride
+		if spec.normalizeSecret != nil {
+			secretValue, err = spec.normalizeSecret(secretValue)
+			if err != nil {
+				return createdAccessCredential{}, err
+			}
 		}
 	}
 
 	for i := 0; i < 8; i++ {
 		if generated {
-			generatedToken, genErr := generatePrefixedHex(generatedTokenPrefix, generatedTokenByteLength)
+			generatedSecret, genErr := generatePrefixedHex(spec.secretPrefix, spec.secretByteLen)
 			if genErr != nil {
-				return trustedTokenRecord{}, false, errTrustedTokenGenerateFailed
+				return createdAccessCredential{}, spec.errGenFailed
 			}
-			tokenValue = generatedToken
+			secretValue = generatedSecret
 		}
 
-		tokenID, idErr := generatePrefixedHex(tokenIDPrefix, tokenIDByteLength)
+		credentialID, idErr := generatePrefixedHex(spec.idPrefix, spec.idByteLength)
 		if idErr != nil {
-			return trustedTokenRecord{}, false, errTrustedTokenIDGenerateFailed
+			return createdAccessCredential{}, spec.errIDGenFailed
 		}
 		now := time.Now()
-		if a.nowFn != nil {
-			now = a.nowFn()
+		if nowFn != nil {
+			now = nowFn()
 		}
 
-		tokenHash := a.hasher.Hash(tokenValue)
-		record := trustedTokenRecord{
-			ID:          tokenID,
-			AccountID:   normalizedAccountID,
-			Name:        normalizedName,
-			NameKey:     nameKey,
-			Token:       tokenValue,
-			TokenHash:   tokenHash,
-			TokenMasked: maskToken(tokenValue),
-			Generated:   generated,
-			CreatedAt:   now,
-			UpdatedAt:   now,
+		secretHash := hasher.Hash(secretValue)
+		record := createdAccessCredential{
+			id:           credentialID,
+			accountID:    normalizedAccountID,
+			name:         normalizedName,
+			nameKey:      nameKey,
+			secret:       secretValue,
+			secretHash:   secretHash,
+			secretMasked: maskToken(secretValue),
+			generated:    generated,
+			createdAt:    now,
+			updatedAt:    now,
 		}
 
-		err = a.queries.InsertAccessCredential(ctx, sqlc.InsertAccessCredentialParams{
-			CredentialID:    record.ID,
-			Kind:            credentialKindMCPToken,
-			AccountID:       record.AccountID,
-			Name:            record.Name,
-			NameKey:         record.NameKey,
-			SecretHash:      record.TokenHash,
-			SecretMasked:    record.TokenMasked,
-			Generated:       boolToInt64(record.Generated),
-			CreatedAtUnixMs: record.CreatedAt.UnixMilli(),
-			UpdatedAtUnixMs: record.UpdatedAt.UnixMilli(),
+		err = queries.InsertAccessCredential(ctx, sqlc.InsertAccessCredentialParams{
+			CredentialID:    record.id,
+			Kind:            spec.kind,
+			AccountID:       record.accountID,
+			Name:            record.name,
+			NameKey:         record.nameKey,
+			SecretHash:      record.secretHash,
+			SecretMasked:    record.secretMasked,
+			Generated:       boolToInt64(record.generated),
+			CreatedAtUnixMs: record.createdAt.UnixMilli(),
+			UpdatedAtUnixMs: record.updatedAt.UnixMilli(),
 		})
 		if err == nil {
-			return record, generated, nil
+			return record, nil
 		}
 
 		if isSQLiteConstraintError(err) {
 			conflict, classifyErr := classifyAccessCredentialInsertConflict(
 				ctx,
-				a.queries,
-				credentialKindMCPToken,
-				record.AccountID,
-				record.NameKey,
-				record.TokenHash,
-				record.ID,
+				queries,
+				spec.kind,
+				record.accountID,
+				record.nameKey,
+				record.secretHash,
+				record.id,
 			)
 			if classifyErr != nil {
-				return trustedTokenRecord{}, false, classifyErr
+				return createdAccessCredential{}, classifyErr
 			}
 			switch conflict {
 			case accessCredentialInsertConflictName:
-				return trustedTokenRecord{}, false, errTrustedTokenNameConflict
+				return createdAccessCredential{}, spec.errNameConflict
 			case accessCredentialInsertConflictSecretHash:
 				if generated {
 					continue
 				}
-				return trustedTokenRecord{}, false, errTrustedTokenValueConflict
+				return createdAccessCredential{}, spec.errValConflict
 			case accessCredentialInsertConflictID:
 				continue
 			default:
-				return trustedTokenRecord{}, false, err
+				return createdAccessCredential{}, err
 			}
 		}
-		return trustedTokenRecord{}, false, err
+		return createdAccessCredential{}, err
 	}
 
 	if generated {
-		return trustedTokenRecord{}, false, errTrustedTokenGenerateFailed
+		return createdAccessCredential{}, spec.errGenFailed
 	}
-	return trustedTokenRecord{}, false, errTrustedTokenValueConflict
+	return createdAccessCredential{}, spec.errValConflict
+}
+
+func (a *MCPAuth) createToken(ctx context.Context, accountID string, name string, tokenInput *string) (trustedTokenRecord, bool, error) {
+	created, err := createAccessCredential(ctx, a.queries, a.hasher, a.nowFn, accessCredentialSpec{
+		kind:            credentialKindMCPToken,
+		accountID:       accountID,
+		name:            name,
+		secretOverride:  tokenInput,
+		normalizeSecret: normalizeTokenValue,
+		idPrefix:        tokenIDPrefix,
+		idByteLength:    tokenIDByteLength,
+		secretPrefix:    generatedTokenPrefix,
+		secretByteLen:   generatedTokenByteLength,
+		errNameRequired: errTrustedTokenNameRequired,
+		errNameTooLong:  errTrustedTokenNameTooLong,
+		errNameConflict: errTrustedTokenNameConflict,
+		errValConflict:  errTrustedTokenValueConflict,
+		errGenFailed:    errTrustedTokenGenerateFailed,
+		errIDGenFailed:  errTrustedTokenIDGenerateFailed,
+	})
+	if err != nil {
+		return trustedTokenRecord{}, false, err
+	}
+	return trustedTokenRecord{
+		ID:          created.id,
+		AccountID:   created.accountID,
+		Name:        created.name,
+		NameKey:     created.nameKey,
+		Token:       created.secret,
+		TokenHash:   created.secretHash,
+		TokenMasked: created.secretMasked,
+		Generated:   created.generated,
+		CreatedAt:   created.createdAt,
+		UpdatedAt:   created.updatedAt,
+	}, created.generated, nil
 }
 
 func lookupAccessCredentialByHash(

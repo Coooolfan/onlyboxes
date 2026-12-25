@@ -2,6 +2,7 @@ package registry
 
 import (
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
@@ -9,9 +10,10 @@ import (
 )
 
 var ErrNodeNotFound = errors.New("worker node not found")
-var ErrSessionMismatch = errors.New("worker session mismatch")
 var ErrWorkerCredentialMissing = errors.New("worker credential missing")
 var ErrPersistenceDBRequired = errors.New("registry store requires non-nil persistence db")
+
+const DefaultCapabilityMaxInflight int32 = 4
 
 type WorkerStatus string
 
@@ -33,7 +35,6 @@ type CapabilityDeclaration struct {
 
 type Worker struct {
 	NodeID       string
-	SessionID    string
 	Provisioned  bool
 	OwnerID      string
 	WorkerType   string
@@ -65,8 +66,10 @@ type ProvisionedWorker struct {
 }
 
 type Store struct {
-	db      *persistence.DB
-	queries *sqlc.Queries
+	db            *persistence.DB
+	queries       *sqlc.Queries
+	onlineMu      sync.RWMutex
+	onlineNodesFn func(time.Time) map[string]struct{}
 }
 
 func NewStoreWithPersistence(db *persistence.DB) (*Store, error) {
@@ -74,6 +77,28 @@ func NewStoreWithPersistence(db *persistence.DB) (*Store, error) {
 		return nil, ErrPersistenceDBRequired
 	}
 	return &Store{db: db, queries: db.Queries}, nil
+}
+
+func (s *Store) SetOnlineNodesProvider(fn func(time.Time) map[string]struct{}) {
+	if s == nil {
+		return
+	}
+	s.onlineMu.Lock()
+	defer s.onlineMu.Unlock()
+	s.onlineNodesFn = fn
+}
+
+func (s *Store) onlineNodesSnapshot(now time.Time) (map[string]struct{}, bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.onlineMu.RLock()
+	fn := s.onlineNodesFn
+	s.onlineMu.RUnlock()
+	if fn == nil {
+		return nil, false
+	}
+	return fn(now), true
 }
 
 func (s *Store) Persistence() *persistence.DB {

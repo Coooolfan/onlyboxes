@@ -22,22 +22,25 @@ func (s *RegistryService) SetHasher(hasher *persistence.Hasher) {
 	if s == nil {
 		return
 	}
-	s.credentialsMu.Lock()
-	defer s.credentialsMu.Unlock()
+	s.hasherMu.Lock()
+	defer s.hasherMu.Unlock()
 	s.hasher = hasher
-	if hasher != nil {
-		s.credentialHashAlgo = persistence.HashAlgorithmHMACSHA256
-	} else {
-		s.credentialHashAlgo = "legacy-plain"
-	}
 }
 
-func (s *RegistryService) GetWorkerSecret(nodeID string) (string, bool) {
-	secret, ok := s.getCredential(nodeID)
-	if !ok || strings.TrimSpace(secret) == "" {
-		return "", false
+func (s *RegistryService) credentialHasher() *persistence.Hasher {
+	if s == nil {
+		return nil
 	}
-	return secret, true
+	s.hasherMu.RLock()
+	hasher := s.hasher
+	s.hasherMu.RUnlock()
+	if hasher != nil {
+		return hasher
+	}
+	if s.store != nil && s.store.Persistence() != nil {
+		return s.store.Persistence().Hasher
+	}
+	return nil
 }
 
 func (s *RegistryService) CreateProvisionedWorkerForOwner(
@@ -50,19 +53,23 @@ func (s *RegistryService) CreateProvisionedWorkerForOwner(
 	if normalizedOwnerID == "" {
 		return "", "", errors.New("owner_id is required")
 	}
-	normalizedWorkerType := normalizeProvisioningWorkerType(workerType)
+	normalizedWorkerType := registry.NormalizeWorkerType(workerType)
 	if normalizedWorkerType == "" {
 		return "", "", ErrInvalidWorkerType
 	}
+	hasher := s.credentialHasher()
+	if hasher == nil {
+		return "", "", errors.New("credential hasher is required")
+	}
+
 	for attempt := 0; attempt < maxProvisioningCreateAttempts; attempt++ {
 		workerID, err := uuidv4.New()
 		if err != nil {
 			return "", "", fmt.Errorf("generate worker_id: %w", err)
 		}
-		workerSecret, err := generateSecretHex(32)
-		if err != nil {
-			return "", "", fmt.Errorf("generate worker_secret: %w", err)
-		}
+		rawSecret := make([]byte, 32)
+		_, _ = rand.Read(rawSecret)
+		workerSecret := hex.EncodeToString(rawSecret)
 
 		inserted, err := s.store.SeedProvisionedWorker(registry.ProvisionedWorker{
 			NodeID:     workerID,
@@ -75,21 +82,9 @@ func (s *RegistryService) CreateProvisionedWorkerForOwner(
 		if !inserted {
 			continue
 		}
-		credentialValue := workerSecret
-		hasher, hashAlgo := func() (*persistence.Hasher, string) {
-			s.credentialsMu.RLock()
-			defer s.credentialsMu.RUnlock()
-			hashAlgo := "legacy-plain"
-			if strings.TrimSpace(s.credentialHashAlgo) != "" {
-				hashAlgo = s.credentialHashAlgo
-			}
-			return s.hasher, hashAlgo
-		}()
-		if hasher != nil {
-			credentialValue = hasher.Hash(workerSecret)
-		}
 
-		if !s.store.PutCredentialHashIfAbsent(workerID, credentialValue, hashAlgo, now) {
+		credentialHash := hasher.Hash(workerSecret)
+		if !s.store.PutCredentialHashIfAbsent(workerID, credentialHash, persistence.HashAlgorithmHMACSHA256, now) {
 			s.store.Delete(workerID)
 			continue
 		}
@@ -97,17 +92,6 @@ func (s *RegistryService) CreateProvisionedWorkerForOwner(
 		return workerID, workerSecret, nil
 	}
 	return "", "", errors.New("failed to allocate unique worker_id")
-}
-
-func normalizeProvisioningWorkerType(workerType string) string {
-	switch strings.TrimSpace(strings.ToLower(workerType)) {
-	case registry.WorkerTypeNormal:
-		return registry.WorkerTypeNormal
-	case registry.WorkerTypeSys:
-		return registry.WorkerTypeSys
-	default:
-		return ""
-	}
 }
 
 func (s *RegistryService) DeleteProvisionedWorker(nodeID string) (bool, error) {
@@ -119,10 +103,9 @@ func (s *RegistryService) DeleteProvisionedWorker(nodeID string) (bool, error) {
 		return false, err
 	}
 
-	deletedCredentialInMemory := s.deleteCredential(trimmedNodeID)
 	deletedCredentialInDB := s.store.DeleteCredential(trimmedNodeID)
 	deletedNode := s.store.Delete(trimmedNodeID)
-	if !deletedCredentialInMemory && !deletedCredentialInDB && !deletedNode {
+	if !deletedCredentialInDB && !deletedNode {
 		return false, nil
 	}
 
@@ -130,10 +113,10 @@ func (s *RegistryService) DeleteProvisionedWorker(nodeID string) (bool, error) {
 	return true, nil
 }
 
-// EvictAccountRuntime cancels inflight tasks and drops in-memory terminal
-// routes owned by a deleted account or bound to cascade-deleted workers, and
-// disconnects any active worker sessions whose backing row was removed by
-// foreign-key cascade.
+// EvictAccountRuntime cancels inflight tasks and provisional terminal route
+// reservations owned by a deleted account, and disconnects any active worker
+// sessions whose backing row was removed by foreign-key cascade. Confirmed
+// routes in SQLite are removed atomically by ON DELETE CASCADE.
 func (s *RegistryService) EvictAccountRuntime(accountID string) {
 	if s == nil {
 		return
@@ -147,14 +130,15 @@ func (s *RegistryService) EvictAccountRuntime(accountID string) {
 
 	candidateNodes := make(map[string]struct{})
 	s.terminalRoutesMu.Lock()
-	for scopedSessionID, route := range s.terminalSessionToNode {
+	for scopedSessionID, reservation := range s.terminalRouteReservations {
 		ownerID, _, ok := parseScopedTerminalSessionID(scopedSessionID)
 		if ok && ownerID == normalizedAccountID {
-			s.deleteTerminalSessionRouteLocked(scopedSessionID, route)
+			delete(s.terminalRouteReservations, scopedSessionID)
+			continue
 		}
-	}
-	for nodeID := range s.terminalNodeToSessionIDIndex {
-		candidateNodes[nodeID] = struct{}{}
+		if reservation.NodeID != "" {
+			candidateNodes[reservation.NodeID] = struct{}{}
+		}
 	}
 	s.terminalRoutesMu.Unlock()
 
@@ -185,61 +169,18 @@ func (s *RegistryService) EvictAccountRuntime(accountID string) {
 		}
 	}
 
-	if len(orphanedNodes) > 0 {
-		s.terminalRoutesMu.Lock()
-		for _, nodeID := range orphanedNodes {
-			for sessionID := range s.terminalNodeToSessionIDIndex[nodeID] {
-				if route, ok := s.terminalSessionToNode[sessionID]; ok && route.NodeID == nodeID {
-					s.deleteTerminalSessionRouteLocked(sessionID, route)
-				}
-			}
-		}
-		s.terminalRoutesMu.Unlock()
-	}
-
 	for _, nodeID := range orphanedNodes {
-		s.deleteCredential(nodeID)
+		s.clearTerminalRouteReservationsByNode(nodeID)
 		s.disconnectWorker(nodeID, "owner account deleted")
 	}
 }
 
-func (s *RegistryService) lookupCredential(nodeID string) (string, bool, bool) {
+func (s *RegistryService) lookupCredentialHash(nodeID string) (string, bool) {
 	trimmedNodeID := strings.TrimSpace(nodeID)
-	if trimmedNodeID == "" {
-		return "", false, false
+	if trimmedNodeID == "" || s == nil || s.store == nil {
+		return "", false
 	}
-
-	if s.store != nil {
-		if hash, exists := s.store.GetCredentialHash(trimmedNodeID); exists {
-			return hash, true, true
-		}
-	}
-
-	s.credentialsMu.RLock()
-	defer s.credentialsMu.RUnlock()
-	secret, ok := s.credentials[trimmedNodeID]
-	return secret, false, ok
-}
-
-func (s *RegistryService) getCredential(nodeID string) (string, bool) {
-	secret, _, ok := s.lookupCredential(nodeID)
-	return secret, ok
-}
-
-func (s *RegistryService) deleteCredential(nodeID string) bool {
-	trimmedNodeID := strings.TrimSpace(nodeID)
-	if trimmedNodeID == "" {
-		return false
-	}
-
-	s.credentialsMu.Lock()
-	defer s.credentialsMu.Unlock()
-
-	if _, exists := s.credentials[trimmedNodeID]; !exists {
-		return false
-	}
-	delete(s.credentials, trimmedNodeID)
-	return true
+	return s.store.GetCredentialHash(trimmedNodeID)
 }
 
 func (s *RegistryService) disconnectWorker(nodeID string, reason string) {
@@ -247,34 +188,19 @@ func (s *RegistryService) disconnectWorker(nodeID string, reason string) {
 	if trimmedNodeID == "" {
 		return
 	}
-
-	session := func() *activeSession {
-		s.sessionsMu.Lock()
-		defer s.sessionsMu.Unlock()
-		session := s.sessions[trimmedNodeID]
-		if session != nil {
-			delete(s.sessions, trimmedNodeID)
-		}
-		return session
-	}()
-	if s.store != nil {
-		if err := s.store.ClearSessionByNode(trimmedNodeID); err != nil {
-			slog.Error("failed to clear worker session by node", "node_id", trimmedNodeID, "error", err)
-		}
+	message := strings.TrimSpace(reason)
+	if message == "" {
+		message = defaultCloseMessage
 	}
+
+	s.sessionsMu.Lock()
+	session := s.sessions[trimmedNodeID]
+	if session != nil {
+		delete(s.sessions, trimmedNodeID)
+	}
+	s.sessionsMu.Unlock()
 
 	if session != nil {
-		session.close(status.Error(codes.PermissionDenied, reason))
+		session.close(status.Error(codes.PermissionDenied, message))
 	}
-}
-
-func generateSecretHex(length int) (string, error) {
-	if length <= 0 {
-		return "", errors.New("length must be positive")
-	}
-	raw := make([]byte, length)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(raw), nil
 }

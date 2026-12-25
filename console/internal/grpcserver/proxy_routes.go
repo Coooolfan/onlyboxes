@@ -264,8 +264,11 @@ func (s *RegistryService) proxyTerminalSessionWorker(scopedSessionID string, now
 	}
 	s.maybePruneTerminalSessionRoutes(now)
 
-	route, ok := s.terminalSessionRouteSnapshot(scopedSessionID, now)
-	if !ok || route.ReservationID != 0 || route.RecoveryState != terminalSessionRecoveryReady || strings.TrimSpace(route.NodeID) == "" {
+	route, found, err := s.loadActiveConfirmedRoute(scopedSessionID, routeNowUnixMs(now))
+	if err != nil || !found || strings.TrimSpace(route.NodeID) == "" {
+		return "", false
+	}
+	if s.terminalSessionRecoveryStateForNode(route.NodeID) != terminalSessionRecoveryReady {
 		return "", false
 	}
 	return route.NodeID, true

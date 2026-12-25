@@ -177,7 +177,7 @@ func seedWorkerForSandboxMetadata(t *testing.T, store *registry.Store, nodeID st
 		registrytest.SeedAccount(t, store, ownerID)
 	}
 	if ownerID != "" || workerType != "" {
-		store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
+		registrytest.SeedProvisionedWorkers(t, store, []registry.ProvisionedWorker{
 			{NodeID: nodeID, OwnerID: ownerID, WorkerType: workerType},
 		}, now, 15*time.Second)
 	}
@@ -196,7 +196,7 @@ func seedWorkerForSandboxMetadata(t *testing.T, store *registry.Store, nodeID st
 		ExecutorKind: "test",
 		Capabilities: protoCapabilities,
 		Version:      "test",
-	}, "session-"+nodeID, now); err != nil {
+	}, now); err != nil {
 		t.Fatalf("seed worker %s: %v", nodeID, err)
 	}
 }

@@ -29,7 +29,7 @@ func addTerminalCapacityTestWorker(
 		},
 		TerminalSessionCapacity: capacity,
 	}
-	if err := svc.store.Upsert(hello, "worker-session-"+nodeID, now); err != nil {
+	if err := svc.store.Upsert(hello, now); err != nil {
 		t.Fatalf("upsert worker %s: %v", nodeID, err)
 	}
 	session := newActiveSessionAt(nodeID, "worker-session-"+nodeID, hello, now)
@@ -73,7 +73,7 @@ func TestPickSessionForCapabilityUsesTerminalCapacityGroups(t *testing.T) {
 	now := time.Unix(1_700_100_000, 0)
 
 	t.Run("known available skips reported full", func(t *testing.T) {
-		svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+		svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 		svc.nowFn = func() time.Time { return now }
 		full := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(1, 1))
 		available := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 1))
@@ -91,7 +91,7 @@ func TestPickSessionForCapabilityUsesTerminalCapacityGroups(t *testing.T) {
 	})
 
 	t.Run("known available precedes legacy unknown despite inflight", func(t *testing.T) {
-		svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+		svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 		svc.nowFn = func() time.Time { return now }
 		unknown := addTerminalCapacityTestWorker(t, svc, "node-a", now, nil)
 		available := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
@@ -113,7 +113,7 @@ func TestPickSessionForCapabilityUsesTerminalCapacityGroups(t *testing.T) {
 	})
 
 	t.Run("unknown intent preserves inflight selection", func(t *testing.T) {
-		svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+		svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 		svc.nowFn = func() time.Time { return now }
 		full := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(1, 1))
 		available := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
@@ -133,7 +133,7 @@ func TestPickSessionForCapabilityUsesTerminalCapacityGroups(t *testing.T) {
 	})
 
 	t.Run("reported full remains last resort", func(t *testing.T) {
-		svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+		svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 		svc.nowFn = func() time.Time { return now }
 		addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(1, 1))
 		addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(3, 3))
@@ -148,7 +148,7 @@ func TestPickSessionForCapabilityUsesTerminalCapacityGroups(t *testing.T) {
 	})
 
 	t.Run("explicit unlimited is known available", func(t *testing.T) {
-		svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+		svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 		svc.nowFn = func() time.Time { return now }
 		unlimited := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(0, 99))
 		addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(1, 1))
@@ -168,16 +168,17 @@ func TestPickSessionForCapabilityUsesTerminalCapacityGroups(t *testing.T) {
 
 func TestExistingTerminalRouteIgnoresActiveSessionCapacity(t *testing.T) {
 	now := time.Unix(1_700_100_100, 0)
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	full := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(1, 1))
 	addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
-	svc.bindTerminalSessionRoute("session-existing", full.nodeID, now)
+	scopedExisting := scopeTerminalSessionID("owner-a", "session-existing")
+	svc.bindTerminalSessionRoute(scopedExisting, full.nodeID, now)
 
 	picked, reservationID, err := svc.pickSessionForDispatch(
 		taskCapabilityTerminalExec,
 		"owner-a",
-		"session-existing",
+		scopedExisting,
 		sessionPickOptions{terminalSessionIntent: terminalSessionIntentKnownNew},
 	)
 	if err != nil {
@@ -191,7 +192,7 @@ func TestExistingTerminalRouteIgnoresActiveSessionCapacity(t *testing.T) {
 
 func TestTerminalCapacityDoesNotAffectOtherCapabilities(t *testing.T) {
 	now := time.Unix(1_700_100_200, 0)
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	full := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(1, 1))
 	available := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
@@ -216,7 +217,7 @@ func TestDispatchCommandRetriesTerminalCapacityOnAnotherWorker(t *testing.T) {
 	now := time.Unix(1_700_100_300, 0)
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "owner-a")
-	svc := NewRegistryService(store, nil, 5, 15)
+	svc := NewRegistryService(store, 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(2, 0))
 	workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
@@ -287,11 +288,9 @@ func TestDispatchCommandRetriesTerminalCapacityOnAnotherWorker(t *testing.T) {
 		t.Fatalf("unexpected dispatched command IDs: %#v", gotDispatched)
 	}
 
-	svc.terminalRoutesMu.RLock()
-	route := svc.terminalSessionToNode["obx:owner-a:session-retry"]
-	svc.terminalRoutesMu.RUnlock()
-	if route.NodeID != workerB.nodeID || route.ReservationID != 0 || route.ProvisionalUses != 0 {
-		t.Fatalf("retry did not confirm route on worker B: %#v", route)
+	route, ok := svc.terminalSessionRouteSnapshot("obx:owner-a:session-retry", now)
+	if !ok || route.NodeID != workerB.nodeID || route.ReservationID != 0 {
+		t.Fatalf("retry did not confirm route on worker B: %#v ok=%v", route, ok)
 	}
 }
 
@@ -299,7 +298,8 @@ func TestSubmitTaskSkipsReportedFullConnectedWorker(t *testing.T) {
 	now := time.Unix(1_700_100_325, 0)
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "owner-a")
-	svc := NewRegistryService(
+	svc := newTestRegistryServiceWithCredentials(
+		t,
 		store,
 		map[string]string{"node-a": "secret-a", "node-b": "secret-b"},
 		5,
@@ -405,7 +405,8 @@ func TestSubmitTaskRetriesCapacityAcrossConnectedWorkers(t *testing.T) {
 	now := time.Unix(1_700_100_350, 0)
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "owner-a")
-	svc := NewRegistryService(
+	svc := newTestRegistryServiceWithCredentials(
+		t,
 		store,
 		map[string]string{"node-a": "secret-a", "node-b": "secret-b"},
 		5,
@@ -571,11 +572,9 @@ func TestSubmitTaskRetriesCapacityAcrossConnectedWorkers(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	svc.terminalRoutesMu.RLock()
-	route := svc.terminalSessionToNode["obx:owner-a:external-session"]
-	svc.terminalRoutesMu.RUnlock()
-	if route.NodeID != "node-b" || route.ReservationID != 0 {
-		t.Fatalf("task retry route was not confirmed on worker B: %#v", route)
+	route, ok := svc.terminalSessionRouteSnapshot("obx:owner-a:external-session", now)
+	if !ok || route.NodeID != "node-b" || route.ReservationID != 0 {
+		t.Fatalf("task retry route was not confirmed on worker B: %#v ok=%v", route, ok)
 	}
 }
 
@@ -586,7 +585,7 @@ func TestTerminalCapacityRetryWorksForAllTaskModes(t *testing.T) {
 			now := time.Unix(1_700_100_360, 0)
 			store := registrytest.NewStore(t)
 			registrytest.SeedAccount(t, store, "owner-a")
-			svc := NewRegistryService(store, nil, 5, 15)
+			svc := NewRegistryService(store, 5, 15)
 			svc.nowFn = func() time.Time { return now }
 			svc.newTaskIDFn = func() (string, error) { return "task-mode-" + string(mode), nil }
 			svc.newTerminalSessionIDFn = func() (string, error) { return "session-mode-" + string(mode), nil }
@@ -664,7 +663,7 @@ func TestDispatchCommandDoesNotRetryNonCapacityOrAmbiguousFailures(t *testing.T)
 	now := time.Unix(1_700_100_375, 0)
 
 	t.Run("session busy", func(t *testing.T) {
-		svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+		svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 		svc.nowFn = func() time.Time { return now }
 		workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(2, 0))
 		workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
@@ -699,7 +698,7 @@ func TestDispatchCommandDoesNotRetryNonCapacityOrAmbiguousFailures(t *testing.T)
 	})
 
 	t.Run("worker stream closes after enqueue", func(t *testing.T) {
-		svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+		svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 		svc.nowFn = func() time.Time { return now }
 		workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(2, 0))
 		workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
@@ -731,7 +730,7 @@ func TestConcurrentProvisionalCapacityOnlyLastRollbackRetries(t *testing.T) {
 	now := time.Unix(1_700_100_390, 0)
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "owner-a")
-	svc := NewRegistryService(store, nil, 5, 15)
+	svc := NewRegistryService(store, 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(2, 0))
 	workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
@@ -794,17 +793,15 @@ func TestConcurrentProvisionalCapacityOnlyLastRollbackRetries(t *testing.T) {
 		t.Fatalf("last provisional user did not retry successfully: outcome=%v err=%v", second.outcome.err, second.err)
 	}
 
-	svc.terminalRoutesMu.RLock()
-	route := svc.terminalSessionToNode["obx:owner-a:session-shared-retry"]
-	svc.terminalRoutesMu.RUnlock()
-	if route.NodeID != workerB.nodeID || route.ReservationID != 0 || route.ProvisionalUses != 0 {
-		t.Fatalf("shared retry did not confirm worker B route: %#v", route)
+	route, ok := svc.terminalSessionRouteSnapshot("obx:owner-a:session-shared-retry", now)
+	if !ok || route.NodeID != workerB.nodeID || route.ReservationID != 0 {
+		t.Fatalf("shared retry did not confirm worker B route: %#v ok=%v", route, ok)
 	}
 }
 
 func TestDispatchCommandPreservesCapacityErrorAfterAllWorkersReject(t *testing.T) {
 	now := time.Unix(1_700_100_400, 0)
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(1, 1))
 	workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(1, 1))
@@ -847,7 +844,7 @@ func TestDispatchCommandPreservesCapacityErrorAfterAllWorkersReject(t *testing.T
 
 func TestDispatchCommandPreservesSessionCapacityWhenRemainingWorkerInflightIsFull(t *testing.T) {
 	now := time.Unix(1_700_100_450, 0)
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(2, 0))
 	workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
@@ -890,7 +887,7 @@ func TestDispatchCommandPreservesSessionCapacityWhenRemainingWorkerInflightIsFul
 
 func TestDispatchCommandCancellationAfterEnqueueDoesNotTryAnotherWorker(t *testing.T) {
 	now := time.Unix(1_700_100_475, 0)
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(2, 0))
 	workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
@@ -925,13 +922,14 @@ func TestDispatchCommandCancellationAfterEnqueueDoesNotTryAnotherWorker(t *testi
 
 func TestDispatchCommandDoesNotRetryCapacityForConfirmedRoute(t *testing.T) {
 	now := time.Unix(1_700_100_500, 0)
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(1, 1))
 	workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
-	svc.bindTerminalSessionRoute("session-pinned", workerA.nodeID, now)
+	scopedPinned := scopeTerminalSessionID("owner-a", "session-pinned")
+	svc.bindTerminalSessionRoute(scopedPinned, workerA.nodeID, now)
 
-	payload := []byte(`{"command":"pwd","session_id":"session-pinned","create_if_missing":true}`)
+	payload := []byte(`{"command":"pwd","session_id":"` + scopedPinned + `","create_if_missing":true}`)
 	type result struct {
 		outcome commandOutcome
 		err     error
@@ -959,14 +957,14 @@ func TestDispatchCommandDoesNotRetryCapacityForConfirmedRoute(t *testing.T) {
 		t.Fatalf("expected pinned capacity error, outcome=%v err=%v", resultValue.outcome.err, resultValue.err)
 	}
 	assertNoCommandDispatch(t, workerB)
-	if nodeID, ok := svc.touchTerminalSessionRoute("session-pinned", now.Add(time.Second)); !ok || nodeID != workerA.nodeID {
+	if nodeID, ok := svc.touchTerminalSessionRoute(scopedPinned, now.Add(time.Second)); !ok || nodeID != workerA.nodeID {
 		t.Fatalf("confirmed route changed after capacity error: node=%q ok=%t", nodeID, ok)
 	}
 }
 
 func TestDispatchCommandStopsRetryWhenTaskPersistenceCallbackFails(t *testing.T) {
 	now := time.Unix(1_700_100_600, 0)
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(2, 0))
 	workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
@@ -992,7 +990,7 @@ func TestDispatchCommandStopsRetryWhenTaskPersistenceCallbackFails(t *testing.T)
 
 func TestPickSessionForDispatchStopsWhenRouteReturnsToAttemptedNode(t *testing.T) {
 	now := time.Unix(1_700_100_700, 0)
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(1, 1))
 	addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
@@ -1007,9 +1005,9 @@ func TestPickSessionForDispatchStopsWhenRouteReturnsToAttemptedNode(t *testing.T
 	}
 
 	svc.terminalRoutesMu.RLock()
-	route := svc.terminalSessionToNode["session-race"]
+	res := svc.terminalRouteReservations["session-race"]
 	svc.terminalRoutesMu.RUnlock()
-	if route.NodeID != "node-a" || route.ReservationID != reservationID || route.ProvisionalUses != 1 {
-		t.Fatalf("retry route conflict changed the newer route: %#v", route)
+	if res.NodeID != "node-a" || res.ReservationID != reservationID || res.ProvisionalUses != 1 {
+		t.Fatalf("retry route conflict changed the newer reservation: %#v", res)
 	}
 }

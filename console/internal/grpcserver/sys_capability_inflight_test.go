@@ -26,7 +26,7 @@ func TestResolveHelloByWorkerTypeKeepsSysDeclaredMaxInflight(t *testing.T) {
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "owner-a")
 	now := time.Unix(1_700_000_100, 0)
-	seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
+	seeded := registrytest.SeedProvisionedWorkers(t, store, []registry.ProvisionedWorker{
 		{
 			NodeID:     "node-sys",
 			OwnerID:    "owner-a",
@@ -37,7 +37,7 @@ func TestResolveHelloByWorkerTypeKeepsSysDeclaredMaxInflight(t *testing.T) {
 		t.Fatalf("expected one seeded worker, got %d", seeded)
 	}
 
-	svc := NewRegistryService(store, map[string]string{"node-sys": "secret-sys"}, 5, 15)
+	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-sys": "secret-sys"}, 5, 15)
 
 	resolved, err := svc.resolveHelloByWorkerType(&registryv1.ConnectHello{
 		NodeId: "node-sys",
@@ -66,7 +66,7 @@ func TestResolveHelloByWorkerTypeDefaultsSysMaxInflight(t *testing.T) {
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "owner-a")
 	now := time.Unix(1_700_000_110, 0)
-	store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
+	registrytest.SeedProvisionedWorkers(t, store, []registry.ProvisionedWorker{
 		{
 			NodeID:     "node-sys",
 			OwnerID:    "owner-a",
@@ -74,7 +74,7 @@ func TestResolveHelloByWorkerTypeDefaultsSysMaxInflight(t *testing.T) {
 		},
 	}, now, 15*time.Second)
 
-	svc := NewRegistryService(store, map[string]string{"node-sys": "secret-sys"}, 5, 15)
+	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-sys": "secret-sys"}, 5, 15)
 
 	resolved, err := svc.resolveHelloByWorkerType(&registryv1.ConnectHello{
 		NodeId: "node-sys",

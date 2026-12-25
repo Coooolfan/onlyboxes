@@ -196,101 +196,38 @@ func (a *APIKeyAuth) lookupAPIKey(ctx context.Context, token string) (sqlc.Acces
 }
 
 func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name string, keyOverride string) (apiKeyRecord, error) {
-	normalizedAccountID := strings.TrimSpace(accountID)
-	if normalizedAccountID == "" {
-		return apiKeyRecord{}, errors.New("account_id is required")
+	var secretOverride *string
+	if keyOverride != "" {
+		secretOverride = &keyOverride
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	normalizedName, nameKey, err := normalizeNamedEntity(name, errAPIKeyNameRequired, errAPIKeyNameTooLong)
+	created, err := createAccessCredential(ctx, a.queries, a.hasher, a.nowFn, accessCredentialSpec{
+		kind:            credentialKindAPIKey,
+		accountID:       accountID,
+		name:            name,
+		secretOverride:  secretOverride,
+		idPrefix:        apiKeyIDPrefix,
+		idByteLength:    apiKeyIDByteLength,
+		secretPrefix:    apiKeyPrefix,
+		secretByteLen:   apiKeyByteLength,
+		errNameRequired: errAPIKeyNameRequired,
+		errNameTooLong:  errAPIKeyNameTooLong,
+		errNameConflict: errAPIKeyNameConflict,
+		errValConflict:  errAPIKeyValueConflict,
+		errGenFailed:    errAPIKeyGenerateFailed,
+		errIDGenFailed:  errAPIKeyIDGenerateFailed,
+	})
 	if err != nil {
 		return apiKeyRecord{}, err
 	}
-
-	generated := keyOverride == ""
-	for i := 0; i < 8; i++ {
-		var keyValue string
-		if !generated {
-			keyValue = keyOverride
-		} else {
-			var genErr error
-			keyValue, genErr = generatePrefixedHex(apiKeyPrefix, apiKeyByteLength)
-			if genErr != nil {
-				return apiKeyRecord{}, errAPIKeyGenerateFailed
-			}
-		}
-
-		keyID, idErr := generatePrefixedHex(apiKeyIDPrefix, apiKeyIDByteLength)
-		if idErr != nil {
-			return apiKeyRecord{}, errAPIKeyIDGenerateFailed
-		}
-
-		now := time.Now()
-		if a.nowFn != nil {
-			now = a.nowFn()
-		}
-
-		record := apiKeyRecord{
-			ID:        keyID,
-			AccountID: normalizedAccountID,
-			Name:      normalizedName,
-			NameKey:   nameKey,
-			Key:       keyValue,
-			KeyHash:   a.hasher.Hash(keyValue),
-			KeyMasked: maskToken(keyValue),
-			CreatedAt: now,
-			UpdatedAt: now,
-		}
-
-		err = a.queries.InsertAccessCredential(ctx, sqlc.InsertAccessCredentialParams{
-			CredentialID:    record.ID,
-			Kind:            credentialKindAPIKey,
-			AccountID:       record.AccountID,
-			Name:            record.Name,
-			NameKey:         record.NameKey,
-			SecretHash:      record.KeyHash,
-			SecretMasked:    record.KeyMasked,
-			Generated:       boolToInt64(generated),
-			CreatedAtUnixMs: record.CreatedAt.UnixMilli(),
-			UpdatedAtUnixMs: record.UpdatedAt.UnixMilli(),
-		})
-		if err == nil {
-			return record, nil
-		}
-
-		if isSQLiteConstraintError(err) {
-			conflict, classifyErr := classifyAccessCredentialInsertConflict(
-				ctx,
-				a.queries,
-				credentialKindAPIKey,
-				record.AccountID,
-				record.NameKey,
-				record.KeyHash,
-				record.ID,
-			)
-			if classifyErr != nil {
-				return apiKeyRecord{}, classifyErr
-			}
-			switch conflict {
-			case accessCredentialInsertConflictName:
-				return apiKeyRecord{}, errAPIKeyNameConflict
-			case accessCredentialInsertConflictSecretHash:
-				if generated {
-					continue
-				}
-				return apiKeyRecord{}, errAPIKeyValueConflict
-			case accessCredentialInsertConflictID:
-				continue
-			default:
-				return apiKeyRecord{}, err
-			}
-		}
-		return apiKeyRecord{}, err
-	}
-
-	if generated {
-		return apiKeyRecord{}, errAPIKeyGenerateFailed
-	}
-	return apiKeyRecord{}, errAPIKeyValueConflict
+	return apiKeyRecord{
+		ID:        created.id,
+		AccountID: created.accountID,
+		Name:      created.name,
+		NameKey:   created.nameKey,
+		Key:       created.secret,
+		KeyHash:   created.secretHash,
+		KeyMasked: created.secretMasked,
+		CreatedAt: created.createdAt,
+		UpdatedAt: created.updatedAt,
+	}, nil
 }

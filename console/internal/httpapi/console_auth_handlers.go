@@ -29,7 +29,7 @@ func (a *ConsoleAuth) Login(c *gin.Context) {
 		Username:  strings.TrimSpace(account.Username),
 		IsAdmin:   account.IsAdmin == 1,
 	}
-	sessionID, expiresAt, err := a.createSession(sessionAccount)
+	sessionID, expiresAt, err := a.createSession(c.Request.Context(), sessionAccount)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create session"})
 		return
@@ -142,7 +142,7 @@ func (a *ConsoleAuth) ChangePassword(c *gin.Context) {
 	accountRecord, err := a.queries.GetAccountByID(c.Request.Context(), strings.TrimSpace(sessionAccount.AccountID))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			a.deleteSessionsByAccountID(sessionAccount.AccountID)
+			a.deleteSessionsByAccountID(c.Request.Context(), sessionAccount.AccountID)
 			a.clearSessionCookie(c)
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 			return
@@ -177,7 +177,7 @@ func (a *ConsoleAuth) ChangePassword(c *gin.Context) {
 		return
 	}
 	if updatedRows == 0 {
-		a.deleteSessionsByAccountID(sessionAccount.AccountID)
+		a.deleteSessionsByAccountID(c.Request.Context(), sessionAccount.AccountID)
 		a.clearSessionCookie(c)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 		return
@@ -188,9 +188,9 @@ func (a *ConsoleAuth) ChangePassword(c *gin.Context) {
 		Username:  strings.TrimSpace(accountRecord.Username),
 		IsAdmin:   accountRecord.IsAdmin == 1,
 	}
-	a.deleteSessionsByAccountID(renewedAccount.AccountID)
+	a.deleteSessionsByAccountID(c.Request.Context(), renewedAccount.AccountID)
 
-	sessionID, expiresAt, err := a.createSession(renewedAccount)
+	sessionID, expiresAt, err := a.createSession(c.Request.Context(), renewedAccount)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to refresh session"})
 		return
@@ -284,7 +284,6 @@ func (a *ConsoleAuth) DeleteAccount(c *gin.Context) {
 		return
 	}
 
-	a.deleteSessionsByAccountID(targetAccountID)
 	if a.onAccountDeleted != nil {
 		a.onAccountDeleted(targetAccountID)
 	}
@@ -293,7 +292,7 @@ func (a *ConsoleAuth) DeleteAccount(c *gin.Context) {
 
 func (a *ConsoleAuth) Logout(c *gin.Context) {
 	if sessionID, err := c.Cookie(dashboardSessionCookieName); err == nil {
-		a.deleteSession(sessionID)
+		a.deleteSession(c.Request.Context(), sessionID)
 	}
 
 	a.clearSessionCookie(c)
@@ -372,7 +371,7 @@ func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 			return
 		}
 
-		sessionState, ok := a.sessionState(sessionID)
+		sessionState, ok := a.sessionState(c.Request.Context(), sessionID)
 		if !ok {
 			a.clearSessionCookie(c)
 			abortUnauthorized(c, "authentication required")

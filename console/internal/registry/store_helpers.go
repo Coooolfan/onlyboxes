@@ -38,9 +38,13 @@ func cloneProtoCapabilities(capabilities []*registryv1.CapabilityDeclaration) []
 		if name == "" {
 			continue
 		}
+		maxInflight := capability.GetMaxInflight()
+		if maxInflight <= 0 {
+			maxInflight = DefaultCapabilityMaxInflight
+		}
 		cloned = append(cloned, CapabilityDeclaration{
 			Name:        name,
-			MaxInflight: capability.GetMaxInflight(),
+			MaxInflight: maxInflight,
 		})
 	}
 	return cloned
@@ -75,7 +79,7 @@ func nullableOwnerID(ownerID string) sql.NullString {
 	return sql.NullString{String: trimmed, Valid: true}
 }
 
-func normalizeWorkerType(workerType string) string {
+func NormalizeWorkerType(workerType string) string {
 	switch normalizeLower(workerType) {
 	case WorkerTypeNormal:
 		return WorkerTypeNormal

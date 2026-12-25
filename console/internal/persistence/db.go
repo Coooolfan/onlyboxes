@@ -99,9 +99,6 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 	}); err != nil {
 		return nil, fmt.Errorf("startup recovery tasks: %w", err)
 	}
-	if _, err := queries.ClearAllWorkerSessions(ctx); err != nil {
-		return nil, fmt.Errorf("startup recovery sessions: %w", err)
-	}
 
 	cleanupOnErr = false
 	return &DB{

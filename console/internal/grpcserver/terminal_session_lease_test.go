@@ -7,6 +7,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -17,12 +18,19 @@ func TestRenewTerminalSessionLeaseDispatchesToBoundWorkerAndPersists(t *testing.
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "owner-a")
 	registrytest.SeedWorker(t, store, "worker-1")
-	service := NewRegistryService(store, nil, 5, 15)
+	service := NewRegistryService(store, 5, 15)
 	service.nowFn = func() time.Time { return now }
 	scopedSessionID := scopeTerminalSessionID("owner-a", "session-a")
-	service.terminalSessionToNode[scopedSessionID] = terminalSessionRoute{
-		NodeID: "worker-1", LeaseExpiresUnixMs: now.Add(time.Minute).UnixMilli(),
-		CreatedAtUnixMs: now.Add(-time.Minute).UnixMilli(), RecoveryState: terminalSessionRecoveryReady,
+	if err := store.UpsertConfirmedTerminalSessionRoute(context.Background(), registry.TerminalSessionRoute{
+		OwnerID:            "owner-a",
+		SessionID:          "session-a",
+		NodeID:             "worker-1",
+		LeaseExpiresUnixMs: now.Add(time.Minute).UnixMilli(),
+		LastUsedUnixMs:     now.Add(-time.Minute).UnixMilli(),
+		CreatedAtUnixMs:    now.Add(-time.Minute).UnixMilli(),
+		UpdatedAtUnixMs:    now.Add(-time.Minute).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("seed terminal session route: %v", err)
 	}
 	session := newActiveSessionAt("worker-1", "connection-1", &registryv1.ConnectHello{
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalLeaseRenew, MaxInflight: 2}},
@@ -77,7 +85,7 @@ func TestRenewTerminalSessionLeaseDispatchesToBoundWorkerAndPersists(t *testing.
 }
 
 func TestTerminalLeaseRenewCapabilityCannotBeSubmittedAsUserTask(t *testing.T) {
-	service := NewRegistryService(nil, nil, 5, 15)
+	service := NewRegistryService(nil, 5, 15)
 	_, err := service.SubmitTask(context.Background(), SubmitTaskRequest{
 		OwnerID: "owner-a", Capability: "terminalLeaseRenew", InputJSON: []byte(`{"session_id":"session-a","lease_ttl_sec":300}`),
 	})

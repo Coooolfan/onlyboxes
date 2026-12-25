@@ -43,7 +43,7 @@ func TestListSessionsRequiresDashboardAuth(t *testing.T) {
 
 func TestListSessionsEmpty(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15)
+	svc := grpcserver.NewRegistryService(store, 5, 15)
 	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc)
 	handler.SetRegistryService(svc)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
@@ -97,10 +97,7 @@ func TestAdminSessionHTTPListsAllAndRequiresAccountIDForItem(t *testing.T) {
 		t.Fatalf("persist other route: %v", err)
 	}
 
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15)
-	if err := svc.RestoreTerminalSessionRoutes(ctx, now); err != nil {
-		t.Fatalf("restore routes: %v", err)
-	}
+	svc := grpcserver.NewRegistryService(store, 5, 15)
 	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc)
 	handler.SetRegistryService(svc)
 	handler.nowFn = func() time.Time { return now }
@@ -201,10 +198,7 @@ func TestMemberSessionHTTPIsAccountScoped(t *testing.T) {
 		t.Fatalf("persist other route: %v", err)
 	}
 
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15)
-	if err := svc.RestoreTerminalSessionRoutes(ctx, now); err != nil {
-		t.Fatalf("restore routes: %v", err)
-	}
+	svc := grpcserver.NewRegistryService(store, 5, 15)
 	consoleAuth := newTestConsoleAuth(t)
 	seedTestAccount(t, consoleAuth.queries, "acc-member-1", "member-test", "member-password", false)
 	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc)
@@ -288,10 +282,7 @@ func TestListSessionsPagination(t *testing.T) {
 			t.Fatalf("persist %s: %v", sessionID, err)
 		}
 	}
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15)
-	if err := svc.RestoreTerminalSessionRoutes(ctx, now); err != nil {
-		t.Fatalf("restore routes: %v", err)
-	}
+	svc := grpcserver.NewRegistryService(store, 5, 15)
 	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc)
 	handler.SetRegistryService(svc)
 	handler.nowFn = func() time.Time { return now }
@@ -319,7 +310,7 @@ func TestListSessionsPagination(t *testing.T) {
 
 func TestSessionHTTPRejectsInvalidPage(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15)
+	svc := grpcserver.NewRegistryService(store, 5, 15)
 	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc)
 	handler.SetRegistryService(svc)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)

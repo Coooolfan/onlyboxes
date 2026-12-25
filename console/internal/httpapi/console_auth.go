@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"errors"
-	"sync"
 	"time"
 
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
@@ -81,10 +80,7 @@ type ConsoleAuth struct {
 	dashboardJITVerifier *jitTokenVerifier
 	registrationEnabled  bool
 	onAccountDeleted     func(string)
-
-	sessionMu sync.Mutex
-	sessions  map[string]accountSessionState
-	nowFn     func() time.Time
+	nowFn                func() time.Time
 }
 
 type loginRequest struct {
@@ -156,7 +152,6 @@ func NewConsoleAuth(queries *sqlc.Queries, registrationEnabled bool) (*ConsoleAu
 	return &ConsoleAuth{
 		queries:             queries,
 		registrationEnabled: registrationEnabled,
-		sessions:            make(map[string]accountSessionState),
 		nowFn:               time.Now,
 	}, nil
 }

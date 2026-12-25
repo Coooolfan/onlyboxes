@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 
@@ -26,6 +27,23 @@ type TerminalSessionRouteRef struct {
 	NodeID    string
 }
 
+func (s *Store) GetTerminalSessionRoute(ctx context.Context, ownerID string, sessionID string) (TerminalSessionRoute, bool, error) {
+	if s == nil || s.queries == nil {
+		return TerminalSessionRoute{}, false, ErrPersistenceDBRequired
+	}
+	row, err := s.queries.GetTerminalSessionRouteByOwnerAndSession(ctx, sqlc.GetTerminalSessionRouteByOwnerAndSessionParams{
+		OwnerID:   strings.TrimSpace(ownerID),
+		SessionID: strings.TrimSpace(sessionID),
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return TerminalSessionRoute{}, false, nil
+	}
+	if err != nil {
+		return TerminalSessionRoute{}, false, err
+	}
+	return terminalSessionRouteFromSQL(row), true, nil
+}
+
 func (s *Store) LoadActiveTerminalSessionRoutes(ctx context.Context, nowUnixMs int64) ([]TerminalSessionRoute, error) {
 	if s == nil || s.queries == nil {
 		return nil, ErrPersistenceDBRequired
@@ -39,6 +57,56 @@ func (s *Store) LoadActiveTerminalSessionRoutes(ctx context.Context, nowUnixMs i
 		routes = append(routes, terminalSessionRouteFromSQL(row))
 	}
 	return routes, nil
+}
+
+func (s *Store) ListActiveTerminalSessionRoutesByOwner(ctx context.Context, ownerID string, nowUnixMs int64) ([]TerminalSessionRoute, error) {
+	if s == nil || s.queries == nil {
+		return nil, ErrPersistenceDBRequired
+	}
+	rows, err := s.queries.ListActiveTerminalSessionRoutesByOwner(ctx, sqlc.ListActiveTerminalSessionRoutesByOwnerParams{
+		OwnerID:            strings.TrimSpace(ownerID),
+		LeaseExpiresUnixMs: nowUnixMs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	routes := make([]TerminalSessionRoute, 0, len(rows))
+	for _, row := range rows {
+		routes = append(routes, terminalSessionRouteFromSQL(row))
+	}
+	return routes, nil
+}
+
+func (s *Store) ListActiveTerminalSessionRoutesByNode(ctx context.Context, nodeID string, nowUnixMs int64) ([]TerminalSessionRoute, error) {
+	if s == nil || s.queries == nil {
+		return nil, ErrPersistenceDBRequired
+	}
+	rows, err := s.queries.ListActiveTerminalSessionRoutesByNode(ctx, sqlc.ListActiveTerminalSessionRoutesByNodeParams{
+		NodeID:             strings.TrimSpace(nodeID),
+		LeaseExpiresUnixMs: nowUnixMs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	routes := make([]TerminalSessionRoute, 0, len(rows))
+	for _, row := range rows {
+		routes = append(routes, terminalSessionRouteFromSQL(row))
+	}
+	return routes, nil
+}
+
+func (s *Store) TouchTerminalSessionRouteLastUsed(ctx context.Context, ownerID string, sessionID string, nodeID string, nowUnixMs int64) (bool, error) {
+	if s == nil || s.queries == nil {
+		return false, ErrPersistenceDBRequired
+	}
+	rows, err := s.queries.TouchTerminalSessionRouteLastUsed(ctx, sqlc.TouchTerminalSessionRouteLastUsedParams{
+		LastUsedUnixMs:  nowUnixMs,
+		UpdatedAtUnixMs: nowUnixMs,
+		OwnerID:         strings.TrimSpace(ownerID),
+		SessionID:       strings.TrimSpace(sessionID),
+		NodeID:          strings.TrimSpace(nodeID),
+	})
+	return rows > 0, err
 }
 
 func (s *Store) UpsertConfirmedTerminalSessionRoute(ctx context.Context, route TerminalSessionRoute) error {
@@ -67,6 +135,17 @@ func (s *Store) UpsertConfirmedTerminalSessionRoute(ctx context.Context, route T
 		return ErrTerminalSessionRouteNodeConflict
 	}
 	return nil
+}
+
+func (s *Store) DeleteTerminalSessionRouteByOwnerAndSession(ctx context.Context, ownerID string, sessionID string) (bool, error) {
+	if s == nil || s.queries == nil {
+		return false, ErrPersistenceDBRequired
+	}
+	rows, err := s.queries.DeleteTerminalSessionRouteByOwnerAndSession(ctx, sqlc.DeleteTerminalSessionRouteByOwnerAndSessionParams{
+		OwnerID:   strings.TrimSpace(ownerID),
+		SessionID: strings.TrimSpace(sessionID),
+	})
+	return rows > 0, err
 }
 
 func (s *Store) DeleteTerminalSessionRoute(ctx context.Context, ownerID string, sessionID string, expectedNodeID string) (bool, error) {

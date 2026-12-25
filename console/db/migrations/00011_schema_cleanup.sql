@@ -84,7 +84,6 @@ CREATE INDEX idx_access_credentials_account_kind_created
 
 CREATE TABLE worker_nodes_new (
     node_id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL DEFAULT '',
     provisioned INTEGER NOT NULL DEFAULT 0 CHECK (provisioned IN (0, 1)),
     owner_id TEXT REFERENCES accounts(account_id) ON DELETE CASCADE,
     worker_type TEXT NOT NULL DEFAULT '' CHECK (worker_type IN ('', 'normal', 'worker-sys')),
@@ -97,7 +96,6 @@ CREATE TABLE worker_nodes_new (
 
 INSERT INTO worker_nodes_new (
     node_id,
-    session_id,
     provisioned,
     owner_id,
     worker_type,
@@ -109,7 +107,6 @@ INSERT INTO worker_nodes_new (
 )
 SELECT
     wn.node_id,
-    wn.session_id,
     wn.provisioned,
     NULLIF(TRIM(COALESCE(owner_lbl.label_value, '')), '') AS owner_id,
     CASE
@@ -140,8 +137,6 @@ ALTER TABLE worker_nodes_new RENAME TO worker_nodes;
 
 CREATE INDEX idx_worker_nodes_last_seen
     ON worker_nodes(last_seen_at_unix_ms);
-CREATE INDEX idx_worker_nodes_status_probe
-    ON worker_nodes(session_id, last_seen_at_unix_ms);
 CREATE INDEX idx_worker_nodes_owner_type
     ON worker_nodes(owner_id, worker_type)
     WHERE owner_id IS NOT NULL;
@@ -389,6 +384,18 @@ WHERE NOT EXISTS (
 DROP TABLE persistent_volumes;
 ALTER TABLE persistent_volumes_new RENAME TO persistent_volumes;
 
+CREATE TABLE dashboard_sessions (
+    session_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
+    expires_at_unix_ms INTEGER NOT NULL,
+    created_at_unix_ms INTEGER NOT NULL
+);
+
+CREATE INDEX idx_dashboard_sessions_account
+    ON dashboard_sessions(account_id);
+CREATE INDEX idx_dashboard_sessions_expires
+    ON dashboard_sessions(expires_at_unix_ms);
+
 CREATE INDEX idx_persistent_volumes_pending_ops
     ON persistent_volumes(status, operation_until_unix_ms)
     WHERE status IN ('creating', 'deleting');
@@ -397,275 +404,4 @@ COMMIT;
 PRAGMA foreign_keys = ON;
 
 -- +goose Down
--- +goose NO TRANSACTION
-PRAGMA foreign_keys = OFF;
-BEGIN IMMEDIATE;
-
-CREATE TABLE dashboard_credentials (
-    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
-    username TEXT NOT NULL,
-    password_hash TEXT NOT NULL,
-    hash_algo TEXT NOT NULL,
-    created_at_unix_ms INTEGER NOT NULL,
-    updated_at_unix_ms INTEGER NOT NULL
-);
-
-CREATE TABLE trusted_tokens (
-    token_id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    name_key TEXT NOT NULL,
-    token_hash TEXT NOT NULL UNIQUE,
-    token_masked TEXT NOT NULL,
-    generated INTEGER NOT NULL DEFAULT 1 CHECK (generated IN (0, 1)),
-    created_at_unix_ms INTEGER NOT NULL,
-    updated_at_unix_ms INTEGER NOT NULL,
-    UNIQUE(account_id, name_key)
-);
-
-INSERT INTO trusted_tokens (
-    token_id, account_id, name, name_key, token_hash, token_masked,
-    generated, created_at_unix_ms, updated_at_unix_ms
-)
-SELECT
-    credential_id, account_id, name, name_key, secret_hash, secret_masked,
-    generated, created_at_unix_ms, updated_at_unix_ms
-FROM access_credentials
-WHERE kind = 'mcp_token';
-
-CREATE INDEX idx_trusted_tokens_account_created
-    ON trusted_tokens(account_id, created_at_unix_ms);
-
-CREATE TABLE api_keys (
-    api_key_id TEXT PRIMARY KEY,
-    account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
-    name TEXT NOT NULL,
-    name_key TEXT NOT NULL,
-    key_hash TEXT NOT NULL UNIQUE,
-    key_masked TEXT NOT NULL,
-    created_at_unix_ms INTEGER NOT NULL,
-    updated_at_unix_ms INTEGER NOT NULL,
-    UNIQUE(account_id, name_key)
-);
-
-INSERT INTO api_keys (
-    api_key_id, account_id, name, name_key, key_hash, key_masked,
-    created_at_unix_ms, updated_at_unix_ms
-)
-SELECT
-    credential_id, account_id, name, name_key, secret_hash, secret_masked,
-    created_at_unix_ms, updated_at_unix_ms
-FROM access_credentials
-WHERE kind = 'api_key';
-
-CREATE INDEX idx_api_keys_account_created
-    ON api_keys(account_id, created_at_unix_ms);
-
-DROP TABLE IF EXISTS access_credentials;
-
-INSERT OR REPLACE INTO worker_labels (node_id, label_key, label_value)
-SELECT node_id, 'obx.owner_id', owner_id
-FROM worker_nodes
-WHERE owner_id IS NOT NULL AND owner_id <> '';
-
-INSERT OR REPLACE INTO worker_labels (node_id, label_key, label_value)
-SELECT node_id, 'obx.worker_type', worker_type
-FROM worker_nodes
-WHERE worker_type <> '';
-
-CREATE TABLE worker_nodes_old (
-    node_id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL DEFAULT '',
-    provisioned INTEGER NOT NULL DEFAULT 0 CHECK (provisioned IN (0, 1)),
-    node_name TEXT NOT NULL DEFAULT '',
-    executor_kind TEXT NOT NULL DEFAULT '',
-    version TEXT NOT NULL DEFAULT '',
-    registered_at_unix_ms INTEGER NOT NULL,
-    last_seen_at_unix_ms INTEGER NOT NULL
-);
-
-INSERT INTO worker_nodes_old (
-    node_id, session_id, provisioned, node_name, executor_kind,
-    version, registered_at_unix_ms, last_seen_at_unix_ms
-)
-SELECT
-    node_id, session_id, provisioned, node_name, executor_kind,
-    version, registered_at_unix_ms, last_seen_at_unix_ms
-FROM worker_nodes;
-
-DROP TABLE worker_nodes;
-ALTER TABLE worker_nodes_old RENAME TO worker_nodes;
-
-CREATE INDEX idx_worker_nodes_last_seen
-    ON worker_nodes(last_seen_at_unix_ms);
-CREATE INDEX idx_worker_nodes_status_probe
-    ON worker_nodes(session_id, last_seen_at_unix_ms);
-
-DROP INDEX IF EXISTS idx_worker_caps_lookup;
-CREATE INDEX idx_worker_caps_lookup
-    ON worker_capabilities(capability_name, node_id);
-
-CREATE TABLE terminal_session_routes_old (
-    scoped_session_id TEXT PRIMARY KEY,
-    node_id TEXT NOT NULL,
-    lease_expires_unix_ms INTEGER NOT NULL CHECK (lease_expires_unix_ms > 0),
-    last_used_unix_ms INTEGER NOT NULL,
-    created_at_unix_ms INTEGER NOT NULL,
-    updated_at_unix_ms INTEGER NOT NULL
-);
-
-INSERT INTO terminal_session_routes_old (
-    scoped_session_id, node_id, lease_expires_unix_ms,
-    last_used_unix_ms, created_at_unix_ms, updated_at_unix_ms
-)
-SELECT
-    'obx:' || owner_id || ':' || session_id,
-    node_id,
-    lease_expires_unix_ms,
-    last_used_unix_ms,
-    created_at_unix_ms,
-    updated_at_unix_ms
-FROM terminal_session_routes;
-
-CREATE TABLE proxy_routes_old (
-    route_key TEXT PRIMARY KEY,
-    owner_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
-    session_id TEXT NOT NULL,
-    scoped_session_id TEXT NOT NULL,
-    worker_id TEXT NOT NULL,
-    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
-    created_at_unix_ms INTEGER NOT NULL,
-    expires_at_unix_ms INTEGER NOT NULL CHECK (expires_at_unix_ms > created_at_unix_ms),
-    FOREIGN KEY (scoped_session_id, worker_id)
-        REFERENCES terminal_session_routes(scoped_session_id, node_id)
-        ON DELETE CASCADE
-);
-
-INSERT INTO proxy_routes_old (
-    route_key, owner_id, session_id, scoped_session_id,
-    worker_id, port, created_at_unix_ms, expires_at_unix_ms
-)
-SELECT
-    route_key,
-    owner_id,
-    session_id,
-    'obx:' || owner_id || ':' || session_id,
-    node_id,
-    port,
-    created_at_unix_ms,
-    expires_at_unix_ms
-FROM proxy_routes;
-
-DROP TABLE proxy_routes;
-DROP TABLE terminal_session_routes;
-
-ALTER TABLE terminal_session_routes_old RENAME TO terminal_session_routes;
-ALTER TABLE proxy_routes_old RENAME TO proxy_routes;
-
-CREATE INDEX idx_terminal_session_routes_node
-    ON terminal_session_routes(node_id);
-CREATE INDEX idx_terminal_session_routes_lease
-    ON terminal_session_routes(lease_expires_unix_ms);
-CREATE UNIQUE INDEX idx_terminal_session_routes_scoped_node
-    ON terminal_session_routes(scoped_session_id, node_id);
-
-CREATE INDEX idx_proxy_routes_owner
-    ON proxy_routes(owner_id);
-CREATE INDEX idx_proxy_routes_owner_session
-    ON proxy_routes(owner_id, session_id);
-CREATE INDEX idx_proxy_routes_expires
-    ON proxy_routes(expires_at_unix_ms);
-CREATE INDEX idx_proxy_routes_scoped_session
-    ON proxy_routes(scoped_session_id);
-
-CREATE TABLE tasks_old (
-    task_id TEXT PRIMARY KEY,
-    owner_id TEXT NOT NULL,
-    request_id TEXT NOT NULL DEFAULT '',
-    capability TEXT NOT NULL,
-    input_json TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('queued', 'dispatched', 'running', 'succeeded', 'failed', 'timeout', 'canceled')),
-    command_id TEXT NOT NULL DEFAULT '',
-    result_json TEXT NOT NULL DEFAULT '',
-    error_code TEXT NOT NULL DEFAULT '',
-    error_message TEXT NOT NULL DEFAULT '',
-    created_at_unix_ms INTEGER NOT NULL,
-    updated_at_unix_ms INTEGER NOT NULL,
-    deadline_at_unix_ms INTEGER NOT NULL,
-    completed_at_unix_ms INTEGER NOT NULL DEFAULT 0,
-    expires_at_unix_ms INTEGER NOT NULL DEFAULT 0
-);
-
-INSERT INTO tasks_old (
-    task_id, owner_id, request_id, capability, input_json, status, command_id,
-    result_json, error_code, error_message, created_at_unix_ms, updated_at_unix_ms,
-    deadline_at_unix_ms, completed_at_unix_ms, expires_at_unix_ms
-)
-SELECT
-    task_id, owner_id, request_id, capability, input_json, status, command_id,
-    result_json, error_code, error_message, created_at_unix_ms, updated_at_unix_ms,
-    deadline_at_unix_ms, completed_at_unix_ms, expires_at_unix_ms
-FROM tasks;
-
-DROP TABLE tasks;
-ALTER TABLE tasks_old RENAME TO tasks;
-
-CREATE INDEX idx_tasks_owner_created
-    ON tasks(owner_id, created_at_unix_ms DESC);
-CREATE INDEX idx_tasks_expires
-    ON tasks(expires_at_unix_ms);
-CREATE INDEX idx_tasks_status
-    ON tasks(status);
-CREATE UNIQUE INDEX idx_tasks_owner_request_unique
-    ON tasks(owner_id, request_id)
-    WHERE request_id <> '';
-
-CREATE TABLE persistent_volumes_old (
-    owner_id TEXT NOT NULL,
-    volume_id TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('creating', 'ready', 'deleting')),
-    size_bytes INTEGER NOT NULL DEFAULT 0,
-    backend TEXT NOT NULL DEFAULT '',
-    mount_node TEXT NOT NULL DEFAULT '',
-    mount_session TEXT NOT NULL DEFAULT '',
-    operation_node TEXT NOT NULL DEFAULT '',
-    operation_until_unix_ms INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT NOT NULL DEFAULT '',
-    created_at_unix_ms INTEGER NOT NULL,
-    updated_at_unix_ms INTEGER NOT NULL,
-    PRIMARY KEY (owner_id, volume_id)
-);
-
-INSERT INTO persistent_volumes_old (
-    owner_id, volume_id, status, size_bytes, backend,
-    mount_node, mount_session, operation_node, operation_until_unix_ms,
-    last_error, created_at_unix_ms, updated_at_unix_ms
-)
-SELECT
-    owner_id,
-    volume_id,
-    -- Volumes only enter 'deleting' after creation populated backend/size_bytes.
-    CASE
-        WHEN status = 'recovery_required' AND (backend <> '' OR size_bytes > 0) THEN 'deleting'
-        WHEN status = 'recovery_required' THEN 'creating'
-        ELSE status
-    END,
-    size_bytes,
-    backend,
-    mount_node,
-    mount_session,
-    operation_node,
-    operation_until_unix_ms,
-    last_error,
-    created_at_unix_ms,
-    updated_at_unix_ms
-FROM persistent_volumes;
-
-DROP TABLE persistent_volumes;
-ALTER TABLE persistent_volumes_old RENAME TO persistent_volumes;
-
-CREATE INDEX idx_persistent_volumes_operations
-    ON persistent_volumes(status, operation_until_unix_ms, updated_at_unix_ms);
-
-COMMIT;
-PRAGMA foreign_keys = ON;
+-- Downward schema migration is intentionally omitted.

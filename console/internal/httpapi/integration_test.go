@@ -22,12 +22,30 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+func newTestHTTPRegistryServiceWithCredentials(
+	t testing.TB,
+	store *registry.Store,
+	creds map[string]string,
+	heartbeatIntervalSec int32,
+	offlineTTLSec int32,
+) *grpcserver.RegistryService {
+	t.Helper()
+	if store == nil {
+		store = registrytest.NewStore(t)
+	}
+	for nodeID, secret := range creds {
+		registrytest.SeedWorkerWithSecret(t, store, nodeID, secret)
+	}
+	return grpcserver.NewRegistryService(store, heartbeatIntervalSec, offlineTTLSec)
+}
+
 func TestRegisterAndListLifecycle(t *testing.T) {
 	store := registrytest.NewStore(t)
 	const workerID = "node-int-1"
 	const workerSecret = "secret-int-1"
 
-	registrySvc := grpcserver.NewRegistryService(
+	registrySvc := newTestHTTPRegistryServiceWithCredentials(
+		t,
 		store,
 		map[string]string{workerID: workerSecret},
 		5,
@@ -148,7 +166,8 @@ func TestEchoCommandLifecycle(t *testing.T) {
 	const workerID = "node-echo-1"
 	const workerSecret = "secret-echo-1"
 
-	registrySvc := grpcserver.NewRegistryService(
+	registrySvc := newTestHTTPRegistryServiceWithCredentials(
+		t,
 		store,
 		map[string]string{workerID: workerSecret},
 		5,
@@ -252,7 +271,8 @@ func TestTaskLifecycleSync(t *testing.T) {
 	const workerID = "node-task-1"
 	const workerSecret = "secret-task-1"
 
-	registrySvc := grpcserver.NewRegistryService(
+	registrySvc := newTestHTTPRegistryServiceWithCredentials(
+		t,
 		store,
 		map[string]string{workerID: workerSecret},
 		5,
@@ -362,7 +382,8 @@ func TestMCPLifecycle(t *testing.T) {
 	const workerID = "node-mcp-1"
 	const workerSecret = "secret-mcp-1"
 
-	registrySvc := grpcserver.NewRegistryService(
+	registrySvc := newTestHTTPRegistryServiceWithCredentials(
+		t,
 		store,
 		map[string]string{workerID: workerSecret},
 		5,
@@ -553,7 +574,8 @@ func TestTerminalLifecycle(t *testing.T) {
 	const workerID = "node-terminal-1"
 	const workerSecret = "secret-terminal-1"
 
-	registrySvc := grpcserver.NewRegistryService(
+	registrySvc := newTestHTTPRegistryServiceWithCredentials(
+		t,
 		store,
 		map[string]string{workerID: workerSecret},
 		5,
@@ -1040,7 +1062,8 @@ func TestTokenIsolationLifecycle(t *testing.T) {
 	const workerID = "node-token-isolation-1"
 	const workerSecret = "secret-token-isolation-1"
 
-	registrySvc := grpcserver.NewRegistryService(
+	registrySvc := newTestHTTPRegistryServiceWithCredentials(
+		t,
 		store,
 		map[string]string{workerID: workerSecret},
 		5,
@@ -1572,7 +1595,7 @@ func TestReadImageComputerUseRoutesByOwner(t *testing.T) {
 	registrytest.SeedAccount(t, store, testDashboardAccountID)
 	registrytest.SeedAccount(t, store, secondAccountID)
 	registrytest.SeedAccount(t, store, thirdAccountID)
-	seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
+	seeded := registrytest.SeedProvisionedWorkers(t, store, []registry.ProvisionedWorker{
 		{
 			NodeID:     workerAID,
 			OwnerID:    testDashboardAccountID,
@@ -1588,7 +1611,8 @@ func TestReadImageComputerUseRoutesByOwner(t *testing.T) {
 		t.Fatalf("expected two seeded worker-sys nodes, got %d", seeded)
 	}
 
-	registrySvc := grpcserver.NewRegistryService(
+	registrySvc := newTestHTTPRegistryServiceWithCredentials(
+		t,
 		store,
 		map[string]string{
 			workerAID: workerASecret,

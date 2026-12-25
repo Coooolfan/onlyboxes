@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -50,6 +51,23 @@ func (s *Store) ListScoped(
 	return filtered[start:end], total
 }
 
+func statusForWorker(
+	nodeID string,
+	lastSeenAt time.Time,
+	now time.Time,
+	offlineTTL time.Duration,
+	onlineNodes map[string]struct{},
+	hasOnlineProvider bool,
+) WorkerStatus {
+	if hasOnlineProvider {
+		if _, online := onlineNodes[nodeID]; online {
+			return StatusOnline
+		}
+		return StatusOffline
+	}
+	return statusOf(lastSeenAt, now, offlineTTL)
+}
+
 func (s *Store) listFilteredViews(
 	status WorkerStatus,
 	now time.Time,
@@ -89,13 +107,13 @@ func (s *Store) listFilteredViews(
 		labelsByNode[row.NodeID][row.LabelKey] = row.LabelValue
 	}
 
+	onlineNodes, hasOnlineProvider := s.onlineNodesSnapshot(now)
 	filtered := make([]WorkerView, 0, len(nodes))
 	normalizedOwnerID := strings.TrimSpace(ownerID)
 	normalizedWorkerType := normalizeLower(workerType)
 	for _, node := range nodes {
 		worker := Worker{
 			NodeID:       node.NodeID,
-			SessionID:    node.SessionID,
 			Provisioned:  node.Provisioned != 0,
 			OwnerID:      node.OwnerID.String,
 			WorkerType:   node.WorkerType,
@@ -107,7 +125,7 @@ func (s *Store) listFilteredViews(
 			RegisteredAt: time.UnixMilli(node.RegisteredAtUnixMs),
 			LastSeenAt:   time.UnixMilli(node.LastSeenAtUnixMs),
 		}
-		workerStatus := statusOf(worker.LastSeenAt, now, offlineTTL)
+		workerStatus := statusForWorker(worker.NodeID, worker.LastSeenAt, now, offlineTTL, onlineNodes, hasOnlineProvider)
 		if status != StatusAll && status != workerStatus {
 			continue
 		}
@@ -176,7 +194,6 @@ func (s *Store) GetByNodeID(nodeID string, now time.Time, offlineTTL time.Durati
 
 	worker := Worker{
 		NodeID:       node.NodeID,
-		SessionID:    node.SessionID,
 		Provisioned:  node.Provisioned != 0,
 		OwnerID:      node.OwnerID.String,
 		WorkerType:   node.WorkerType,
@@ -188,9 +205,10 @@ func (s *Store) GetByNodeID(nodeID string, now time.Time, offlineTTL time.Durati
 		RegisteredAt: time.UnixMilli(node.RegisteredAtUnixMs),
 		LastSeenAt:   time.UnixMilli(node.LastSeenAtUnixMs),
 	}
+	onlineNodes, hasOnlineProvider := s.onlineNodesSnapshot(now)
 	return WorkerView{
 		Worker: worker,
-		Status: statusOf(worker.LastSeenAt, now, offlineTTL),
+		Status: statusForWorker(worker.NodeID, worker.LastSeenAt, now, offlineTTL, onlineNodes, hasOnlineProvider),
 	}, true
 }
 
@@ -260,19 +278,8 @@ func (s *Store) ListOnlineNodeIDsByOwnerTypeAndCapability(
 		return []string{}
 	}
 
-	nodeIDs, err := s.queries.ListOnlineWorkerNodeIDsByOwnerTypeAndCapability(
-		context.Background(),
-		sqlc.ListOnlineWorkerNodeIDsByOwnerTypeAndCapabilityParams{
-			CapabilityName:   normalizedCapability,
-			OwnerID:          trimmedOwnerID,
-			WorkerType:       normalizedWorkerType,
-			LastSeenAtUnixMs: now.Add(-offlineTTL).UnixMilli(),
-		},
-	)
-	if err != nil {
-		return []string{}
-	}
-	return append([]string(nil), nodeIDs...)
+	views := s.listFilteredViews(StatusOnline, now, offlineTTL, trimmedOwnerID, normalizedWorkerType)
+	return filterNodeIDsByCapability(views, normalizedCapability)
 }
 
 func (s *Store) ListOnlineNodeIDsByCapability(capability string, now time.Time, offlineTTL time.Duration) []string {
@@ -281,15 +288,22 @@ func (s *Store) ListOnlineNodeIDsByCapability(capability string, now time.Time, 
 		return []string{}
 	}
 
-	nodeIDs, err := s.queries.ListOnlineWorkerNodeIDsByCapability(context.Background(), sqlc.ListOnlineWorkerNodeIDsByCapabilityParams{
-		CapabilityName:   trimmed,
-		LastSeenAtUnixMs: now.Add(-offlineTTL).UnixMilli(),
-	})
-	if err != nil {
-		return []string{}
-	}
+	views := s.listFilteredViews(StatusOnline, now, offlineTTL, "", "")
+	return filterNodeIDsByCapability(views, trimmed)
+}
 
-	return append([]string(nil), nodeIDs...)
+func filterNodeIDsByCapability(views []WorkerView, normalizedCapability string) []string {
+	nodeIDs := make([]string, 0, len(views))
+	for _, view := range views {
+		for _, capDecl := range view.Capabilities {
+			if normalizeLower(capDecl.Name) == normalizedCapability {
+				nodeIDs = append(nodeIDs, view.NodeID)
+				break
+			}
+		}
+	}
+	sort.Strings(nodeIDs)
+	return nodeIDs
 }
 
 func (s *Store) PruneOffline(now time.Time, offlineTTL time.Duration) int {

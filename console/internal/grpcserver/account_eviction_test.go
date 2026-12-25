@@ -29,7 +29,7 @@ func TestOfflineDeletedAccountWorkerCannotReconnect(t *testing.T) {
 	store := registrytest.NewStore(t)
 	insertTestAccountForEviction(t, store, "acc-owner")
 
-	svc := NewRegistryService(store, nil, 5, 15)
+	svc := NewRegistryService(store, 5, 15)
 	svc.SetHasher(store.Persistence().Hasher)
 	now := time.Now()
 
@@ -37,7 +37,7 @@ func TestOfflineDeletedAccountWorkerCannotReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create provisioned worker: %v", err)
 	}
-	if _, ok := svc.GetWorkerSecret(nodeID); !ok {
+	if _, ok := store.GetCredentialHash(nodeID); !ok {
 		t.Fatal("expected worker credential to exist before account deletion")
 	}
 
@@ -47,7 +47,7 @@ func TestOfflineDeletedAccountWorkerCannotReconnect(t *testing.T) {
 	}
 	svc.EvictAccountRuntime("acc-owner")
 
-	if _, ok := svc.GetWorkerSecret(nodeID); ok {
+	if _, ok := store.GetCredentialHash(nodeID); ok {
 		t.Fatal("expected offline worker credential to be rejected after owner account deletion")
 	}
 
@@ -89,42 +89,38 @@ func TestEvictAccountRuntimeRemovesCrossTenantRoutesOnDeletedWorker(t *testing.T
 	insertTestAccountForEviction(t, store, "acc-worker-owner")
 	insertTestAccountForEviction(t, store, "acc-tenant")
 
-	svc := NewRegistryService(store, nil, 5, 15)
+	svc := NewRegistryService(store, 5, 15)
 	now := time.Now()
 	nodeID, _, err := svc.CreateProvisionedWorkerForOwner("acc-worker-owner", registry.WorkerTypeNormal, now, 15*time.Second)
 	if err != nil {
 		t.Fatalf("create worker: %v", err)
 	}
 
-	scopedSessionID := scopeTerminalSessionID("acc-tenant", "sess-cross")
-	svc.terminalRoutesMu.Lock()
-	svc.terminalSessionToNode[scopedSessionID] = terminalSessionRoute{
+	if err := store.UpsertConfirmedTerminalSessionRoute(context.Background(), registry.TerminalSessionRoute{
+		OwnerID:            "acc-tenant",
+		SessionID:          "sess-cross",
 		NodeID:             nodeID,
 		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
 		LastUsedUnixMs:     now.UnixMilli(),
 		CreatedAtUnixMs:    now.UnixMilli(),
+		UpdatedAtUnixMs:    now.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("persist cross-tenant route: %v", err)
 	}
-	svc.terminalNodeToSessionIDIndex[nodeID] = map[string]struct{}{scopedSessionID: {}}
-	svc.terminalRoutesMu.Unlock()
 
 	if _, err := store.Persistence().Queries.DeleteNonAdminAccountByID(context.Background(), "acc-worker-owner"); err != nil {
 		t.Fatalf("delete owner account: %v", err)
 	}
 	svc.EvictAccountRuntime("acc-worker-owner")
 
-	svc.terminalRoutesMu.RLock()
-	_, routeStillPresent := svc.terminalSessionToNode[scopedSessionID]
-	_, nodeIndexStillPresent := svc.terminalNodeToSessionIDIndex[nodeID]
-	svc.terminalRoutesMu.RUnlock()
-
-	if routeStillPresent || nodeIndexStillPresent {
-		t.Fatalf("expected cross-tenant in-memory routes on deleted worker to be evicted (route=%v index=%v)", routeStillPresent, nodeIndexStillPresent)
+	if _, found := svc.GetTerminalSession("acc-tenant", "sess-cross", now); found {
+		t.Fatal("expected cross-tenant route on deleted worker to be cascade-deleted")
 	}
 }
 
 func TestExecuteTaskClosesRuntimeWhenTaskRowCascadeDeleted(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, nil, 5, 15)
+	svc := NewRegistryService(store, 5, 15)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	record := &taskRecord{
@@ -178,7 +174,7 @@ func TestConnectDoesNotResurrectWorkerDeletedConcurrently(t *testing.T) {
 			store := registrytest.NewStore(t)
 			insertTestAccountForEviction(t, store, "acc-owner")
 
-			svc := NewRegistryService(store, nil, 5, 15)
+			svc := NewRegistryService(store, 5, 15)
 			svc.SetHasher(store.Persistence().Hasher)
 			now := time.Now()
 
@@ -237,7 +233,7 @@ func TestEvictAccountRuntimeCancelsInflightTaskOnSharedNormalWorker(t *testing.T
 	insertTestAccountForEviction(t, store, "acc-admin")
 	insertTestAccountForEviction(t, store, "acc-tenant")
 
-	svc := NewRegistryService(store, nil, 5, 15)
+	svc := NewRegistryService(store, 5, 15)
 	svc.SetHasher(store.Persistence().Hasher)
 	now := time.Now()
 
@@ -333,7 +329,7 @@ func TestEvictAccountRuntimeDoesNotEvictWorkersOnDBError(t *testing.T) {
 	insertTestAccountForEviction(t, store, "acc-other")
 	insertTestAccountForEviction(t, store, "acc-deleted")
 
-	svc := NewRegistryService(store, nil, 5, 15)
+	svc := NewRegistryService(store, 5, 15)
 	now := time.Now()
 	nodeID, _, err := svc.CreateProvisionedWorkerForOwner("acc-other", registry.WorkerTypeNormal, now, 15*time.Second)
 	if err != nil {
@@ -349,13 +345,12 @@ func TestEvictAccountRuntimeDoesNotEvictWorkersOnDBError(t *testing.T) {
 
 	otherTenantSession := scopeTerminalSessionID("acc-other", "sess-alive")
 	svc.terminalRoutesMu.Lock()
-	svc.terminalSessionToNode[otherTenantSession] = terminalSessionRoute{
-		NodeID:             nodeID,
-		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
-		LastUsedUnixMs:     now.UnixMilli(),
-		CreatedAtUnixMs:    now.UnixMilli(),
+	svc.terminalRouteReservations[otherTenantSession] = terminalRouteReservation{
+		NodeID:          nodeID,
+		ReservationID:   1,
+		ProvisionalUses: 1,
+		LastUsedUnixMs:  now.UnixMilli(),
 	}
-	svc.terminalNodeToSessionIDIndex[nodeID] = map[string]struct{}{otherTenantSession: {}}
 	svc.terminalRoutesMu.Unlock()
 
 	// Close the underlying SQL handle to simulate a DB failure during lookup.
@@ -372,9 +367,9 @@ func TestEvictAccountRuntimeDoesNotEvictWorkersOnDBError(t *testing.T) {
 	}
 
 	svc.terminalRoutesMu.RLock()
-	_, routePresent := svc.terminalSessionToNode[otherTenantSession]
+	_, resPresent := svc.terminalRouteReservations[otherTenantSession]
 	svc.terminalRoutesMu.RUnlock()
-	if !routePresent {
-		t.Fatal("other tenant's terminal route must not be dropped when DB lookup fails")
+	if !resPresent {
+		t.Fatal("other tenant's reservation must not be dropped when DB lookup fails")
 	}
 }

@@ -647,22 +647,43 @@ func (s *RegistryService) pickSessionForCapability(
 
 func (s *RegistryService) listOnlineNodeIDsForCapability(capability string, ownerID string) []string {
 	now := s.nowFn()
-	offlineTTL := time.Duration(s.offlineTTLSec) * time.Second
 	normalizedCapability := normalizeCapability(capability)
+	if normalizedCapability == "" {
+		return []string{}
+	}
+
+	var allowedNodes map[string]struct{}
 	if normalizedCapability == computerUseCapabilityName || normalizedCapability == readImageCapabilityName {
 		normalizedOwnerID := normalizeTaskOwnerID(ownerID)
-		if normalizedOwnerID == "" {
+		if normalizedOwnerID == "" || s.store == nil {
 			return []string{}
 		}
-		return s.store.ListOnlineNodeIDsByOwnerTypeAndCapability(
-			normalizedOwnerID,
-			registry.WorkerTypeSys,
-			normalizedCapability,
-			now,
-			offlineTTL,
-		)
+		owned := s.store.ListNodeIDsByOwnerAndType(normalizedOwnerID, registry.WorkerTypeSys)
+		if len(owned) == 0 {
+			return []string{}
+		}
+		allowedNodes = make(map[string]struct{}, len(owned))
+		for _, nodeID := range owned {
+			allowedNodes[nodeID] = struct{}{}
+		}
 	}
-	return s.store.ListOnlineNodeIDsByCapability(normalizedCapability, now, offlineTTL)
+
+	online := s.OnlineNodeIDs(now)
+	nodeIDs := make([]string, 0, len(online))
+	for nodeID := range online {
+		if allowedNodes != nil {
+			if _, ok := allowedNodes[nodeID]; !ok {
+				continue
+			}
+		}
+		session := s.getSession(nodeID)
+		if session == nil || !session.hasCapability(normalizedCapability) {
+			continue
+		}
+		nodeIDs = append(nodeIDs, nodeID)
+	}
+	sort.Strings(nodeIDs)
+	return nodeIDs
 }
 
 func normalizeCapability(capability string) string {

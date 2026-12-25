@@ -23,7 +23,7 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "alice")
 	registrytest.SeedAccount(t, store, "bob")
-	svc := NewRegistryService(store, nil, 5, 15)
+	svc := NewRegistryService(store, 5, 15)
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	hello := &registryv1.ConnectHello{
 		NodeId: "volume-node", SupportsManagedVolumes: true,
@@ -35,7 +35,7 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	if caps := hello.GetCapabilities(); len(caps) != 2 || normalizeCapability(caps[1].Name) != volumeproto.CapabilityNormalized || caps[1].MaxInflight != 8 {
 		t.Fatalf("configured capabilities = %v", caps)
 	}
-	if err := store.Upsert(hello, "worker-session", time.Now()); err != nil {
+	if err := store.Upsert(hello, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	worker := newActiveSessionAt(hello.NodeId, "worker-session", hello, time.Now())
@@ -166,7 +166,7 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	if err := <-mountDone; err == nil {
 		t.Fatal("a lost worker result succeeded")
 	}
-	restarted := NewRegistryService(store, nil, 5, 15)
+	restarted := NewRegistryService(store, 5, 15)
 	if err := restarted.DeleteVolume(ctx, "alice", "project"); !errors.Is(err, ErrVolumeInUse) {
 		t.Fatalf("delete after lost mount result and restart = %v", err)
 	}
@@ -180,7 +180,7 @@ func addVolumeWorker(t *testing.T, svc *RegistryService, nodeID string, online b
 			{Name: volumeproto.CapabilityNormalized, MaxInflight: 8},
 		},
 	}
-	if err := svc.store.Upsert(hello, nodeID+"-session", time.Now()); err != nil {
+	if err := svc.store.Upsert(hello, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	worker := newActiveSessionAt(nodeID, nodeID+"-session", hello, time.Now())
@@ -197,7 +197,7 @@ func TestVolumeCheckAfterWorkerRetirement(t *testing.T) {
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "alice")
 	registrytest.SeedAccount(t, store, "bob")
-	svc := NewRegistryService(store, nil, 5, 15)
+	svc := NewRegistryService(store, 5, 15)
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	worker := addVolumeWorker(t, svc, "replacement", true)
 	q := store.Persistence().Queries
@@ -274,7 +274,7 @@ func TestVolumeCreateRetriesOnAnotherWorkerOnlyBeforeNBDMount(t *testing.T) {
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "alice")
 	registrytest.SeedAccount(t, store, "bob")
-	svc := NewRegistryService(store, nil, 5, 15)
+	svc := NewRegistryService(store, 5, 15)
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	available := addVolumeWorker(t, svc, "a-available", true)
 	original := addVolumeWorker(t, svc, "z-original", true)
@@ -327,7 +327,7 @@ func TestVolumeOperationsPauseWhenAssignedWorkerIsRemoved(t *testing.T) {
 			ctx := context.Background()
 			store := registrytest.NewStore(t)
 			registrytest.SeedAccount(t, store, "alice")
-			svc := NewRegistryService(store, nil, 5, 15)
+			svc := NewRegistryService(store, 5, 15)
 			svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 			addVolumeWorker(t, svc, "original", false)
 			addVolumeWorker(t, svc, "replacement", true)
@@ -391,7 +391,7 @@ func TestVolumeOperationsPauseWhenAssignedWorkerIsRemoved(t *testing.T) {
 
 func TestConnectSendsPersistentVolumeConfigOnlyToAuthenticatedSupportedWorker(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, map[string]string{"worker": "worker-secret"}, 5, 15)
+	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"worker": "worker-secret"}, 5, 15)
 	settings := &registryv1.PersistentVolumeConfig{
 		Endpoint: "http://storage.example/", Bucket: "volumes", AccessKeyId: "volume-test",
 		SecretAccessKey: "volume-test-secret", Size: "64M", Prefix: "sandbox/prod",
@@ -450,11 +450,11 @@ func TestVolumeMountChecksPreviousWriter(t *testing.T) {
 			defer cancel()
 			store := registrytest.NewStore(t)
 			registrytest.SeedAccount(t, store, "alice")
-			svc := NewRegistryService(store, nil, 5, 15)
+			svc := NewRegistryService(store, 5, 15)
 			svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 			old := addVolumeWorker(t, svc, "old", true)
 			hello, _ := svc.configureWorkerVolumes(&registryv1.ConnectHello{NodeId: "new", SupportsManagedVolumes: true, Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec, MaxInflight: 1}}})
-			if err := store.Upsert(hello, "new-session", time.Now()); err != nil {
+			if err := store.Upsert(hello, time.Now()); err != nil {
 				t.Fatal(err)
 			}
 			next := newActiveSessionAt("new", "new-session", hello, time.Now())

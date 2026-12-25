@@ -7,69 +7,108 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 )
 
-func (a *ConsoleAuth) createSession(account SessionAccount) (string, time.Time, error) {
+func (a *ConsoleAuth) createSession(ctx context.Context, account SessionAccount) (string, time.Time, error) {
+	if a == nil || a.queries == nil {
+		return "", time.Time{}, ErrConsoleQueriesRequired
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	accountID := strings.TrimSpace(account.AccountID)
+	if accountID == "" {
+		return "", time.Time{}, errAccountNotFound
+	}
 	sessionID, err := randomHex(32)
 	if err != nil {
 		return "", time.Time{}, err
 	}
 	now := time.Now()
-	if a != nil && a.nowFn != nil {
+	if a.nowFn != nil {
 		now = a.nowFn()
 	}
 	expiresAt := now.Add(dashboardSessionTTL)
 
-	a.sessionMu.Lock()
-	defer a.sessionMu.Unlock()
-	a.sessions[sessionID] = accountSessionState{
-		Account:   account,
-		ExpiresAt: expiresAt,
+	_, _ = a.queries.DeleteExpiredDashboardSessions(ctx, now.UnixMilli())
+	if err := a.queries.InsertDashboardSession(ctx, sqlc.InsertDashboardSessionParams{
+		SessionID:       sessionID,
+		AccountID:       accountID,
+		ExpiresAtUnixMs: expiresAt.UnixMilli(),
+		CreatedAtUnixMs: now.UnixMilli(),
+	}); err != nil {
+		return "", time.Time{}, err
 	}
 
 	return sessionID, expiresAt, nil
 }
 
-func (a *ConsoleAuth) sessionState(sessionID string) (accountSessionState, bool) {
+func (a *ConsoleAuth) sessionState(ctx context.Context, sessionID string) (accountSessionState, bool) {
+	if a == nil || a.queries == nil {
+		return accountSessionState{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmedSessionID := strings.TrimSpace(sessionID)
+	if trimmedSessionID == "" {
+		return accountSessionState{}, false
+	}
 	now := time.Now()
-	if a != nil && a.nowFn != nil {
+	if a.nowFn != nil {
 		now = a.nowFn()
 	}
 
-	a.sessionMu.Lock()
-	defer a.sessionMu.Unlock()
-
-	state, ok := a.sessions[sessionID]
+	row, err := a.queries.GetDashboardSessionAccount(ctx, trimmedSessionID)
+	if err != nil {
+		return accountSessionState{}, false
+	}
+	expiresAt := time.UnixMilli(row.ExpiresAtUnixMs)
+	if !expiresAt.After(now) {
+		_ = a.queries.DeleteDashboardSessionByID(ctx, trimmedSessionID)
+		return accountSessionState{}, false
+	}
+	account, ok := normalizeSessionAccount(SessionAccount{
+		AccountID: row.AccountID,
+		Username:  row.Username,
+		IsAdmin:   row.IsAdmin == 1,
+	})
 	if !ok {
 		return accountSessionState{}, false
 	}
-	if !state.ExpiresAt.After(now) {
-		delete(a.sessions, sessionID)
-		return accountSessionState{}, false
+	return accountSessionState{
+		Account:   account,
+		ExpiresAt: expiresAt,
+	}, true
+}
+
+func (a *ConsoleAuth) deleteSession(ctx context.Context, sessionID string) {
+	if a == nil || a.queries == nil {
+		return
 	}
-	return state, true
+	trimmedSessionID := strings.TrimSpace(sessionID)
+	if trimmedSessionID == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_ = a.queries.DeleteDashboardSessionByID(ctx, trimmedSessionID)
 }
 
-func (a *ConsoleAuth) deleteSession(sessionID string) {
-	a.sessionMu.Lock()
-	defer a.sessionMu.Unlock()
-	delete(a.sessions, sessionID)
-}
-
-func (a *ConsoleAuth) deleteSessionsByAccountID(accountID string) {
+func (a *ConsoleAuth) deleteSessionsByAccountID(ctx context.Context, accountID string) {
+	if a == nil || a.queries == nil {
+		return
+	}
 	normalizedAccountID := strings.TrimSpace(accountID)
 	if normalizedAccountID == "" {
 		return
 	}
-
-	a.sessionMu.Lock()
-	defer a.sessionMu.Unlock()
-
-	for sessionID, sessionState := range a.sessions {
-		if strings.TrimSpace(sessionState.Account.AccountID) == normalizedAccountID {
-			delete(a.sessions, sessionID)
-		}
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	_ = a.queries.DeleteDashboardSessionsByAccountID(ctx, normalizedAccountID)
 }
 
 func (a *ConsoleAuth) setSessionCookie(c *gin.Context, sessionID string, expiresAt time.Time) {

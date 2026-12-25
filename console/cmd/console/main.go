@@ -89,7 +89,6 @@ func main() {
 	}
 	registryService := grpcserver.NewRegistryService(
 		store,
-		nil,
 		cfg.HeartbeatIntervalSec,
 		int32(cfg.OfflineTTL/time.Second),
 	)
@@ -99,12 +98,6 @@ func main() {
 	registryService.SetTaskRetention(time.Duration(cfg.TaskRetentionDays) * 24 * time.Hour)
 	registryService.SetComputerUseSessionIDPrefix(cfg.ComputerUseSessionIDPrefix)
 	registryService.ConfigureProxy(cfg.ProxyEnabled, cfg.ProxyAllowedWorkerCIDRs, cfg.ProxyAllowedWorkerPorts, cfg.ProxyAllowedDirectDomains)
-	restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	if err := registryService.RestoreTerminalSessionRoutes(restoreCtx, time.Now()); err != nil {
-		restoreCancel()
-		fatal("failed to restore terminal session routes", "error", err)
-	}
-	restoreCancel()
 	grpcSrv := grpcserver.NewServer(registryService)
 	httpHandler := httpapi.NewWorkerHandler(
 		store,

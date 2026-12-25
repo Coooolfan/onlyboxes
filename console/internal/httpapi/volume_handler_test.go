@@ -28,7 +28,7 @@ func TestVolumeAPIUsesExecutionTokenAndAccountScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15)
+	svc := grpcserver.NewRegistryService(store, 5, 15)
 	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc)
 	handler.SetRegistryService(svc)
 	router := mustNewRouter(t, handler, auth.ConsoleAuth, auth.MCPAuth, auth.APIKeyAuth)

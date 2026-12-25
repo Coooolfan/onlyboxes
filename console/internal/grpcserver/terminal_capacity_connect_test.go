@@ -38,7 +38,7 @@ func TestActiveSessionTerminalCapacityPresence(t *testing.T) {
 func TestConnectInitializesAndHeartbeatUpdatesTerminalCapacity(t *testing.T) {
 	store := registrytest.NewStore(t)
 	now := time.Unix(1_700_200_100, 0)
-	svc := NewRegistryService(store, map[string]string{"node-1": "secret-1"}, 5, 15)
+	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-1": "secret-1"}, 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	client, cleanup := newBufClient(t, svc)
 	defer cleanup()
@@ -90,7 +90,8 @@ func TestConnectInitializesAndHeartbeatUpdatesTerminalCapacity(t *testing.T) {
 
 func TestReconnectReplacesTerminalCapacityBeforeFirstHeartbeat(t *testing.T) {
 	now := time.Unix(1_700_200_150, 0)
-	svc := NewRegistryService(
+	svc := newTestRegistryServiceWithCredentials(
+		t,
 		registrytest.NewStore(t),
 		map[string]string{"node-1": "secret-1"},
 		5,
@@ -168,7 +169,7 @@ func TestValidateHelloRejectsNegativeTerminalCapacity(t *testing.T) {
 func TestHandleHeartbeatRejectsNegativeActiveSessionCount(t *testing.T) {
 	store := registrytest.NewStore(t)
 	now := time.Unix(1_700_200_200, 0)
-	svc := NewRegistryService(store, nil, 5, 15)
+	svc := NewRegistryService(store, 5, 15)
 	svc.nowFn = func() time.Time { return now }
 	hello := &registryv1.ConnectHello{
 		NodeId: "node-1",
@@ -177,7 +178,7 @@ func TestHandleHeartbeatRejectsNegativeActiveSessionCount(t *testing.T) {
 			ActiveSessionCount: 3,
 		},
 	}
-	if err := store.Upsert(hello, "session-1", now); err != nil {
+	if err := store.Upsert(hello, now); err != nil {
 		t.Fatalf("upsert worker: %v", err)
 	}
 	session := newActiveSessionAt("node-1", "session-1", hello, now)
@@ -207,7 +208,7 @@ func TestLegacyHeartbeatUpdatesActiveCountWithoutClaimingCapacityKnown(t *testin
 
 func TestInflightStatsExposeTerminalCapacityPresence(t *testing.T) {
 	now := time.Unix(1_700_200_350, 0)
-	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	addTerminalCapacityTestWorker(t, svc, "known", now, terminalCapacity(4, 3))
 	addTerminalCapacityTestWorker(t, svc, "legacy", now, nil)
 
@@ -229,7 +230,7 @@ func TestResolveWorkerSysHelloDropsTerminalCapacity(t *testing.T) {
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "owner-a")
 	now := time.Unix(1_700_200_400, 0)
-	if seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
+	if seeded := registrytest.SeedProvisionedWorkers(t, store, []registry.ProvisionedWorker{
 		{
 			NodeID:     "node-sys",
 			OwnerID:    "owner-a",
@@ -238,7 +239,7 @@ func TestResolveWorkerSysHelloDropsTerminalCapacity(t *testing.T) {
 	}, now, 15*time.Second); seeded != 1 {
 		t.Fatalf("expected one seeded worker, got %d", seeded)
 	}
-	svc := NewRegistryService(store, nil, 5, 15)
+	svc := NewRegistryService(store, 5, 15)
 
 	resolved, err := svc.resolveHelloByWorkerType(&registryv1.ConnectHello{
 		NodeId: "node-sys",

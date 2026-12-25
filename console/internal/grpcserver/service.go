@@ -3,7 +3,6 @@ package grpcserver
 import (
 	"context"
 	"errors"
-	"maps"
 	"net/netip"
 	"strings"
 	"sync"
@@ -21,7 +20,7 @@ const (
 	echoCapabilityName                = "echo"
 	defaultEchoTimeout                = 5 * time.Second
 	defaultCloseMessage               = "session closed"
-	defaultCapabilityMaxInflight      = 4
+	defaultCapabilityMaxInflight      = int(registry.DefaultCapabilityMaxInflight)
 	maxProvisioningCreateAttempts     = 8
 	heartbeatAckEnqueueTimeout        = 500 * time.Millisecond
 	controlOutboundBufferSize         = 32
@@ -57,9 +56,7 @@ type RegistryService struct {
 	registryv1.UnimplementedWorkerRegistryServiceServer
 
 	store                      *registry.Store
-	credentialsMu              sync.RWMutex
-	credentials                map[string]string
-	credentialHashAlgo         string
+	hasherMu                   sync.RWMutex
 	hasher                     *persistence.Hasher
 	heartbeatIntervalSec       int32
 	offlineTTLSec              int32
@@ -80,9 +77,11 @@ type RegistryService struct {
 	sessions   map[string]*activeSession
 	roundRobin uint64
 
+	// Confirmed terminal session routes live exclusively in SQLite via
+	// terminalRouteStore. terminalRouteReservations tracks only in-flight
+	// provisional first-dispatch reservations before confirmation.
 	terminalRoutesMu             sync.RWMutex
-	terminalSessionToNode        map[string]terminalSessionRoute
-	terminalNodeToSessionIDIndex map[string]map[string]struct{}
+	terminalRouteReservations    map[string]terminalRouteReservation
 	terminalRouteReservationSeq  uint64
 	terminalRouteTTL             time.Duration
 	terminalRouteStore           terminalSessionRouteStore
@@ -103,18 +102,16 @@ type RegistryService struct {
 
 func NewRegistryService(
 	store *registry.Store,
-	initialCredentials map[string]string,
 	heartbeatIntervalSec int32,
 	offlineTTLSec int32,
 ) *RegistryService {
-	credentialCopy := maps.Clone(initialCredentials)
-	if credentialCopy == nil {
-		credentialCopy = map[string]string{}
+	var hasher *persistence.Hasher
+	if store != nil && store.Persistence() != nil {
+		hasher = store.Persistence().Hasher
 	}
-	return &RegistryService{
+	svc := &RegistryService{
 		store:                        store,
-		credentials:                  credentialCopy,
-		credentialHashAlgo:           "legacy-plain",
+		hasher:                       hasher,
 		heartbeatIntervalSec:         heartbeatIntervalSec,
 		offlineTTLSec:                offlineTTLSec,
 		workerConnectionPolicy:       registry.WorkerConnectionConflictPolicyReplace,
@@ -126,14 +123,50 @@ func NewRegistryService(
 		taskRetention:                defaultTaskRetentionWindow,
 		computerUseSessionIDPrefix:   defaultComputerUseSessionIDPrefix,
 		sessions:                     make(map[string]*activeSession),
-		terminalSessionToNode:        make(map[string]terminalSessionRoute),
-		terminalNodeToSessionIDIndex: make(map[string]map[string]struct{}),
+		terminalRouteReservations:    make(map[string]terminalRouteReservation),
 		terminalRouteTTL:             defaultTerminalRouteTTL,
 		terminalRouteStore:           store,
 		tasks:                        make(map[string]*taskRecord),
 		taskRequestReservations:      make(map[string]struct{}),
 		criticalPersistenceFailureFn: func(error) {},
 	}
+	if store != nil {
+		store.SetOnlineNodesProvider(svc.OnlineNodeIDs)
+	}
+	return svc
+}
+
+func (s *RegistryService) OnlineNodeIDs(now time.Time) map[string]struct{} {
+	if s == nil {
+		return map[string]struct{}{}
+	}
+	if now.IsZero() {
+		now = s.nowFn()
+	}
+	offlineTTL := time.Duration(s.offlineTTLSec) * time.Second
+
+	s.sessionsMu.RLock()
+	defer s.sessionsMu.RUnlock()
+
+	online := make(map[string]struct{}, len(s.sessions))
+	for nodeID, session := range s.sessions {
+		if session == nil {
+			continue
+		}
+		select {
+		case <-session.done:
+			continue
+		default:
+		}
+		if offlineTTL > 0 {
+			lastHeartbeat := time.UnixMilli(session.lastHeartbeatUnixMs.Load())
+			if now.Sub(lastHeartbeat) > offlineTTL {
+				continue
+			}
+		}
+		online[nodeID] = struct{}{}
+	}
+	return online
 }
 
 func (s *RegistryService) SetComputerUseSessionIDPrefix(prefix string) {

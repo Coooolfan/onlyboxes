@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
@@ -98,9 +99,9 @@ func TestListWorkersPaginationAndFilter(t *testing.T) {
 	store := registrytest.NewStore(t)
 	base := time.Unix(1_700_000_100, 0)
 
-	store.Upsert(&registryv1.ConnectHello{NodeId: "node-2", NodeName: "node-2"}, "session-2", base)
-	store.Upsert(&registryv1.ConnectHello{NodeId: "node-1", NodeName: "node-1"}, "session-1", base.Add(10*time.Second))
-	store.Upsert(&registryv1.ConnectHello{NodeId: "node-3", NodeName: "node-3"}, "session-3", base.Add(12*time.Second))
+	store.Upsert(&registryv1.ConnectHello{NodeId: "node-2", NodeName: "node-2"}, base)
+	store.Upsert(&registryv1.ConnectHello{NodeId: "node-1", NodeName: "node-1"}, base.Add(10*time.Second))
+	store.Upsert(&registryv1.ConnectHello{NodeId: "node-3", NodeName: "node-3"}, base.Add(12*time.Second))
 
 	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)
 	handler.nowFn = func() time.Time {
@@ -257,18 +258,18 @@ func TestListWorkersScopesToOwnWorkerSysForNonAdmin(t *testing.T) {
 	registrytest.SeedAccount(t, store, "acc-member-1")
 	registrytest.SeedAccount(t, store, "acc-other-1")
 	now := time.Unix(1_700_000_200, 0)
-	store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
+	registrytest.SeedProvisionedWorkers(t, store, []registry.ProvisionedWorker{
 		{NodeID: "node-own-sys", OwnerID: "acc-member-1", WorkerType: registry.WorkerTypeSys},
 		{NodeID: "node-own-normal", OwnerID: "acc-member-1", WorkerType: registry.WorkerTypeNormal},
 		{NodeID: "node-other-sys", OwnerID: "acc-other-1", WorkerType: registry.WorkerTypeSys},
 	}, now, 15*time.Second)
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-sys"}, "session-own-sys", now); err != nil {
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-sys"}, now); err != nil {
 		t.Fatalf("seed own sys worker: %v", err)
 	}
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-normal"}, "session-own-normal", now); err != nil {
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-normal"}, now); err != nil {
 		t.Fatalf("seed own normal worker: %v", err)
 	}
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-other-sys"}, "session-other-sys", now); err != nil {
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-other-sys"}, now); err != nil {
 		t.Fatalf("seed other sys worker: %v", err)
 	}
 
@@ -303,14 +304,14 @@ func TestDeleteWorkerScopesToOwnWorkerSysForNonAdmin(t *testing.T) {
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "acc-member-1")
 	now := time.Unix(1_700_000_250, 0)
-	store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
+	registrytest.SeedProvisionedWorkers(t, store, []registry.ProvisionedWorker{
 		{NodeID: "node-own-sys", OwnerID: "acc-member-1", WorkerType: registry.WorkerTypeSys},
 		{NodeID: "node-own-normal", OwnerID: "acc-member-1", WorkerType: registry.WorkerTypeNormal},
 	}, now, 15*time.Second)
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-sys"}, "session-own-sys", now); err != nil {
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-sys"}, now); err != nil {
 		t.Fatalf("seed own sys worker: %v", err)
 	}
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-normal"}, "session-own-normal", now); err != nil {
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-normal"}, now); err != nil {
 		t.Fatalf("seed own normal worker: %v", err)
 	}
 
@@ -668,7 +669,7 @@ func TestDeleteTrustedTokenSuccess(t *testing.T) {
 func TestWorkerHandlersFailClosedWithoutValidSession(t *testing.T) {
 	store := registrytest.NewStore(t)
 	now := time.Unix(1_700_000_300, 0)
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-secret-tenant"}, "sess-1", now); err != nil {
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-secret-tenant"}, now); err != nil {
 		t.Fatalf("seed worker: %v", err)
 	}
 	provisioning := &fakeWorkerProvisioning{
@@ -726,12 +727,21 @@ func TestWorkerHandlersFailClosedWithoutValidSession(t *testing.T) {
 
 func TestRequireAuthFailsClosedOnInvalidSessionAccount(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	bundle.ConsoleAuth.sessionMu.Lock()
-	bundle.ConsoleAuth.sessions["corrupted-session-id"] = accountSessionState{
-		Account:   SessionAccount{AccountID: testDashboardAccountID, Username: "   "},
-		ExpiresAt: time.Now().Add(time.Hour),
+	nowMS := time.Now().UnixMilli()
+	if _, err := bundle.DB.SQL.ExecContext(context.Background(), `
+		INSERT INTO accounts (account_id, username, username_key, password_hash, hash_algo, is_admin, created_at_unix_ms, updated_at_unix_ms)
+		VALUES ('acc-corrupted', '   ', 'corrupted-key', 'hash', 'bcrypt', 0, ?, ?)
+	`, nowMS, nowMS); err != nil {
+		t.Fatalf("insert corrupted account: %v", err)
 	}
-	bundle.ConsoleAuth.sessionMu.Unlock()
+	if err := bundle.DB.Queries.InsertDashboardSession(context.Background(), sqlc.InsertDashboardSessionParams{
+		SessionID:       "corrupted-session-id",
+		AccountID:       "acc-corrupted",
+		ExpiresAtUnixMs: time.Now().Add(time.Hour).UnixMilli(),
+		CreatedAtUnixMs: nowMS,
+	}); err != nil {
+		t.Fatalf("insert dashboard session: %v", err)
+	}
 
 	handlerCalled := false
 	gin.SetMode(gin.TestMode)
@@ -756,7 +766,7 @@ func TestRequireAuthFailsClosedOnInvalidSessionAccount(t *testing.T) {
 
 func TestPaginationOverflowRejectedWithoutPanic(t *testing.T) {
 	store := registrytest.NewStore(t)
-	store.Upsert(&registryv1.ConnectHello{NodeId: "node-1", NodeName: "node-1"}, "session-1", time.Now())
+	store.Upsert(&registryv1.ConnectHello{NodeId: "node-1", NodeName: "node-1"}, time.Now())
 
 	bundle := newTestAuthBundle(t, false)
 	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)

@@ -17,7 +17,7 @@ import (
 
 func TestDirectProxyAuthorizationResolvesE2BOriginThroughWorker(t *testing.T) {
 	now := time.UnixMilli(1_730_000_000_000)
-	service := NewRegistryService(nil, nil, 5, 15)
+	service := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	service.nowFn = func() time.Time { return now }
 	service.ConfigureProxy(true, nil, nil, []string{"e2b.app"})
 	hello := &registryv1.ConnectHello{
@@ -65,7 +65,7 @@ func TestDirectProxyAuthorizationResolvesE2BOriginThroughWorker(t *testing.T) {
 }
 
 func TestDirectProxyCapabilityCannotBeSubmittedAsUserTask(t *testing.T) {
-	service := NewRegistryService(nil, nil, 5, 15)
+	service := NewRegistryService(nil, 5, 15)
 	_, err := service.SubmitTask(context.Background(), SubmitTaskRequest{
 		OwnerID: "owner-a", Capability: "terminalProxy", InputJSON: []byte(`{"session_id":"other-owner-session","port":8080}`),
 	})
@@ -76,11 +76,17 @@ func TestDirectProxyCapabilityCannotBeSubmittedAsUserTask(t *testing.T) {
 
 func TestRejectedProxyReconnectDoesNotChangeTerminalRouteRecoveryState(t *testing.T) {
 	now := time.UnixMilli(1_730_000_000_000)
-	service := NewRegistryService(registrytest.NewStore(t), map[string]string{"worker-1": "worker-secret"}, 5, 15)
+	service := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"worker-1": "worker-secret"}, 5, 15)
 	service.nowFn = func() time.Time { return now }
 	service.ConfigureProxy(true, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, []uint16{8091}, []string{"e2b.app"})
 	scopedSessionID := scopeTerminalSessionID("owner-a", "session-a")
 	service.bindTerminalSessionRoute(scopedSessionID, "worker-1", now)
+	existingSession := newActiveSessionAt("worker-1", "worker-existing", &registryv1.ConnectHello{
+		NodeId:       "worker-1",
+		Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec}},
+	}, now)
+	existingSession.markRecoveryComplete()
+	service.swapSession(existingSession)
 
 	client, cleanup := newBufClient(t, service)
 	defer cleanup()
@@ -113,7 +119,7 @@ func TestRejectedProxyReconnectDoesNotChangeTerminalRouteRecoveryState(t *testin
 
 func TestProxySessionResolveAndAuthorize(t *testing.T) {
 	now := time.UnixMilli(1_730_000_000_000)
-	service := NewRegistryService(nil, nil, 5, 15)
+	service := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	service.nowFn = func() time.Time { return now }
 	service.ConfigureProxy(true, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, []uint16{8091}, []string{"e2b.app"})
 
@@ -125,6 +131,7 @@ func TestProxySessionResolveAndAuthorize(t *testing.T) {
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec}},
 	}
 	session := newActiveSessionAt("worker-1", "worker-connection", hello, now)
+	session.markRecoveryComplete()
 	if err := service.configureSessionProxy(session, hello, "worker-secret"); err != nil {
 		t.Fatalf("configure session proxy: %v", err)
 	}
@@ -164,9 +171,9 @@ func TestProxySessionResolveAndAuthorize(t *testing.T) {
 		t.Fatalf("unexpected token expiry %d", claims.ExpiresAtUnixMs)
 	}
 
-	route := service.terminalSessionToNode[scopedSessionID]
-	if route.LastUsedUnixMs != now.UnixMilli() {
-		t.Fatalf("proxy authorization must not renew terminal route")
+	route, ok := service.terminalSessionRouteSnapshot(scopedSessionID, now)
+	if !ok || route.LastUsedUnixMs != now.UnixMilli() {
+		t.Fatalf("proxy authorization must not renew terminal route: %#v ok=%v", route, ok)
 	}
 }
 
@@ -231,11 +238,8 @@ func TestProxySessionRejectsExpiredExactLeaseWithinPruneInterval(t *testing.T) {
 				t.Fatalf("expired exact lease expected session not found, got %v", err)
 			}
 
-			service.terminalRoutesMu.RLock()
-			_, exists := service.terminalSessionToNode[scopedSessionID]
-			service.terminalRoutesMu.RUnlock()
-			if exists {
-				t.Fatal("expired exact lease remained in memory")
+			if _, exists := service.terminalSessionRouteSnapshot(scopedSessionID, expiredAt); exists {
+				t.Fatal("expired exact lease remained active")
 			}
 		})
 	}
@@ -262,11 +266,13 @@ func TestProxySessionRejectsTerminalRoutePendingRecovery(t *testing.T) {
 	now := time.UnixMilli(1_730_000_000_000)
 	service, scopedSessionID := newProxyRegistryServiceForTest(t, now)
 
-	service.terminalRoutesMu.Lock()
-	route := service.terminalSessionToNode[scopedSessionID]
-	route.RecoveryState = terminalSessionRecoveryUnavailable
-	service.terminalSessionToNode[scopedSessionID] = route
-	service.terminalRoutesMu.Unlock()
+	// Replace with an active session that has not completed recovery yet.
+	recovering := newActiveSessionAt("worker-1", "worker-recovering", &registryv1.ConnectHello{
+		NodeId:       "worker-1",
+		Labels:       map[string]string{proxytoken.ProxyEndpointLabel: "10.0.2.15:8091"},
+		Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec}},
+	}, now)
+	service.swapSession(recovering)
 
 	if _, err := service.ResolveProxySession("owner-a", "session-a", now); !errors.Is(err, ErrProxySessionNotFound) {
 		t.Fatalf("expected recovering session to be unavailable for route creation, got %v", err)
@@ -331,8 +337,7 @@ func TestValidateDirectProxyURLRestrictsDomain(t *testing.T) {
 
 func newProxyRegistryServiceForTest(t *testing.T, now time.Time) (*RegistryService, string) {
 	t.Helper()
-	service := NewRegistryService(nil, nil, 5, 15)
-	service.terminalRouteStore = nil
+	service := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	service.nowFn = func() time.Time { return now }
 	service.ConfigureProxy(true, []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}, []uint16{8091}, []string{"e2b.app"})
 	hello := &registryv1.ConnectHello{
@@ -341,6 +346,7 @@ func newProxyRegistryServiceForTest(t *testing.T, now time.Time) (*RegistryServi
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec}},
 	}
 	session := newActiveSessionAt("worker-1", "worker-connection", hello, now)
+	session.markRecoveryComplete()
 	if err := service.configureSessionProxy(session, hello, "worker-secret"); err != nil {
 		t.Fatalf("configure session proxy: %v", err)
 	}

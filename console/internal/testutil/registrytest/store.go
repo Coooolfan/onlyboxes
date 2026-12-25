@@ -69,10 +69,38 @@ func SeedWorker(t testing.TB, store *registry.Store, nodeID string) {
 	nowMS := time.Now().UnixMilli()
 	if _, err := store.Persistence().SQL.ExecContext(context.Background(), `
 		INSERT OR IGNORE INTO worker_nodes (
-			node_id, session_id, provisioned, owner_id, worker_type,
+			node_id, provisioned, owner_id, worker_type,
 			node_name, executor_kind, version, registered_at_unix_ms, last_seen_at_unix_ms
-		) VALUES (?, '', 1, NULL, '', ?, '', '', ?, ?)
+		) VALUES (?, 1, NULL, '', ?, '', '', ?, ?)
 	`, nodeID, nodeID, nowMS, nowMS); err != nil {
 		t.Fatalf("seed worker %q: %v", nodeID, err)
 	}
+}
+
+func SeedWorkerWithSecret(t testing.TB, store *registry.Store, nodeID string, secret string) {
+	t.Helper()
+	SeedWorker(t, store, nodeID)
+	if store.Persistence().Hasher == nil {
+		t.Fatalf("seed worker credential requires store hasher")
+	}
+	hash := store.Persistence().Hasher.Hash(strings.TrimSpace(secret))
+	store.PutCredentialHashIfAbsent(nodeID, hash, persistence.HashAlgorithmHMACSHA256, time.Now())
+}
+
+func SeedProvisionedWorkers(t testing.TB, store *registry.Store, workers []registry.ProvisionedWorker, now time.Time, offlineTTL time.Duration) int {
+	t.Helper()
+	added := 0
+	for _, worker := range workers {
+		if strings.TrimSpace(worker.OwnerID) != "" {
+			SeedAccount(t, store, worker.OwnerID)
+		}
+		inserted, err := store.SeedProvisionedWorker(worker, now, offlineTTL)
+		if err != nil {
+			t.Fatalf("seed provisioned worker %q: %v", worker.NodeID, err)
+		}
+		if inserted {
+			added++
+		}
+	}
+	return added
 }

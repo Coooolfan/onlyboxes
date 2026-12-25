@@ -10,53 +10,6 @@ import (
 	"database/sql"
 )
 
-const clearAllWorkerSessions = `-- name: ClearAllWorkerSessions :execrows
-UPDATE worker_nodes
-SET session_id = ''
-WHERE session_id <> ''
-`
-
-func (q *Queries) ClearAllWorkerSessions(ctx context.Context) (int64, error) {
-	result, err := q.db.ExecContext(ctx, clearAllWorkerSessions)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
-const clearWorkerSessionByNode = `-- name: ClearWorkerSessionByNode :execrows
-UPDATE worker_nodes
-SET session_id = ''
-WHERE node_id = ?
-`
-
-func (q *Queries) ClearWorkerSessionByNode(ctx context.Context, nodeID string) (int64, error) {
-	result, err := q.db.ExecContext(ctx, clearWorkerSessionByNode, nodeID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
-const clearWorkerSessionByNodeAndSession = `-- name: ClearWorkerSessionByNodeAndSession :execrows
-UPDATE worker_nodes
-SET session_id = ''
-WHERE node_id = ? AND session_id = ?
-`
-
-type ClearWorkerSessionByNodeAndSessionParams struct {
-	NodeID    string `json:"node_id"`
-	SessionID string `json:"session_id"`
-}
-
-func (q *Queries) ClearWorkerSessionByNodeAndSession(ctx context.Context, arg ClearWorkerSessionByNodeAndSessionParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, clearWorkerSessionByNodeAndSession, arg.NodeID, arg.SessionID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
 const deleteOfflineRuntimeWorkers = `-- name: DeleteOfflineRuntimeWorkers :execrows
 DELETE FROM worker_nodes
 WHERE provisioned = 0
@@ -150,7 +103,6 @@ func (q *Queries) GetWorkerCredentialByNode(ctx context.Context, nodeID string) 
 const getWorkerNodeByID = `-- name: GetWorkerNodeByID :one
 SELECT
     node_id,
-    session_id,
     provisioned,
     owner_id,
     worker_type,
@@ -169,7 +121,6 @@ func (q *Queries) GetWorkerNodeByID(ctx context.Context, nodeID string) (WorkerN
 	var i WorkerNode
 	err := row.Scan(
 		&i.NodeID,
-		&i.SessionID,
 		&i.Provisioned,
 		&i.OwnerID,
 		&i.WorkerType,
@@ -185,7 +136,6 @@ func (q *Queries) GetWorkerNodeByID(ctx context.Context, nodeID string) (WorkerN
 const insertProvisionedWorkerNodeIfAbsent = `-- name: InsertProvisionedWorkerNodeIfAbsent :execrows
 INSERT INTO worker_nodes (
     node_id,
-    session_id,
     provisioned,
     owner_id,
     worker_type,
@@ -194,7 +144,7 @@ INSERT INTO worker_nodes (
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, '', 1, ?, ?, ?, '', '', ?, ?)
+) VALUES (?, 1, ?, ?, ?, '', '', ?, ?)
 ON CONFLICT(node_id) DO NOTHING
 `
 
@@ -295,92 +245,6 @@ type InsertWorkerLabelParams struct {
 func (q *Queries) InsertWorkerLabel(ctx context.Context, arg InsertWorkerLabelParams) error {
 	_, err := q.db.ExecContext(ctx, insertWorkerLabel, arg.NodeID, arg.LabelKey, arg.LabelValue)
 	return err
-}
-
-const listOnlineWorkerNodeIDsByCapability = `-- name: ListOnlineWorkerNodeIDsByCapability :many
-SELECT wn.node_id
-FROM worker_nodes wn
-JOIN worker_capabilities wc ON wc.node_id = wn.node_id
-WHERE LOWER(wc.capability_name) = ?
-  AND wn.last_seen_at_unix_ms >= ?
-  AND wn.session_id <> ''
-ORDER BY wn.node_id ASC
-`
-
-type ListOnlineWorkerNodeIDsByCapabilityParams struct {
-	CapabilityName   string `json:"capability_name"`
-	LastSeenAtUnixMs int64  `json:"last_seen_at_unix_ms"`
-}
-
-func (q *Queries) ListOnlineWorkerNodeIDsByCapability(ctx context.Context, arg ListOnlineWorkerNodeIDsByCapabilityParams) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, listOnlineWorkerNodeIDsByCapability, arg.CapabilityName, arg.LastSeenAtUnixMs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []string
-	for rows.Next() {
-		var node_id string
-		if err := rows.Scan(&node_id); err != nil {
-			return nil, err
-		}
-		items = append(items, node_id)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listOnlineWorkerNodeIDsByOwnerTypeAndCapability = `-- name: ListOnlineWorkerNodeIDsByOwnerTypeAndCapability :many
-SELECT wn.node_id
-FROM worker_nodes wn
-JOIN worker_capabilities wc
-  ON wc.node_id = wn.node_id
-WHERE LOWER(wc.capability_name) = ?
-  AND wn.owner_id = ?
-  AND wn.worker_type = ?
-  AND wn.last_seen_at_unix_ms >= ?
-  AND wn.session_id <> ''
-ORDER BY wn.node_id ASC
-`
-
-type ListOnlineWorkerNodeIDsByOwnerTypeAndCapabilityParams struct {
-	CapabilityName   string `json:"capability_name"`
-	OwnerID          string `json:"owner_id"`
-	WorkerType       string `json:"worker_type"`
-	LastSeenAtUnixMs int64  `json:"last_seen_at_unix_ms"`
-}
-
-func (q *Queries) ListOnlineWorkerNodeIDsByOwnerTypeAndCapability(ctx context.Context, arg ListOnlineWorkerNodeIDsByOwnerTypeAndCapabilityParams) ([]string, error) {
-	rows, err := q.db.QueryContext(ctx, listOnlineWorkerNodeIDsByOwnerTypeAndCapability,
-		arg.CapabilityName,
-		arg.OwnerID,
-		arg.WorkerType,
-		arg.LastSeenAtUnixMs,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []string
-	for rows.Next() {
-		var node_id string
-		if err := rows.Scan(&node_id); err != nil {
-			return nil, err
-		}
-		items = append(items, node_id)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
 }
 
 const listWorkerCapabilitiesAll = `-- name: ListWorkerCapabilitiesAll :many
@@ -560,7 +424,6 @@ func (q *Queries) ListWorkerNodeIDsByOwnerAndType(ctx context.Context, arg ListW
 const listWorkerNodesOrdered = `-- name: ListWorkerNodesOrdered :many
 SELECT
     node_id,
-    session_id,
     provisioned,
     owner_id,
     worker_type,
@@ -584,7 +447,6 @@ func (q *Queries) ListWorkerNodesOrdered(ctx context.Context) ([]WorkerNode, err
 		var i WorkerNode
 		if err := rows.Scan(
 			&i.NodeID,
-			&i.SessionID,
 			&i.Provisioned,
 			&i.OwnerID,
 			&i.WorkerType,
@@ -607,20 +469,19 @@ func (q *Queries) ListWorkerNodesOrdered(ctx context.Context) ([]WorkerNode, err
 	return items, nil
 }
 
-const updateWorkerHeartbeatBySession = `-- name: UpdateWorkerHeartbeatBySession :execrows
+const updateWorkerLastSeen = `-- name: UpdateWorkerLastSeen :execrows
 UPDATE worker_nodes
 SET last_seen_at_unix_ms = ?
-WHERE node_id = ? AND session_id = ?
+WHERE node_id = ?
 `
 
-type UpdateWorkerHeartbeatBySessionParams struct {
+type UpdateWorkerLastSeenParams struct {
 	LastSeenAtUnixMs int64  `json:"last_seen_at_unix_ms"`
 	NodeID           string `json:"node_id"`
-	SessionID        string `json:"session_id"`
 }
 
-func (q *Queries) UpdateWorkerHeartbeatBySession(ctx context.Context, arg UpdateWorkerHeartbeatBySessionParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, updateWorkerHeartbeatBySession, arg.LastSeenAtUnixMs, arg.NodeID, arg.SessionID)
+func (q *Queries) UpdateWorkerLastSeen(ctx context.Context, arg UpdateWorkerLastSeenParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateWorkerLastSeen, arg.LastSeenAtUnixMs, arg.NodeID)
 	if err != nil {
 		return 0, err
 	}
@@ -630,7 +491,6 @@ func (q *Queries) UpdateWorkerHeartbeatBySession(ctx context.Context, arg Update
 const upsertWorkerNode = `-- name: UpsertWorkerNode :exec
 INSERT INTO worker_nodes (
     node_id,
-    session_id,
     provisioned,
     owner_id,
     worker_type,
@@ -639,9 +499,8 @@ INSERT INTO worker_nodes (
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(node_id) DO UPDATE SET
-    session_id = excluded.session_id,
     provisioned = excluded.provisioned,
     owner_id = excluded.owner_id,
     worker_type = excluded.worker_type,
@@ -654,7 +513,6 @@ ON CONFLICT(node_id) DO UPDATE SET
 
 type UpsertWorkerNodeParams struct {
 	NodeID             string         `json:"node_id"`
-	SessionID          string         `json:"session_id"`
 	Provisioned        int64          `json:"provisioned"`
 	OwnerID            sql.NullString `json:"owner_id"`
 	WorkerType         string         `json:"worker_type"`
@@ -668,7 +526,6 @@ type UpsertWorkerNodeParams struct {
 func (q *Queries) UpsertWorkerNode(ctx context.Context, arg UpsertWorkerNodeParams) error {
 	_, err := q.db.ExecContext(ctx, upsertWorkerNode,
 		arg.NodeID,
-		arg.SessionID,
 		arg.Provisioned,
 		arg.OwnerID,
 		arg.WorkerType,

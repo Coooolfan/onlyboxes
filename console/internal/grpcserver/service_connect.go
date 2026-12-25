@@ -2,7 +2,6 @@ package grpcserver
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"io"
 	"log/slog"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
-	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -39,7 +37,7 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 		return err
 	}
 
-	secret, credentialFromStore, ok := s.lookupCredential(hello.GetNodeId())
+	secretHash, ok := s.lookupCredentialHash(hello.GetNodeId())
 	if !ok {
 		return status.Error(codes.Unauthenticated, "unknown worker_id")
 	}
@@ -48,16 +46,11 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 	if workerSecret == "" {
 		return status.Error(codes.Unauthenticated, "worker_secret is required")
 	}
-	hasher := func() *persistence.Hasher {
-		s.credentialsMu.RLock()
-		defer s.credentialsMu.RUnlock()
-		return s.hasher
-	}()
-	if hasher != nil {
-		if !hasher.Equal(secret, workerSecret) {
-			return status.Error(codes.Unauthenticated, "invalid worker credential")
-		}
-	} else if subtle.ConstantTimeCompare([]byte(secret), []byte(workerSecret)) != 1 {
+	hasher := s.credentialHasher()
+	if hasher == nil {
+		return status.Error(codes.Internal, "worker credential hasher is unavailable")
+	}
+	if !hasher.Equal(secretHash, workerSecret) {
 		return status.Error(codes.Unauthenticated, "invalid worker credential")
 	}
 	resolvedHello, err := s.resolveHelloByWorkerType(hello)
@@ -89,24 +82,19 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 	}
 	session.setRecoveryCandidates(recoveryCandidates)
 	logTerminalSessionCapacityInvariant(session.nodeID, session.terminalSessionCapacitySnapshot())
+
+	if upsertErr := s.store.UpsertIfCredentialExists(hello, secretHash, now); upsertErr != nil {
+		if errors.Is(upsertErr, registry.ErrWorkerCredentialMissing) {
+			return status.Error(codes.Unauthenticated, "worker credential revoked")
+		}
+		return status.Error(codes.Internal, "failed to persist worker registration")
+	}
+
 	if s.workerConnectionPolicy != registry.WorkerConnectionConflictPolicyReject {
 		replaced := s.swapSession(session)
 		if replaced != nil {
 			replaced.close(status.Error(codes.FailedPrecondition, "session replaced by a newer connection"))
 		}
-	}
-
-	var upsertErr error
-	if credentialFromStore {
-		upsertErr = s.store.UpsertIfCredentialExists(hello, sessionID, secret, now)
-	} else {
-		upsertErr = s.store.Upsert(hello, sessionID, now)
-	}
-	if upsertErr != nil {
-		if errors.Is(upsertErr, registry.ErrWorkerCredentialMissing) {
-			return status.Error(codes.Unauthenticated, "worker credential revoked")
-		}
-		return status.Error(codes.Internal, "failed to persist worker registration")
 	}
 
 	if err := session.enqueueControl(stream.Context(), newConnectAck(sessionID, s.heartbeatIntervalSec, volumeConfig, recoveryCandidates...)); err != nil {
@@ -278,13 +266,14 @@ func (s *RegistryService) handleHeartbeat(ctx context.Context, session *activeSe
 		return status.Error(codes.InvalidArgument, "active_session_count must be non-negative")
 	}
 
+	if heartbeat.GetSessionId() != session.sessionID || s.getSession(session.nodeID) != session {
+		return status.Error(codes.FailedPrecondition, "session is outdated")
+	}
+
 	now := s.nowFn()
-	if err := s.store.TouchWithSession(heartbeat.GetNodeId(), heartbeat.GetSessionId(), now); err != nil {
+	if err := s.store.TouchLastSeen(heartbeat.GetNodeId(), now); err != nil {
 		if errors.Is(err, registry.ErrNodeNotFound) {
 			return status.Error(codes.NotFound, "node not found")
-		}
-		if errors.Is(err, registry.ErrSessionMismatch) {
-			return status.Error(codes.FailedPrecondition, "session is outdated")
 		}
 		return status.Error(codes.Internal, "failed to update heartbeat")
 	}
@@ -411,7 +400,7 @@ func (s *RegistryService) removeSession(session *activeSession) {
 	if session == nil {
 		return
 	}
-	shouldClearStoreSession := false
+	removed := false
 
 	func() {
 		s.sessionsMu.Lock()
@@ -424,30 +413,17 @@ func (s *RegistryService) removeSession(session *activeSession) {
 			return
 		}
 		delete(s.sessions, session.nodeID)
-		shouldClearStoreSession = true
+		removed = true
 	}()
-	if !shouldClearStoreSession {
+	if !removed {
 		return
 	}
-	unavailable := s.markTerminalSessionRoutesUnavailable(session.nodeID)
+	s.clearTerminalRouteReservationsByNode(session.nodeID)
 	slog.Info(
-		"terminal session routes unavailable",
+		"worker session disconnected",
+		"node_id", session.nodeID,
 		"executor_kind", session.executorKind,
-		"unavailable_route_count", unavailable,
 	)
-	if s.store != nil {
-		if err := s.store.ClearSession(session.nodeID, session.sessionID); err != nil {
-			slog.Error(
-				"failed to clear worker session by node+session",
-				"node_id",
-				session.nodeID,
-				"session_id",
-				session.sessionID,
-				"error",
-				err,
-			)
-		}
-	}
 }
 
 func writerLoop(stream grpc.BidiStreamingServer[registryv1.ConnectRequest, registryv1.ConnectResponse], session *activeSession) error {

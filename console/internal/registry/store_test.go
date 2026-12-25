@@ -26,7 +26,7 @@ func TestStoreRegisterOverwrite(t *testing.T) {
 		}},
 		Labels:  map[string]string{"zone": "a"},
 		Version: "v1",
-	}, "session-a", start)
+	}, start)
 
 	store.Upsert(&registryv1.ConnectHello{
 		NodeId:       "node-1",
@@ -37,7 +37,7 @@ func TestStoreRegisterOverwrite(t *testing.T) {
 		}},
 		Labels:  map[string]string{"zone": "b"},
 		Version: "v2",
-	}, "session-b", start.Add(10*time.Second))
+	}, start.Add(10*time.Second))
 
 	items, total := store.List(StatusAll, 1, 10, start.Add(10*time.Second), 15*time.Second)
 	if total != 1 || len(items) != 1 {
@@ -46,8 +46,8 @@ func TestStoreRegisterOverwrite(t *testing.T) {
 	if items[0].NodeName != "node-b" {
 		t.Fatalf("expected latest node name, got %s", items[0].NodeName)
 	}
-	if items[0].SessionID != "session-b" {
-		t.Fatalf("expected latest session, got %s", items[0].SessionID)
+	if len(items[0].Capabilities) != 1 || items[0].Capabilities[0].MaxInflight != DefaultCapabilityMaxInflight {
+		t.Fatalf("expected default max_inflight=%d, got %#v", DefaultCapabilityMaxInflight, items[0].Capabilities)
 	}
 	if !items[0].RegisteredAt.Equal(start.Add(10 * time.Second)) {
 		t.Fatalf("expected registered_at to reset to latest registration")
@@ -60,16 +60,13 @@ func TestStoreRegisterOverwrite(t *testing.T) {
 func TestStoreHeartbeatAndOfflineStatus(t *testing.T) {
 	store := newTestStore(t)
 	start := time.Unix(1_700_000_100, 0)
-	store.Upsert(&registryv1.ConnectHello{NodeId: "node-1", NodeName: "n1"}, "session-1", start)
+	store.Upsert(&registryv1.ConnectHello{NodeId: "node-1", NodeName: "n1"}, start)
 
-	if err := store.TouchWithSession("node-1", "session-1", start.Add(5*time.Second)); err != nil {
+	if err := store.TouchLastSeen("node-1", start.Add(5*time.Second)); err != nil {
 		t.Fatalf("touch should succeed: %v", err)
 	}
-	if err := store.TouchWithSession("missing", "session-x", start.Add(5*time.Second)); err != ErrNodeNotFound {
+	if err := store.TouchLastSeen("missing", start.Add(5*time.Second)); err != ErrNodeNotFound {
 		t.Fatalf("expected ErrNodeNotFound, got %v", err)
-	}
-	if err := store.TouchWithSession("node-1", "session-x", start.Add(5*time.Second)); err != ErrSessionMismatch {
-		t.Fatalf("expected ErrSessionMismatch, got %v", err)
 	}
 
 	onlineItems, _ := store.List(StatusOnline, 1, 10, start.Add(10*time.Second), 15*time.Second)
@@ -79,6 +76,22 @@ func TestStoreHeartbeatAndOfflineStatus(t *testing.T) {
 	offlineItems, _ := store.List(StatusOffline, 1, 10, start.Add(25*time.Second), 15*time.Second)
 	if len(offlineItems) != 1 || offlineItems[0].Status != StatusOffline {
 		t.Fatalf("expected one offline worker")
+	}
+
+	// When an online provider is attached, liveness is governed exclusively by it.
+	store.SetOnlineNodesProvider(func(time.Time) map[string]struct{} {
+		return map[string]struct{}{}
+	})
+	onlineWithProvider, _ := store.List(StatusOnline, 1, 10, start.Add(10*time.Second), 15*time.Second)
+	if len(onlineWithProvider) != 0 {
+		t.Fatalf("expected worker to be offline when absent from online provider, got %d", len(onlineWithProvider))
+	}
+	store.SetOnlineNodesProvider(func(time.Time) map[string]struct{} {
+		return map[string]struct{}{"node-1": {}}
+	})
+	onlineWithProvider, _ = store.List(StatusOnline, 1, 10, start.Add(25*time.Second), 15*time.Second)
+	if len(onlineWithProvider) != 1 || onlineWithProvider[0].Status != StatusOnline {
+		t.Fatalf("expected worker to be online when present in online provider")
 	}
 }
 
@@ -94,9 +107,8 @@ func TestStoreConcurrentAccess(t *testing.T) {
 			nodeID := fmt.Sprintf("node-%d", i%8)
 			for j := 0; j < 100; j++ {
 				now := base.Add(time.Duration(i*j) * time.Millisecond)
-				sessionID := fmt.Sprintf("session-%d", i)
-				store.Upsert(&registryv1.ConnectHello{NodeId: nodeID, NodeName: nodeID}, sessionID, now)
-				_ = store.TouchWithSession(nodeID, sessionID, now.Add(time.Millisecond))
+				store.Upsert(&registryv1.ConnectHello{NodeId: nodeID, NodeName: nodeID}, now)
+				_ = store.TouchLastSeen(nodeID, now.Add(time.Millisecond))
 				_, _ = store.List(StatusAll, 1, 10, now.Add(5*time.Second), 15*time.Second)
 			}
 		}(i)
@@ -113,9 +125,9 @@ func TestStoreStats(t *testing.T) {
 	store := newTestStore(t)
 	now := time.Unix(1_700_001_000, 0)
 
-	store.Upsert(&registryv1.ConnectHello{NodeId: "online-node", NodeName: "online-node"}, "session-online", now.Add(-5*time.Second))
-	store.Upsert(&registryv1.ConnectHello{NodeId: "offline-node-a", NodeName: "offline-node-a"}, "session-a", now.Add(-20*time.Second))
-	store.Upsert(&registryv1.ConnectHello{NodeId: "offline-node-b", NodeName: "offline-node-b"}, "session-b", now.Add(-40*time.Second))
+	store.Upsert(&registryv1.ConnectHello{NodeId: "online-node", NodeName: "online-node"}, now.Add(-5*time.Second))
+	store.Upsert(&registryv1.ConnectHello{NodeId: "offline-node-a", NodeName: "offline-node-a"}, now.Add(-20*time.Second))
+	store.Upsert(&registryv1.ConnectHello{NodeId: "offline-node-b", NodeName: "offline-node-b"}, now.Add(-40*time.Second))
 
 	stats := store.Stats(now, 15*time.Second, 30*time.Second)
 	if stats.Total != 3 {
@@ -136,9 +148,9 @@ func TestStorePruneOffline(t *testing.T) {
 	store := newTestStore(t)
 	now := time.Unix(1_700_002_000, 0)
 
-	store.Upsert(&registryv1.ConnectHello{NodeId: "online-node", NodeName: "online-node"}, "session-online", now.Add(-5*time.Second))
-	store.Upsert(&registryv1.ConnectHello{NodeId: "offline-node-a", NodeName: "offline-node-a"}, "session-a", now.Add(-20*time.Second))
-	store.Upsert(&registryv1.ConnectHello{NodeId: "offline-node-b", NodeName: "offline-node-b"}, "session-b", now.Add(-60*time.Second))
+	store.Upsert(&registryv1.ConnectHello{NodeId: "online-node", NodeName: "online-node"}, now.Add(-5*time.Second))
+	store.Upsert(&registryv1.ConnectHello{NodeId: "offline-node-a", NodeName: "offline-node-a"}, now.Add(-20*time.Second))
+	store.Upsert(&registryv1.ConnectHello{NodeId: "offline-node-b", NodeName: "offline-node-b"}, now.Add(-60*time.Second))
 
 	removed := store.PruneOffline(now, 15*time.Second)
 	if removed != 2 {
@@ -154,11 +166,26 @@ func TestStorePruneOffline(t *testing.T) {
 	}
 }
 
+func seedProvisionedWorkersForTest(t *testing.T, store *Store, workers []ProvisionedWorker, now time.Time, offlineTTL time.Duration) int {
+	t.Helper()
+	added := 0
+	for _, worker := range workers {
+		inserted, err := store.SeedProvisionedWorker(worker, now, offlineTTL)
+		if err != nil {
+			t.Fatalf("seed provisioned worker %s: %v", worker.NodeID, err)
+		}
+		if inserted {
+			added++
+		}
+	}
+	return added
+}
+
 func TestStoreSeedProvisionedWorkersCountsAsOffline(t *testing.T) {
 	store := newTestStore(t)
 	now := time.Unix(1_700_003_000, 0)
 
-	seeded := store.SeedProvisionedWorkers([]ProvisionedWorker{
+	seeded := seedProvisionedWorkersForTest(t, store, []ProvisionedWorker{
 		{NodeID: "seed-node-1"},
 		{NodeID: "seed-node-2"},
 	}, now, 15*time.Second)
@@ -198,7 +225,7 @@ func TestStoreListsMultipleWorkerSysForOwner(t *testing.T) {
 		t.Fatalf("insert account: %v", err)
 	}
 
-	seeded := store.SeedProvisionedWorkers([]ProvisionedWorker{
+	seeded := seedProvisionedWorkersForTest(t, store, []ProvisionedWorker{
 		{
 			NodeID:     "node-sys-1",
 			OwnerID:    "owner-a",
@@ -224,10 +251,10 @@ func TestStorePruneOfflineKeepsProvisionedWorkers(t *testing.T) {
 	store := newTestStore(t)
 	now := time.Unix(1_700_004_000, 0)
 
-	store.SeedProvisionedWorkers([]ProvisionedWorker{
+	seedProvisionedWorkersForTest(t, store, []ProvisionedWorker{
 		{NodeID: "seed-node-1"},
 	}, now, 15*time.Second)
-	store.Upsert(&registryv1.ConnectHello{NodeId: "offline-runtime-node"}, "session-offline", now.Add(-30*time.Second))
+	store.Upsert(&registryv1.ConnectHello{NodeId: "offline-runtime-node"}, now.Add(-30*time.Second))
 
 	removed := store.PruneOffline(now, 15*time.Second)
 	if removed != 1 {
@@ -254,17 +281,17 @@ func TestStoreListOnlineNodeIDsByCapability(t *testing.T) {
 		NodeId:       "echo-node",
 		NodeName:     "echo-node",
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: "echo"}},
-	}, "session-echo", now.Add(-2*time.Second))
+	}, now.Add(-2*time.Second))
 	store.Upsert(&registryv1.ConnectHello{
 		NodeId:       "build-node",
 		NodeName:     "build-node",
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: "build"}},
-	}, "session-build", now.Add(-2*time.Second))
+	}, now.Add(-2*time.Second))
 	store.Upsert(&registryv1.ConnectHello{
 		NodeId:       "offline-echo-node",
 		NodeName:     "offline-echo-node",
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: "echo"}},
-	}, "session-offline", now.Add(-40*time.Second))
+	}, now.Add(-40*time.Second))
 
 	nodeIDs := store.ListOnlineNodeIDsByCapability("echo", now, 15*time.Second)
 	if len(nodeIDs) != 1 {
@@ -279,7 +306,7 @@ func TestStoreDelete(t *testing.T) {
 	store := newTestStore(t)
 	now := time.Unix(1_700_006_000, 0)
 
-	store.SeedProvisionedWorkers([]ProvisionedWorker{
+	seedProvisionedWorkersForTest(t, store, []ProvisionedWorker{
 		{NodeID: "node-delete-1"},
 	}, now, 15*time.Second)
 
@@ -323,22 +350,9 @@ END`,
 		NodeId:       "node-upsert-fail",
 		NodeName:     "node-upsert-fail",
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: "echo"}},
-	}, "session-upsert-fail", time.Unix(1_700_007_000, 0))
+	}, time.Unix(1_700_007_000, 0))
 	if err == nil {
 		t.Fatalf("expected upsert to return error on transaction failure")
-	}
-}
-
-func TestStoreClearSessionReturnsErrorWhenDBClosed(t *testing.T) {
-	store := newTestStore(t)
-	if err := store.Persistence().Close(); err != nil {
-		t.Fatalf("close db: %v", err)
-	}
-	if err := store.ClearSession("node-1", "session-1"); err == nil {
-		t.Fatalf("expected clear session to return error when db is closed")
-	}
-	if err := store.ClearSessionByNode("node-1"); err == nil {
-		t.Fatalf("expected clear session by node to return error when db is closed")
 	}
 }
 
@@ -400,7 +414,7 @@ func TestDeleteExpiredTerminalSessionRoutesDeletesProxyRoutes(t *testing.T) {
 	`, "owner-a", "owner-a", "owner-a", "hash", "test", 0, base.UnixMilli(), base.UnixMilli()); err != nil {
 		t.Fatalf("insert account: %v", err)
 	}
-	store.SeedProvisionedWorkers([]ProvisionedWorker{{NodeID: "node-a"}}, base, 15*time.Second)
+	seedProvisionedWorkersForTest(t, store, []ProvisionedWorker{{NodeID: "node-a"}}, base, 15*time.Second)
 	if inserted, err := store.InsertProxyRoute(ctx, ProxyRoute{
 		RouteKey:        "ceirceix",
 		OwnerID:         "owner-a",
@@ -483,10 +497,10 @@ func TestStorePruneOfflineKeepsRuntimeWorkerWithTerminalSessionRoute(t *testing.
 		t.Fatalf("insert account: %v", err)
 	}
 
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "rt-with-session"}, "s1", now.Add(-time.Minute)); err != nil {
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "rt-with-session"}, now.Add(-time.Minute)); err != nil {
 		t.Fatalf("upsert rt-with-session: %v", err)
 	}
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "rt-idle"}, "s2", now.Add(-time.Minute)); err != nil {
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "rt-idle"}, now.Add(-time.Minute)); err != nil {
 		t.Fatalf("upsert rt-idle: %v", err)
 	}
 	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, TerminalSessionRoute{
@@ -535,7 +549,7 @@ func TestStoreUpsertIfCredentialExistsPreventsResurrection(t *testing.T) {
 	err := store.UpsertIfCredentialExists(&registryv1.ConnectHello{
 		NodeId:   "deleted-node",
 		NodeName: "deleted-node",
-	}, "sess-1", "hash-1", now)
+	}, "hash-1", now)
 	if !errors.Is(err, ErrWorkerCredentialMissing) {
 		t.Fatalf("expected ErrWorkerCredentialMissing, got %v", err)
 	}
@@ -556,17 +570,17 @@ func TestStoreUpsertIfCredentialExistsPreventsResurrection(t *testing.T) {
 	if err := store.UpsertIfCredentialExists(&registryv1.ConnectHello{
 		NodeId:   "prov-node",
 		NodeName: "prov-node",
-	}, "sess-wrong", "hash-wrong", now); !errors.Is(err, ErrWorkerCredentialMissing) {
+	}, "hash-wrong", now); !errors.Is(err, ErrWorkerCredentialMissing) {
 		t.Fatalf("expected ErrWorkerCredentialMissing on hash mismatch, got %v", err)
 	}
 	if err := store.UpsertIfCredentialExists(&registryv1.ConnectHello{
 		NodeId:   "prov-node",
 		NodeName: "prov-node",
-	}, "sess-good", "hash-good", now); err != nil {
+	}, "hash-good", now); err != nil {
 		t.Fatalf("expected UpsertIfCredentialExists to succeed, got %v", err)
 	}
 	view, found := store.GetByNodeID("prov-node", now, 15*time.Second)
-	if !found || view.SessionID != "sess-good" || !view.Provisioned {
+	if !found || view.NodeName != "prov-node" || !view.Provisioned {
 		t.Fatalf("unexpected worker view after upsert: found=%v view=%#v", found, view)
 	}
 }
