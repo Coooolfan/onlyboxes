@@ -5,6 +5,7 @@ edition = "2021"
 build = "build.rs"
 
 [dependencies]
+async-trait = "0.1"
 base64 = "0.22"
 hmac = "0.12"
 boxlite = { version = "0.10.0", features = ["gvproxy"] }

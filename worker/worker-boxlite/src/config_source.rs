@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const CONFIG_FILE_NAME: &str = "config.toml";
 const CONFIG_FILE_ENV_KEY: &str = "WORKER_CONFIG_FILE";
@@ -13,6 +13,8 @@ const ENV_PREFIX: &str = "WORKER_";
 pub struct Source {
     path: Option<String>,
     values: BTreeMap<String, String>,
+    #[cfg(test)]
+    env_overrides: Option<BTreeMap<String, String>>,
 }
 
 impl Source {
@@ -21,33 +23,70 @@ impl Source {
             return Self::default();
         };
 
-        let raw = match fs::read_to_string(&path) {
-            Ok(raw) => raw,
+        match Self::from_file(&path) {
+            Ok(source) => source,
+            Err(LoadFileError::NotFound(_)) if !explicit => Self::default(),
             Err(err) => {
-                if !explicit && err.kind() == std::io::ErrorKind::NotFound {
-                    return Self::default();
-                }
-                eprintln!("failed to read config file {}: {err}", path.display());
+                eprintln!("{err}");
                 std::process::exit(1);
             }
-        };
+        }
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self, LoadFileError> {
+        let raw = fs::read_to_string(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                LoadFileError::NotFound(format!("failed to read config file {}: {err}", path.display()))
+            } else {
+                LoadFileError::Other(format!("failed to read config file {}: {err}", path.display()))
+            }
+        })?;
 
         let parsed = match raw.parse::<toml::Value>() {
             Ok(toml::Value::Table(table)) => table,
             Ok(_) => {
-                eprintln!("config file {} must be a TOML table", path.display());
-                std::process::exit(1);
+                return Err(LoadFileError::Other(format!(
+                    "config file {} must be a TOML table",
+                    path.display()
+                )));
             }
             Err(err) => {
-                eprintln!("failed to parse config file {}: {err}", path.display());
-                std::process::exit(1);
+                return Err(LoadFileError::Other(format!(
+                    "failed to parse config file {}: {err}",
+                    path.display()
+                )));
             }
         };
 
-        Self {
+        Ok(Self {
             path: Some(path.to_string_lossy().into_owned()),
             values: flatten(parsed),
+            #[cfg(test)]
+            env_overrides: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_env_map<K, V>(vars: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        Self {
+            path: None,
+            values: BTreeMap::new(),
+            env_overrides: Some(
+                vars.into_iter()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .collect(),
+            ),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_empty_env(mut self) -> Self {
+        self.env_overrides = Some(BTreeMap::new());
+        self
     }
 
     /// Returns the loaded config file path, `None` when no file was used.
@@ -58,6 +97,18 @@ impl Source {
     /// Returns the value for an environment variable key, falling back to the
     /// matching config file key (env key without the `WORKER_` prefix, lowercased).
     pub fn get(&self, env_key: &str) -> String {
+        #[cfg(test)]
+        if let Some(env_overrides) = &self.env_overrides {
+            return match env_overrides.get(env_key) {
+                Some(value) => value.clone(),
+                None => self
+                    .values
+                    .get(&file_key(env_key))
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+        }
+
         match env::var(env_key) {
             Ok(value) => value,
             Err(_) => self
@@ -232,6 +283,14 @@ fn flatten_into(values: &mut BTreeMap<String, String>, prefix: &str, table: &tom
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoadFileError {
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Other(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +303,7 @@ mod tests {
         Source {
             path: None,
             values: flatten(table),
+            env_overrides: Some(BTreeMap::new()),
         }
     }
 
@@ -324,13 +384,34 @@ region = "cn"
         let src = source_from_toml("limit = 7\n");
         assert_eq!(src.non_negative_u32("WORKER_LIMIT", 0), 7);
 
-        let mut zero = Source::default();
+        let mut zero = Source::default().with_empty_env();
         zero.values.insert("limit".to_owned(), "0".to_owned());
         assert_eq!(zero.non_negative_u32("WORKER_LIMIT", 9), 0);
 
-        let mut invalid = Source::default();
+        let mut invalid = Source::default().with_empty_env();
         invalid.values.insert("limit".to_owned(), "-1".to_owned());
         assert_eq!(invalid.non_negative_u32("WORKER_LIMIT", 9), 9);
+    }
+
+    #[test]
+    fn from_file_reads_toml_and_reports_errors() {
+        let path = env::temp_dir().join(format!(
+            "obx-boxlite-source-file-{}.toml",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&path, "proxy_sandbox_ports = [8080, 3000]\n").expect("write toml");
+
+        let src = Source::from_file(&path)
+            .expect("load config file")
+            .with_empty_env();
+        assert_eq!(src.path(), Some(path.to_string_lossy().as_ref()));
+        assert_eq!(src.get("WORKER_PROXY_SANDBOX_PORTS"), "[8080,3000]");
+
+        let _ = fs::remove_file(&path);
+        assert!(matches!(
+            Source::from_file(&path),
+            Err(LoadFileError::NotFound(_))
+        ));
     }
 
     #[test]

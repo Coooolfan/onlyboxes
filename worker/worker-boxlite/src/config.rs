@@ -82,7 +82,10 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Self {
-        let src = Source::load();
+        Self::from_source(&Source::load())
+    }
+
+    pub fn from_source(src: &Source) -> Self {
 
         let heartbeat_interval_sec = src.positive(
             "WORKER_HEARTBEAT_INTERVAL_SEC",
@@ -206,16 +209,37 @@ impl Config {
 }
 
 fn parse_proxy_ports(raw: &str) -> Vec<u16> {
-    let mut ports = serde_json::from_str::<Vec<u16>>(raw).unwrap_or_else(|_| {
-        raw.split(',')
+    let trimmed = raw.trim();
+    let mut ports = if trimmed.starts_with('[') {
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(serde_json::Value::Array(items)) => items
+                .into_iter()
+                .filter_map(parse_json_port)
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        }
+    } else {
+        trimmed
+            .split(',')
             .filter_map(|part| part.trim().parse::<u16>().ok())
             .filter(|port| *port > 0)
             .collect::<Vec<_>>()
-    });
+    };
     ports.retain(|port| *port > 0);
     ports.sort_unstable();
     ports.dedup();
     ports
+}
+
+fn parse_json_port(value: serde_json::Value) -> Option<u16> {
+    match value {
+        serde_json::Value::Number(num) => num
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0),
+        serde_json::Value::String(text) => text.trim().parse::<u16>().ok().filter(|port| *port > 0),
+        _ => None,
+    }
 }
 
 fn parse_labels(raw: &str) -> BTreeMap<String, String> {
@@ -308,22 +332,23 @@ impl Default for Config {
 mod tests {
     use super::*;
 
+    fn config_from_env(vars: &[(&str, &str)]) -> Config {
+        Config::from_source(&Source::from_env_map(vars.iter().copied()))
+    }
+
     #[test]
     fn load_uses_dynamic_call_timeout_by_default() {
-        std::env::set_var("WORKER_HEARTBEAT_INTERVAL_SEC", "7");
-        std::env::remove_var("WORKER_CALL_TIMEOUT_SEC");
-
-        let cfg = Config::load();
+        let cfg = config_from_env(&[("WORKER_HEARTBEAT_INTERVAL_SEC", "7")]);
         assert_eq!(cfg.call_timeout, Duration::from_secs(18));
     }
 
     #[test]
     fn load_parses_and_clamps_terminal_lease_values() {
-        std::env::set_var("WORKER_TERMINAL_LEASE_MIN_SEC", "120");
-        std::env::set_var("WORKER_TERMINAL_LEASE_MAX_SEC", "90");
-        std::env::set_var("WORKER_TERMINAL_LEASE_DEFAULT_SEC", "500");
-
-        let cfg = Config::load();
+        let cfg = config_from_env(&[
+            ("WORKER_TERMINAL_LEASE_MIN_SEC", "120"),
+            ("WORKER_TERMINAL_LEASE_MAX_SEC", "90"),
+            ("WORKER_TERMINAL_LEASE_DEFAULT_SEC", "500"),
+        ]);
         assert_eq!(cfg.terminal_lease_min_sec, 120);
         assert_eq!(cfg.terminal_lease_max_sec, 120);
         assert_eq!(cfg.terminal_lease_default_sec, 120);
@@ -331,11 +356,7 @@ mod tests {
 
     #[test]
     fn load_uses_boxlite_specific_defaults() {
-        std::env::remove_var("WORKER_PYTHON_EXEC_BOXLITE_IMAGE");
-        std::env::remove_var("WORKER_TERMINAL_EXEC_BOXLITE_IMAGE");
-        std::env::set_var("WORKER_LABELS", "region=cn, owner = team-a, invalid");
-
-        let cfg = Config::load();
+        let cfg = config_from_env(&[("WORKER_LABELS", "region=cn, owner = team-a, invalid")]);
         assert_eq!(cfg.python_exec_image, DEFAULT_PYTHON_EXEC_IMAGE);
         assert_eq!(cfg.terminal_exec_image, DEFAULT_TERMINAL_EXEC_IMAGE);
         assert_eq!(cfg.labels.get("region"), Some(&"cn".to_owned()));
@@ -344,42 +365,42 @@ mod tests {
 
     #[test]
     fn load_parses_terminal_max_active_sessions() {
-        std::env::set_var("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", "0");
-        assert_eq!(Config::load().terminal_max_active_sessions, 0);
-
-        std::env::set_var("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", "12");
-        assert_eq!(Config::load().terminal_max_active_sessions, 12);
-
-        std::env::set_var("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", "-1");
         assert_eq!(
-            Config::load().terminal_max_active_sessions,
+            config_from_env(&[("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", "0")])
+                .terminal_max_active_sessions,
+            0
+        );
+        assert_eq!(
+            config_from_env(&[("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", "12")])
+                .terminal_max_active_sessions,
+            12
+        );
+        assert_eq!(
+            config_from_env(&[("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", "-1")])
+                .terminal_max_active_sessions,
             DEFAULT_TERMINAL_MAX_ACTIVE_SESSIONS
         );
-        std::env::remove_var("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS");
     }
 
     #[test]
     fn load_parses_disk_size_gb() {
-        std::env::remove_var("WORKER_PYTHON_EXEC_DISK_SIZE_GB");
-        std::env::remove_var("WORKER_TERMINAL_EXEC_DISK_SIZE_GB");
-        let defaults = Config::load();
+        let defaults = config_from_env(&[]);
         assert_eq!(defaults.python_exec_disk_size_gb, 0);
         assert_eq!(defaults.terminal_exec_disk_size_gb, 0);
 
-        std::env::set_var("WORKER_PYTHON_EXEC_DISK_SIZE_GB", "2");
-        std::env::set_var("WORKER_TERMINAL_EXEC_DISK_SIZE_GB", "10");
-        let configured = Config::load();
+        let configured = config_from_env(&[
+            ("WORKER_PYTHON_EXEC_DISK_SIZE_GB", "2"),
+            ("WORKER_TERMINAL_EXEC_DISK_SIZE_GB", "10"),
+        ]);
         assert_eq!(configured.python_exec_disk_size_gb, 2);
         assert_eq!(configured.terminal_exec_disk_size_gb, 10);
 
-        std::env::set_var("WORKER_PYTHON_EXEC_DISK_SIZE_GB", "0");
-        std::env::set_var("WORKER_TERMINAL_EXEC_DISK_SIZE_GB", "-4");
-        let fallback = Config::load();
+        let fallback = config_from_env(&[
+            ("WORKER_PYTHON_EXEC_DISK_SIZE_GB", "0"),
+            ("WORKER_TERMINAL_EXEC_DISK_SIZE_GB", "-4"),
+        ]);
         assert_eq!(fallback.python_exec_disk_size_gb, 0);
         assert_eq!(fallback.terminal_exec_disk_size_gb, 0);
-
-        std::env::remove_var("WORKER_PYTHON_EXEC_DISK_SIZE_GB");
-        std::env::remove_var("WORKER_TERMINAL_EXEC_DISK_SIZE_GB");
     }
 
     #[test]
@@ -393,6 +414,13 @@ mod tests {
     #[test]
     fn parse_proxy_ports_accepts_toml_array_encoding_and_csv() {
         assert_eq!(parse_proxy_ports("[8080,3000,8080,0]"), vec![3000, 8080]);
+        assert_eq!(parse_proxy_ports("[3000, 8080, 70000]"), vec![3000, 8080]);
+        assert_eq!(parse_proxy_ports(r#"["3000", "8080"]"#), vec![3000, 8080]);
+        assert_eq!(
+            parse_proxy_ports(r#"[3000, "bad", 8080, -1, null, true, 0]"#),
+            vec![3000, 8080]
+        );
+        assert_eq!(parse_proxy_ports("3000, 8080"), vec![3000, 8080]);
         assert_eq!(
             parse_proxy_ports("8080, 3000,invalid,8080"),
             vec![3000, 8080]
@@ -403,16 +431,17 @@ mod tests {
     fn load_parses_proxy_sandbox_ports_from_toml_file() {
         let path = std::env::temp_dir().join(format!(
             "obx-boxlite-config-ports-{}.toml",
-            std::process::id()
+            uuid::Uuid::new_v4()
         ));
         std::fs::write(&path, "proxy_sandbox_ports = [8080, 3000]\n").expect("write toml");
-        std::env::remove_var("WORKER_PROXY_SANDBOX_PORTS");
-        std::env::set_var("WORKER_CONFIG_FILE", &path);
 
-        let cfg = Config::load();
+        let source = Source::from_file(&path)
+            .expect("load toml")
+            .with_empty_env();
+        let cfg = Config::from_source(&source);
 
-        std::env::remove_var("WORKER_CONFIG_FILE");
         let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.config_file, Some(path.to_string_lossy().into_owned()));
         assert_eq!(cfg.proxy_sandbox_ports, vec![3000, 8080]);
     }
 }

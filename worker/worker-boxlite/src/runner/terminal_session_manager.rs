@@ -287,7 +287,7 @@ impl From<TerminalOperationError> for BoxCreateError {
     }
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 pub(crate) trait TerminalBackend: Send + Sync {
     async fn create_session_box(
         &self,
@@ -1633,7 +1633,7 @@ impl BoxliteTerminalBackend {
     }
 }
 
-#[tonic::async_trait]
+#[async_trait::async_trait]
 impl TerminalBackend for BoxliteTerminalBackend {
     async fn create_session_box(
         &self,
@@ -2122,7 +2122,7 @@ mod tests {
         }
     }
 
-    #[tonic::async_trait]
+    #[async_trait::async_trait]
     impl TerminalBackend for MockBackend {
         async fn create_session_box(
             &self,

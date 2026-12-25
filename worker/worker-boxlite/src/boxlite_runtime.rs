@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 
 const BOX_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+const OUTPUT_DRAIN_GRACE_TIMEOUT: Duration = Duration::from_millis(250);
 const TERMINAL_EXEC_IDLE_COMMAND: &str = "while true; do sleep 3600; done";
 const TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE: &str = "terminal session manager is closed";
 
@@ -591,12 +592,14 @@ async fn run_command_in_box(
         BoxliteCommandError::ExecutionFailed(format!("start command failed: {err}"))
     })?;
 
-    let stdout_task = spawn_stream_collector(execution.stdout());
-    let stderr_task = spawn_stream_collector(execution.stderr());
+    let stdout_task = StreamCollector::spawn(execution.stdout());
+    let stderr_task = StreamCollector::spawn(execution.stderr());
 
     let execution_result = match run_with_deadline(deadline_unix_ms, execution.wait()).await {
         Ok(Ok(result)) => result,
         Ok(Err(err)) => {
+            stdout_task.abort();
+            stderr_task.abort();
             if box_exists(runtime, box_id).await? {
                 return Err(BoxliteCommandError::ExecutionFailed(format!(
                     "wait command failed: {err}"
@@ -612,8 +615,12 @@ async fn run_command_in_box(
         }
     };
 
-    let stdout = finish_collector(stdout_task).await;
-    let mut stderr = finish_collector(stderr_task).await;
+    let (stdout, mut stderr) = finish_stream_collectors(
+        stdout_task,
+        stderr_task,
+        output_drain_grace(deadline_unix_ms),
+    )
+    .await;
     append_execution_error_message(&mut stderr, execution_result.error_message.as_deref());
 
     Ok(CollectedExecOutput {
@@ -651,29 +658,96 @@ fn resource_probe_command(action: &str, file_path: &str, max_read_bytes: usize) 
     ])
 }
 
-fn spawn_stream_collector<S>(stream: Option<S>) -> JoinHandle<String>
-where
-    S: Stream<Item = String> + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let Some(mut stream) = stream else {
-            return String::new();
-        };
-        let mut output = String::new();
-        while let Some(chunk) = stream.next().await {
-            output.push_str(&chunk);
-        }
-        output
-    })
+struct StreamCollector {
+    handle: JoinHandle<String>,
+    cancel: CancellationToken,
 }
 
-async fn finish_collector(handle: JoinHandle<String>) -> String {
-    match handle.await {
-        Ok(output) => output,
-        Err(err) => {
-            tracing::warn!(error = %err, "boxlite output collector failed");
-            String::new()
+impl StreamCollector {
+    fn spawn<S>(stream: Option<S>) -> Self
+    where
+        S: Stream<Item = String> + Unpin + Send + 'static,
+    {
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let Some(mut stream) = stream else {
+                return String::new();
+            };
+            let mut output = String::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => break,
+                    maybe_chunk = stream.next() => match maybe_chunk {
+                        Some(chunk) => output.push_str(&chunk),
+                        None => break,
+                    },
+                }
+            }
+            output
+        });
+        Self { handle, cancel }
+    }
+
+    fn abort(&self) {
+        self.cancel.cancel();
+        self.handle.abort();
+    }
+
+    async fn finish_with_deadline(mut self, grace_deadline: Option<tokio::time::Instant>) -> String {
+        let finished = match grace_deadline {
+            Some(deadline) => match tokio::time::timeout_at(deadline, &mut self.handle).await {
+                Ok(result) => Some(result),
+                Err(_) => {
+                    self.cancel.cancel();
+                    None
+                }
+            },
+            None => {
+                self.cancel.cancel();
+                None
+            }
+        };
+
+        let result = match finished {
+            Some(result) => result,
+            None => (&mut self.handle).await,
+        };
+
+        match result {
+            Ok(output) => output,
+            Err(err) => {
+                tracing::warn!(error = %err, "boxlite output collector failed");
+                String::new()
+            }
         }
+    }
+}
+
+impl Drop for StreamCollector {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.handle.abort();
+    }
+}
+
+async fn finish_stream_collectors(
+    stdout: StreamCollector,
+    stderr: StreamCollector,
+    grace: Duration,
+) -> (String, String) {
+    let grace_deadline = (!grace.is_zero()).then(|| tokio::time::Instant::now() + grace);
+    tokio::join!(
+        stdout.finish_with_deadline(grace_deadline),
+        stderr.finish_with_deadline(grace_deadline),
+    )
+}
+
+fn output_drain_grace(deadline_unix_ms: i64) -> Duration {
+    match remaining_until_deadline(deadline_unix_ms) {
+        Some(remaining) => remaining.min(OUTPUT_DRAIN_GRACE_TIMEOUT),
+        None => OUTPUT_DRAIN_GRACE_TIMEOUT,
     }
 }
 
@@ -866,5 +940,101 @@ mod tests {
         assert!(debug.contains("\"/workspace/a.png\""));
         assert!(debug.contains("\"--max-read-bytes\""));
         assert!(debug.contains("\"123\""));
+    }
+
+    #[test]
+    fn output_drain_grace_clamps_to_remaining_deadline() {
+        assert_eq!(output_drain_grace(0), OUTPUT_DRAIN_GRACE_TIMEOUT);
+        assert_eq!(output_drain_grace(now_unix_ms() - 10), Duration::ZERO);
+        assert_eq!(
+            output_drain_grace(now_unix_ms() + 10_000),
+            OUTPUT_DRAIN_GRACE_TIMEOUT
+        );
+
+        let short_grace = output_drain_grace(now_unix_ms() + 60);
+        assert!(short_grace <= Duration::from_millis(60));
+    }
+
+    #[tokio::test]
+    async fn stream_collectors_preserve_output_when_streams_stay_open() {
+        let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (stderr_tx, stderr_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let stdout_collector =
+            StreamCollector::spawn(Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
+                stdout_rx,
+            )));
+        let stderr_collector =
+            StreamCollector::spawn(Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
+                stderr_rx,
+            )));
+
+        stdout_tx.send("hello ".to_owned()).unwrap();
+        stdout_tx.send("world\n".to_owned()).unwrap();
+        stderr_tx.send("warn\n".to_owned()).unwrap();
+        // Keep senders alive to simulate a background child holding stdout/stderr open.
+
+        let started = tokio::time::Instant::now();
+        let (stdout, stderr) = finish_stream_collectors(
+            stdout_collector,
+            stderr_collector,
+            Duration::from_millis(40),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        drop((stdout_tx, stderr_tx));
+        assert_eq!(stdout, "hello world\n");
+        assert_eq!(stderr, "warn\n");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "collector should stop promptly after grace window, elapsed={elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_collectors_stop_promptly_on_continuous_stream_and_zero_grace() {
+        let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let stdout_collector =
+            StreamCollector::spawn(Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
+                stdout_rx,
+            )));
+        let stderr_collector =
+            StreamCollector::spawn(Some(tokio_stream::iter(vec!["err".to_owned()])));
+
+        stdout_tx.send("already-buffered".to_owned()).unwrap();
+        // Yield once so the collector reads the buffered chunk before zero-grace stop.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let started = tokio::time::Instant::now();
+        let (stdout, stderr) =
+            finish_stream_collectors(stdout_collector, stderr_collector, Duration::ZERO).await;
+        let elapsed = started.elapsed();
+
+        drop(stdout_tx);
+        assert_eq!(stdout, "already-buffered");
+        assert_eq!(stderr, "err");
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "zero grace should stop immediately, elapsed={elapsed:?}"
+        );
+
+        let flood_collector = StreamCollector::spawn(Some(tokio_stream::iter(
+            std::iter::repeat_with(|| "x".to_owned()),
+        )));
+        let empty_collector = StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None);
+        let started = tokio::time::Instant::now();
+        let (flood_out, empty_out) = finish_stream_collectors(
+            flood_collector,
+            empty_collector,
+            Duration::from_millis(30),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(!flood_out.is_empty());
+        assert!(empty_out.is_empty());
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "flood stream must stop promptly when grace expires, elapsed={elapsed:?}"
+        );
     }
 }
