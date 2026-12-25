@@ -57,7 +57,7 @@ curl -fsSL https://onlybox.es/install.sh | bash
 安装脚本会根据宿主机环境自动选择首个启动方式：
 
 - 检测到 Docker 与 Docker Compose v2 时，Console 以 `docker compose` 启动，工作目录默认为 `$PWD/onlyboxes`，后续配置改 `onlyboxes/docker-compose.yml`。
-- 仅有 systemd 且 `/etc/systemd/system` 可写时，Console 以 systemd 服务 `onlyboxes-console.service` 启动，环境变量写在 unit 文件的 `Environment=` 行。
+- 仅有 systemd 且 `/etc/systemd/system` 可写时，Console 以 systemd 服务 `onlyboxes-console.service` 启动，通过 `EnvironmentFile=` 从 `onlyboxes/onlyboxes-console.env` 加载环境变量。
 - 两者都没有时，脚本会以前台进程的方式运行 Console 和 worker，关闭终端后进程也会退出。
 
 > macOS 上没有 systemd，且 worker 默认不支持 Docker in Docker，安装脚本在 macOS 上会以前台方式运行，无法被托管为常驻服务。因此在 macOS 上不建议用安装脚本拉起 worker 节点，推荐参考 [worker-docker](/zh-CN/docs/worker-docker) 或 [worker-boxlite](/zh-CN/docs/worker-boxlite) 手动部署 worker，自行决定后台守护方式（例如 launchd 或 tmux 等）。Console 同理。
@@ -89,20 +89,16 @@ docker compose up -d console
 
 ### 方式 B：systemd 部署
 
-安装脚本会把环境变量写在 `/etc/systemd/system/onlyboxes-console.service` 的 `Environment=` 行。追加一行 `CONSOLE_JIT_SIGNING_KEY`：
+安装脚本会把 Console 环境变量写入 `onlyboxes/onlyboxes-console.env`（权限 `0600`），并在 `/etc/systemd/system/onlyboxes-console.service` 中通过 `EnvironmentFile=` 加载。在 `onlyboxes/onlyboxes-console.env` 中追加一行 `CONSOLE_JIT_SIGNING_KEY`：
 
 ```ini
-[Service]
-Environment=CONSOLE_HASH_KEY=<原有值无需修改>
-Environment=CONSOLE_JIT_SIGNING_KEY=<修改为任意随机字符串>
+CONSOLE_HASH_KEY="<原有值无需修改>"
+CONSOLE_JIT_SIGNING_KEY="<修改为任意随机字符串>"
 ```
 
-也可以改成在 unit 中通过 `EnvironmentFile=` 引入一份独立的环境变量文件，避免每次升级覆盖。
-
-让 systemd 重新加载并重启 Console：
+重启 Console 使配置生效：
 
 ```bash
-sudo systemctl daemon-reload
 sudo systemctl restart onlyboxes-console
 sudo systemctl status onlyboxes-console
 ```
