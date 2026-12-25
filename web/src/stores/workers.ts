@@ -12,6 +12,7 @@ import {
 import { redirectToLogin } from '@/stores/auth-redirect'
 import { useAuthStore } from '@/stores/auth'
 import { runConfirmedDelete, runGuardedLoad } from '@/stores/helpers'
+import { registerFeatureStore } from '@/stores/session'
 import { createRequestGuard, toErrorMessage } from '@/utils/async'
 import type {
   WorkerInflightResponse,
@@ -73,11 +74,7 @@ export const useWorkersStore = defineStore('workers', () => {
     page.value = 1
   }
 
-  const handleUnauthorized = () =>
-    redirectToLogin(() => {
-      resetDashboard()
-      errorMessage.value = ''
-    })
+  const handleUnauthorized = () => redirectToLogin()
 
   async function loadDashboard(): Promise<void> {
     await runGuardedLoad(
@@ -275,3 +272,5 @@ export const useWorkersStore = defineStore('workers', () => {
     reset,
   }
 })
+
+registerFeatureStore(useWorkersStore)

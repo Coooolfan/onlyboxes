@@ -5,6 +5,7 @@ import { isUnauthorizedError } from '@/services/http'
 import { createAPIKeyAPI, deleteAPIKeyAPI, fetchAPIKeysAPI } from '@/services/workers.api'
 import { redirectToLogin } from '@/stores/auth-redirect'
 import { runConfirmedDelete, runGuardedLoad } from '@/stores/helpers'
+import { registerFeatureStore } from '@/stores/session'
 import { createRequestGuard } from '@/utils/async'
 import type { APIKeyCreateResponse, APIKeyItem } from '@/types/workers'
 
@@ -25,7 +26,7 @@ export const useAPIKeysStore = defineStore('apiKeys', () => {
     deletingAPIKeyID.value = ''
   }
 
-  const handleUnauthorized = () => redirectToLogin(reset)
+  const handleUnauthorized = () => redirectToLogin()
 
   async function loadAPIKeys(): Promise<void> {
     await runGuardedLoad(
@@ -112,3 +113,5 @@ export const useAPIKeysStore = defineStore('apiKeys', () => {
     reset,
   }
 })
+
+registerFeatureStore(useAPIKeysStore)

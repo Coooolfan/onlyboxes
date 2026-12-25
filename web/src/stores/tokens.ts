@@ -9,6 +9,7 @@ import {
 } from '@/services/workers.api'
 import { redirectToLogin } from '@/stores/auth-redirect'
 import { runConfirmedDelete, runGuardedLoad } from '@/stores/helpers'
+import { registerFeatureStore } from '@/stores/session'
 import { createRequestGuard } from '@/utils/async'
 import type { TrustedTokenCreateResponse, TrustedTokenItem } from '@/types/workers'
 
@@ -31,7 +32,7 @@ export const useTokensStore = defineStore('tokens', () => {
     creatingTrustedToken.value = false
   }
 
-  const handleUnauthorized = () => redirectToLogin(reset)
+  const handleUnauthorized = () => redirectToLogin()
 
   async function loadTokens(): Promise<void> {
     await runGuardedLoad(
@@ -120,3 +121,5 @@ export const useTokensStore = defineStore('tokens', () => {
     reset,
   }
 })
+
+registerFeatureStore(useTokensStore)

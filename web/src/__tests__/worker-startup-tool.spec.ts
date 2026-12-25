@@ -223,6 +223,23 @@ describe('worker startup tool command builder', () => {
     expect(result.errors).toContain('WORKER_SECRET is required.')
   })
 
+  it('rejects non-finite numeric fields', () => {
+    const config = createDefaultWorkerDockerStartupConfig()
+    config.workerID = 'node-docker-1'
+    config.workerSecret = 'secret-docker-1'
+    config.heartbeatIntervalSec = Number.NaN
+    config.pythonExecCpus = Number.POSITIVE_INFINITY
+    config.terminalExportMaxBytes = Number.NaN
+
+    const result = buildWorkerDockerStartupCommand(config)
+
+    expect(result.errors).toContain('WORKER_HEARTBEAT_INTERVAL_SEC must be a positive integer.')
+    expect(result.errors).toContain('WORKER_PYTHON_EXEC_CPUS must be a positive number.')
+    expect(result.errors).toContain(
+      'WORKER_TERMINAL_EXPORT_MAX_BYTES must be a non-negative integer.',
+    )
+  })
+
   it('adds warning in allow_all mode', () => {
     const config = createDefaultWorkerSysStartupConfig()
     config.workerID = 'node-sys-1'

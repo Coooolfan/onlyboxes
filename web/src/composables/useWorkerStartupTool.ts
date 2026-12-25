@@ -46,13 +46,18 @@ function parseBounded(
   fallback: number,
   opts: { floor?: boolean; min?: number; exclusiveMin?: number; max?: number },
 ): { value: number; valid: boolean } {
-  const n = Number.isFinite(value) ? (opts.floor === false ? value : Math.floor(value)) : Number.NaN
+  if (!Number.isFinite(value)) {
+    return { value: fallback, valid: false }
+  }
+  const n = opts.floor === false ? value : Math.floor(value)
   const okMin =
     opts.exclusiveMin !== undefined
       ? n > opts.exclusiveMin
       : opts.min === undefined || n >= opts.min
   const okMax = opts.max === undefined || n <= opts.max
-  return okMin && okMax ? { value: n, valid: true } : { value: fallback, valid: false }
+  return Number.isFinite(n) && okMin && okMax
+    ? { value: n, valid: true }
+    : { value: fallback, valid: false }
 }
 
 const parsePositiveInt = (v: number, fb: number) => parseBounded(v, fb, { exclusiveMin: 0 })

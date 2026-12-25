@@ -4,6 +4,7 @@ import { defineStore } from 'pinia'
 import { deleteAccountAPI, fetchAccountsAPI } from '@/services/auth.api'
 import { redirectToLogin } from '@/stores/auth-redirect'
 import { runConfirmedDelete, runGuardedLoad } from '@/stores/helpers'
+import { registerFeatureStore } from '@/stores/session'
 import { createRequestGuard } from '@/utils/async'
 import type { AccountListItem } from '@/types/auth'
 
@@ -31,7 +32,7 @@ export const useAccountsStore = defineStore('accounts', () => {
     deletingAccountID.value = ''
   }
 
-  const handleUnauthorized = () => redirectToLogin(reset)
+  const handleUnauthorized = () => redirectToLogin()
 
   async function loadAccounts(targetPage = page.value): Promise<void> {
     page.value = Math.max(1, Math.floor(targetPage))
@@ -114,3 +115,5 @@ export const useAccountsStore = defineStore('accounts', () => {
     reset,
   }
 })
+
+registerFeatureStore(useAccountsStore)
