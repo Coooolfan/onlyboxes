@@ -3,6 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 
 import router from '../router'
+import { useAuthStore } from '../stores/auth'
+import { redirectToLogin } from '../stores/auth-redirect'
+import { clearFeatureStores } from '../stores/session'
 import {
   adminSessionPayload,
   defaultAccountsPayload,
@@ -299,6 +302,74 @@ describe('Auth Routing', () => {
     const wrapper = await mountApp('/not-found')
 
     expect(router.currentRoute.value.path).toBe('/tokens')
+
+    wrapper.unmount()
+  })
+
+  it('preserves worker query params in redirect on 401 without route sync clobbering', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/v1/auth/session') {
+        return jsonResponse(adminSessionPayload)
+      }
+      if (url.startsWith('/api/v1/workers/stats')) {
+        return jsonResponse(statsPayload)
+      }
+      if (url.startsWith('/api/v1/workers?')) {
+        return jsonResponse({ ...workersPayload, total: 50, page: 2 })
+      }
+      if (url.startsWith('/api/v1/workers/inflight')) {
+        return jsonResponse(inflightPayload)
+      }
+      throw new Error(`unexpected url: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
+
+    const wrapper = await mountApp('/workers?status=offline&page=2')
+    expect(router.currentRoute.value.fullPath).toBe('/workers?status=offline&page=2')
+
+    await redirectToLogin()
+    await flushPromises()
+
+    expect(router.currentRoute.value.path).toBe('/login')
+    expect(router.currentRoute.value.query.redirect).toBe('/workers?status=offline&page=2')
+
+    wrapper.unmount()
+  })
+
+  it('navigates to clean /login on logout from filtered /workers route', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/v1/auth/session') {
+        return jsonResponse(adminSessionPayload)
+      }
+      if (url === '/api/v1/auth/logout') {
+        return new Response(null, { status: 204 })
+      }
+      if (url.startsWith('/api/v1/workers/stats')) {
+        return jsonResponse(statsPayload)
+      }
+      if (url.startsWith('/api/v1/workers?')) {
+        return jsonResponse(workersPayload)
+      }
+      if (url.startsWith('/api/v1/workers/inflight')) {
+        return jsonResponse(inflightPayload)
+      }
+      throw new Error(`unexpected url: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch)
+
+    const wrapper = await mountApp('/workers?status=offline')
+    expect(router.currentRoute.value.fullPath).toBe('/workers?status=offline')
+
+    const authStore = useAuthStore()
+    await authStore.logout()
+    clearFeatureStores()
+    await router.replace('/login')
+    await flushPromises()
+
+    expect(router.currentRoute.value.path).toBe('/login')
+    expect(router.currentRoute.value.query.redirect).toBeUndefined()
 
     wrapper.unmount()
   })
