@@ -17,6 +17,7 @@ use crate::config::Config;
 
 const BOX_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 const OUTPUT_DRAIN_GRACE_TIMEOUT: Duration = Duration::from_millis(250);
+const POST_CANCEL_DRAIN_CHUNK_LIMIT: usize = 64;
 const TERMINAL_EXEC_IDLE_COMMAND: &str = "while true; do sleep 3600; done";
 const TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE: &str = "terminal session manager is closed";
 
@@ -678,7 +679,19 @@ impl StreamCollector {
             loop {
                 tokio::select! {
                     biased;
-                    _ = task_cancel.cancelled() => break,
+                    _ = task_cancel.cancelled() => {
+                        for _ in 0..POST_CANCEL_DRAIN_CHUNK_LIMIT {
+                            tokio::select! {
+                                biased;
+                                maybe_chunk = stream.next() => match maybe_chunk {
+                                    Some(chunk) => output.push_str(&chunk),
+                                    None => break,
+                                },
+                                _ = std::future::ready(()) => break,
+                            }
+                        }
+                        break;
+                    }
                     maybe_chunk = stream.next() => match maybe_chunk {
                         Some(chunk) => output.push_str(&chunk),
                         None => break,
@@ -1036,5 +1049,25 @@ mod tests {
             elapsed < Duration::from_millis(200),
             "flood stream must stop promptly when grace expires, elapsed={elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn stream_collectors_drain_ready_chunks_with_zero_grace_without_yielding() {
+        let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        stdout_tx.send("chunk-1\n".to_owned()).unwrap();
+        stdout_tx.send("chunk-2\n".to_owned()).unwrap();
+
+        let stdout_collector =
+            StreamCollector::spawn(Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
+                stdout_rx,
+            )));
+        let empty_collector = StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None);
+
+        let (stdout, stderr) =
+            finish_stream_collectors(stdout_collector, empty_collector, Duration::ZERO).await;
+
+        drop(stdout_tx);
+        assert_eq!(stdout, "chunk-1\nchunk-2\n");
+        assert!(stderr.is_empty());
     }
 }
