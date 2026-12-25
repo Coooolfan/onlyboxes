@@ -319,3 +319,37 @@ func TestRunSessionReturnsNotConnectedOnTerminalRecoveryFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestHeartbeatLoopTimesOutWhenOutboundStaysFull(t *testing.T) {
+	noJitter := func(base time.Duration, _ int) time.Duration { return base }
+	outbound := make(chan *registryv1.ConnectRequest, 1)
+	outbound <- &registryv1.ConnectRequest{} // Simulate stalled sender with full outbound buffer.
+	ackCh := make(chan *registryv1.HeartbeatAck, 1)
+	errCh := make(chan error, 1)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- HeartbeatLoop(
+			context.Background(),
+			outbound,
+			ackCh,
+			errCh,
+			"w1",
+			"s1",
+			20*time.Millisecond,
+			0,
+			5*time.Millisecond,
+			nil,
+			noJitter,
+		)
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded when outbound stays full, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("HeartbeatLoop blocked indefinitely when outbound stayed full")
+	}
+}

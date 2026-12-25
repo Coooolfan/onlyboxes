@@ -33,12 +33,7 @@ func newCommandSlots(cfg config.Config) *commandSlots {
 }
 
 func newSlotChannel(capacity int) chan struct{} {
-	capacity = max(capacity, 1)
-	slots := make(chan struct{}, capacity)
-	for i := 0; i < capacity; i++ {
-		slots <- struct{}{}
-	}
-	return slots
+	return make(chan struct{}, max(capacity, 1))
 }
 
 // tryAcquire reserves a slot for the capability. Unknown capabilities are let
@@ -53,7 +48,7 @@ func (s *commandSlots) tryAcquire(capability string) bool {
 		return true
 	}
 	select {
-	case <-slots:
+	case slots <- struct{}{}:
 		return true
 	default:
 		return false
@@ -69,7 +64,7 @@ func (s *commandSlots) release(capability string) {
 		return
 	}
 	select {
-	case slots <- struct{}{}:
+	case <-slots:
 	default:
 	}
 }

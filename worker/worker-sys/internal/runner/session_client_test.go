@@ -144,3 +144,14 @@ func TestCommandDispatchTextForLogPayloads(t *testing.T) {
 		})
 	}
 }
+
+func TestNewCommandSlotsHandlesMaxProtocolInt32InConstantTime(t *testing.T) {
+	slots := newCommandSlots(config.Config{
+		ComputerUseMaxInflight: int(workerbase.MaxProtocolInt32),
+		ReadImageMaxInflight:   int(workerbase.MaxProtocolInt32),
+	})
+	if !slots.tryAcquire(computerUseCapabilityName) {
+		t.Fatal("expected to acquire slot on large capacity channel")
+	}
+	slots.release(computerUseCapabilityName)
+}

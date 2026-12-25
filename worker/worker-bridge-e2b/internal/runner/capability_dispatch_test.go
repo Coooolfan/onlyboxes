@@ -193,3 +193,14 @@ func TestExpiredDispatchDoesNotInvokeTool(t *testing.T) {
 		t.Fatalf("unexpected error code %q", code)
 	}
 }
+
+func TestCommandDispatchSummaryForLogSupportsTerminalProxy(t *testing.T) {
+	got := commandDispatchSummaryForLog("terminalProxy", []byte(`{"session_id":"sess-1","port":8080}`))
+	want := "session_id_present=true port=8080"
+	if got != want {
+		t.Fatalf("expected %q, got %q", want, got)
+	}
+	if invalid := commandDispatchSummaryForLog("terminalProxy", []byte(`not-json`)); invalid != "payload_len=8 summary=parse_failed" {
+		t.Fatalf("expected parse_failed summary for invalid payload, got %q", invalid)
+	}
+}

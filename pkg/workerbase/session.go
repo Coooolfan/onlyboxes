@@ -387,14 +387,6 @@ func HeartbeatLoop(
 				},
 			},
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("enqueue heartbeat: %w", ctx.Err())
-		case err := <-sessionErrCh:
-			return err
-		case outbound <- heartbeatReq:
-		}
-
 		var (
 			ackTimer   *time.Timer
 			ackTimeout <-chan time.Time
@@ -403,16 +395,34 @@ func HeartbeatLoop(
 			ackTimer = time.NewTimer(callTimeout)
 			ackTimeout = ackTimer.C
 		}
+		stopAckTimer := func() {
+			if ackTimer != nil {
+				ackTimer.Stop()
+			}
+		}
+
 		select {
 		case <-ctx.Done():
-			if ackTimer != nil {
-				ackTimer.Stop()
+			stopAckTimer()
+			return fmt.Errorf("enqueue heartbeat: %w", ctx.Err())
+		case err := <-sessionErrCh:
+			stopAckTimer()
+			return err
+		case <-ackTimeout:
+			consecutiveAckTimeouts++
+			if consecutiveAckTimeouts >= 2 {
+				return context.DeadlineExceeded
 			}
+			continue
+		case outbound <- heartbeatReq:
+		}
+
+		select {
+		case <-ctx.Done():
+			stopAckTimer()
 			return ctx.Err()
 		case err := <-sessionErrCh:
-			if ackTimer != nil {
-				ackTimer.Stop()
-			}
+			stopAckTimer()
 			return err
 		case <-ackTimeout:
 			consecutiveAckTimeouts++
@@ -420,9 +430,7 @@ func HeartbeatLoop(
 				return context.DeadlineExceeded
 			}
 		case heartbeatAck := <-heartbeatAckCh:
-			if ackTimer != nil {
-				ackTimer.Stop()
-			}
+			stopAckTimer()
 			consecutiveAckTimeouts = 0
 			interval = DurationFromServer(heartbeatAck.GetHeartbeatIntervalSec(), interval)
 		}
