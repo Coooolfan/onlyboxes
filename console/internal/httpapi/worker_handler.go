@@ -220,7 +220,10 @@ func NewRouter(workerHandler *WorkerHandler, consoleAuth *ConsoleAuth, mcpAuth *
 }
 
 func (h *WorkerHandler) ListWorkers(c *gin.Context) {
-	ownerID, isAdmin := resolveWorkerAccessScope(c)
+	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
+	if !ok {
+		return
+	}
 
 	page, pageSize, ok := parsePaginationQuery(c, 20, true)
 	if !ok {
@@ -282,7 +285,10 @@ func (h *WorkerHandler) ListWorkers(c *gin.Context) {
 }
 
 func (h *WorkerHandler) CreateWorker(c *gin.Context) {
-	ownerID, isAdmin := resolveWorkerAccessScope(c)
+	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
+	if !ok {
+		return
+	}
 	if h.provisioning == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "worker provisioning is unavailable"})
 		return
@@ -321,7 +327,10 @@ func (h *WorkerHandler) CreateWorker(c *gin.Context) {
 }
 
 func (h *WorkerHandler) DeleteWorker(c *gin.Context) {
-	ownerID, isAdmin := resolveWorkerAccessScope(c)
+	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
+	if !ok {
+		return
+	}
 
 	nodeID := strings.TrimSpace(c.Param("node_id"))
 	if nodeID == "" {
@@ -406,9 +415,10 @@ func pageBounds(total, page, pageSize int) (int, int) {
 	return start, end
 }
 
-func resolveWorkerAccessScope(c *gin.Context) (string, bool) {
-	if account, ok := requestSessionAccountFromGin(c); ok {
-		return account.AccountID, account.IsAdmin
+func resolveWorkerAccessScope(c *gin.Context) (string, bool, bool) {
+	account, ok := requireSessionAccount(c)
+	if !ok {
+		return "", false, false
 	}
-	return "", false
+	return account.AccountID, account.IsAdmin, true
 }

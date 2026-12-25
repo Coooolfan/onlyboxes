@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
@@ -343,5 +345,51 @@ func assertAPIKeyListTotal(t *testing.T, router http.Handler, cookie *http.Cooki
 	}
 	if payload.Total != total || len(payload.Items) != total {
 		t.Fatalf("expected total=%d, got %#v", total, payload)
+	}
+}
+
+func TestCreateAPIKeyOverrideConflictAndGeneratedFlag(t *testing.T) {
+	bundle := newTestAuthBundle(t, false)
+	ctx := context.Background()
+
+	overrideKey := "obxk_manual_override_secret_0001"
+	overrideRec, err := bundle.APIKeyAuth.createAPIKey(ctx, testDashboardAccountID, "manual-key", overrideKey)
+	if err != nil {
+		t.Fatalf("create api key with override: %v", err)
+	}
+	generatedRec, err := bundle.APIKeyAuth.createAPIKey(ctx, testDashboardAccountID, "generated-key", "")
+	if err != nil {
+		t.Fatalf("create generated api key: %v", err)
+	}
+
+	storedOverride, err := bundle.DB.Queries.GetAccessCredentialByID(ctx, overrideRec.ID)
+	if err != nil {
+		t.Fatalf("get override api key: %v", err)
+	}
+	if storedOverride.Generated != 0 {
+		t.Fatalf("expected Generated=0 for keyOverride, got %d", storedOverride.Generated)
+	}
+
+	storedGenerated, err := bundle.DB.Queries.GetAccessCredentialByID(ctx, generatedRec.ID)
+	if err != nil {
+		t.Fatalf("get generated api key: %v", err)
+	}
+	if storedGenerated.Generated != 1 {
+		t.Fatalf("expected Generated=1 for randomly generated key, got %d", storedGenerated.Generated)
+	}
+
+	// Duplicate keyOverride with a different name must fail immediately with conflict.
+	_, err = bundle.APIKeyAuth.createAPIKey(ctx, testDashboardAccountID, "manual-key-dup", overrideKey)
+	if !errors.Is(err, errAPIKeyValueConflict) {
+		t.Fatalf("expected errAPIKeyValueConflict for duplicate keyOverride, got %v", err)
+	}
+
+	// Also verify query list still returns both keys cleanly.
+	allKeys, err := bundle.DB.Queries.ListAccessCredentialsByAccountAndKind(ctx, sqlc.ListAccessCredentialsByAccountAndKindParams{
+		AccountID: testDashboardAccountID,
+		Kind:      credentialKindAPIKey,
+	})
+	if err != nil || len(allKeys) != 2 {
+		t.Fatalf("expected 2 api keys, got %d err=%v", len(allKeys), err)
 	}
 }

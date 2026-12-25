@@ -10,6 +10,7 @@ import (
 
 var ErrNodeNotFound = errors.New("worker node not found")
 var ErrSessionMismatch = errors.New("worker session mismatch")
+var ErrWorkerCredentialMissing = errors.New("worker credential missing")
 var ErrPersistenceDBRequired = errors.New("registry store requires non-nil persistence db")
 
 type WorkerStatus string
@@ -61,7 +62,6 @@ type ProvisionedWorker struct {
 	NodeID     string
 	OwnerID    string
 	WorkerType string
-	Labels     map[string]string
 }
 
 type Store struct {

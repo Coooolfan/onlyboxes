@@ -452,46 +452,6 @@ func (q *Queries) ListWorkerCapabilitiesByNode(ctx context.Context, nodeID strin
 	return items, nil
 }
 
-const listWorkerCredentials = `-- name: ListWorkerCredentials :many
-SELECT
-    node_id,
-    secret_hash,
-    hash_algo,
-    created_at_unix_ms,
-    updated_at_unix_ms
-FROM worker_credentials
-ORDER BY node_id ASC
-`
-
-func (q *Queries) ListWorkerCredentials(ctx context.Context) ([]WorkerCredential, error) {
-	rows, err := q.db.QueryContext(ctx, listWorkerCredentials)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []WorkerCredential
-	for rows.Next() {
-		var i WorkerCredential
-		if err := rows.Scan(
-			&i.NodeID,
-			&i.SecretHash,
-			&i.HashAlgo,
-			&i.CreatedAtUnixMs,
-			&i.UpdatedAtUnixMs,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listWorkerLabelsAll = `-- name: ListWorkerLabelsAll :many
 SELECT
     node_id,

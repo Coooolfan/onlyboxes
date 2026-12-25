@@ -84,6 +84,7 @@ type TaskSnapshot struct {
 }
 
 type taskRecord struct {
+	ownerID    string
 	cancel     context.CancelFunc
 	cancelOnce sync.Once
 	done       chan struct{}
@@ -257,8 +258,9 @@ func (s *RegistryService) SubmitTask(ctx context.Context, req SubmitTaskRequest)
 
 	taskCtx, taskCancel := context.WithTimeout(context.Background(), timeout)
 	runtimeRecord := &taskRecord{
-		cancel: taskCancel,
-		done:   make(chan struct{}),
+		ownerID: ownerID,
+		cancel:  taskCancel,
+		done:    make(chan struct{}),
 	}
 	s.setTaskRuntime(taskID, runtimeRecord)
 	if requestReserved {
@@ -598,13 +600,30 @@ func (s *RegistryService) closeTaskRuntimeRecord(record *taskRecord) {
 		return
 	}
 	if record.cancel != nil {
-		cancel := record.cancel
-		record.cancel = nil
-		record.cancelOnce.Do(cancel)
+		record.cancelOnce.Do(record.cancel)
 	}
 	record.doneOnce.Do(func() {
 		close(record.done)
 	})
+}
+
+func (s *RegistryService) cancelTasksByOwner(ownerID string) {
+	normalizedOwnerID := normalizeTaskOwnerID(ownerID)
+	if normalizedOwnerID == "" {
+		return
+	}
+	var toCancel []*taskRecord
+	s.tasksMu.Lock()
+	for taskID, record := range s.tasks {
+		if record != nil && record.ownerID == normalizedOwnerID {
+			delete(s.tasks, taskID)
+			toCancel = append(toCancel, record)
+		}
+	}
+	s.tasksMu.Unlock()
+	for _, record := range toCancel {
+		s.closeTaskRuntimeRecord(record)
+	}
 }
 
 func (s *RegistryService) checkCapabilityAvailability(capability string, ownerID string) error {

@@ -261,7 +261,7 @@ Dashboard account behavior:
 - changing account password rotates (invalidates + recreates) current account sessions.
 - admin can create non-admin accounts via `POST /api/v1/accounts` when `CONSOLE_ENABLE_REGISTRATION=true`.
 - admin can list all accounts and delete non-admin accounts; deleting self/admin accounts is blocked.
-- dashboard API keys are persisted in SQLite table `api_keys`.
+- dashboard API keys are persisted in SQLite table `access_credentials`.
 - API key value is stored as HMAC-SHA256 hash only; plaintext is returned once at creation time.
 - API keys are bound to `account_id`.
 - API key metadata includes `name` (case-insensitive unique within the same account) and masked key (`key_masked`).

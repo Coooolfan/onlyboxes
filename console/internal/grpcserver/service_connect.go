@@ -39,7 +39,7 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 		return err
 	}
 
-	secret, ok := s.getCredential(hello.GetNodeId())
+	secret, credentialFromStore, ok := s.lookupCredential(hello.GetNodeId())
 	if !ok {
 		return status.Error(codes.Unauthenticated, "unknown worker_id")
 	}
@@ -96,7 +96,16 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 		}
 	}
 
-	if err := s.store.Upsert(hello, sessionID, now); err != nil {
+	var upsertErr error
+	if credentialFromStore {
+		upsertErr = s.store.UpsertIfCredentialExists(hello, sessionID, secret, now)
+	} else {
+		upsertErr = s.store.Upsert(hello, sessionID, now)
+	}
+	if upsertErr != nil {
+		if errors.Is(upsertErr, registry.ErrWorkerCredentialMissing) {
+			return status.Error(codes.Unauthenticated, "worker credential revoked")
+		}
 		return status.Error(codes.Internal, "failed to persist worker registration")
 	}
 

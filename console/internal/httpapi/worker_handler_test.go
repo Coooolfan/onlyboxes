@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
@@ -660,5 +661,94 @@ func TestDeleteTrustedTokenSuccess(t *testing.T) {
 	router.ServeHTTP(getRes, getReq)
 	if getRes.Code != http.StatusGone {
 		t.Fatalf("expected 410 after delete, got %d body=%s", getRes.Code, getRes.Body.String())
+	}
+}
+
+func TestWorkerHandlersFailClosedWithoutValidSession(t *testing.T) {
+	store := registrytest.NewStore(t)
+	now := time.Unix(1_700_000_300, 0)
+	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-secret-tenant"}, "sess-1", now); err != nil {
+		t.Fatalf("seed worker: %v", err)
+	}
+	provisioning := &fakeWorkerProvisioning{
+		secrets:      map[string]string{"node-secret-tenant": "sec"},
+		createNodeID: "node-should-not-create",
+		createSecret: "sec-should-not-create",
+	}
+	handler := NewWorkerHandler(store, 15*time.Second, nil, provisioning, nil)
+	handler.nowFn = func() time.Time { return now }
+
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name           string
+		injectInvalid  bool
+		method         string
+		path           string
+		body           string
+	}{
+		{name: "list_missing_session", method: http.MethodGet, path: "/workers"},
+		{name: "list_invalid_session", injectInvalid: true, method: http.MethodGet, path: "/workers"},
+		{name: "create_missing_session", method: http.MethodPost, path: "/workers", body: `{"type":"worker-sys"}`},
+		{name: "create_invalid_session", injectInvalid: true, method: http.MethodPost, path: "/workers", body: `{"type":"worker-sys"}`},
+		{name: "delete_missing_session", method: http.MethodDelete, path: "/workers/node-secret-tenant"},
+		{name: "stats_missing_session", method: http.MethodGet, path: "/workers/stats"},
+		{name: "inflight_missing_session", method: http.MethodGet, path: "/workers/inflight"},
+		{name: "sessions_missing_session", method: http.MethodGet, path: "/sessions"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := gin.New()
+			if tc.injectInvalid {
+				router.Use(func(c *gin.Context) {
+					c.Set(requestAccountGinKey, SessionAccount{AccountID: "   ", Username: ""})
+					c.Next()
+				})
+			}
+			router.GET("/workers", handler.ListWorkers)
+			router.POST("/workers", handler.CreateWorker)
+			router.DELETE("/workers/:node_id", handler.DeleteWorker)
+			router.GET("/workers/stats", handler.WorkerStats)
+			router.GET("/workers/inflight", handler.WorkerInflight)
+			router.GET("/sessions", handler.ListSessions)
+
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			if tc.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			res := httptest.NewRecorder()
+			router.ServeHTTP(res, req)
+			if res.Code != http.StatusUnauthorized {
+				t.Fatalf("expected 401 fail-closed, got %d body=%s", res.Code, res.Body.String())
+			}
+		})
+	}
+}
+
+func TestRequireAuthFailsClosedOnInvalidSessionAccount(t *testing.T) {
+	bundle := newTestAuthBundle(t, false)
+	bundle.ConsoleAuth.sessionMu.Lock()
+	bundle.ConsoleAuth.sessions["corrupted-session-id"] = accountSessionState{
+		Account:   SessionAccount{AccountID: testDashboardAccountID, Username: "   "},
+		ExpiresAt: time.Now().Add(time.Hour),
+	}
+	bundle.ConsoleAuth.sessionMu.Unlock()
+
+	handlerCalled := false
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/protected", bundle.ConsoleAuth.RequireAuth(bundle.APIKeyAuth), func(c *gin.Context) {
+		handlerCalled = true
+		c.Status(http.StatusOK)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+	req.AddCookie(&http.Cookie{Name: dashboardSessionCookieName, Value: "corrupted-session-id"})
+	res := httptest.NewRecorder()
+	router.ServeHTTP(res, req)
+
+	if res.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for invalid session account, got %d body=%s", res.Code, res.Body.String())
+	}
+	if handlerCalled {
+		t.Fatal("RequireAuth must abort and not invoke downstream handler when session account is invalid")
 	}
 }

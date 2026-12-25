@@ -324,11 +324,14 @@ func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 					abortUnauthorized(c, "invalid or missing api key")
 					return
 				}
-				setRequestSessionAccount(c, SessionAccount{
+				if !setRequestSessionAccount(c, SessionAccount{
 					AccountID: strings.TrimSpace(account.AccountID),
 					Username:  strings.TrimSpace(account.Username),
 					IsAdmin:   false,
-				})
+				}) {
+					abortUnauthorized(c, "invalid or missing api key")
+					return
+				}
 				c.Set(requestAuthMethodGinKey, requestAuthMethodDashboardJIT)
 				c.Next()
 				return
@@ -350,11 +353,14 @@ func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 				return
 			}
 
-			setRequestSessionAccount(c, SessionAccount{
+			if !setRequestSessionAccount(c, SessionAccount{
 				AccountID: strings.TrimSpace(accountRecord.AccountID),
 				Username:  strings.TrimSpace(accountRecord.Username),
 				IsAdmin:   accountRecord.IsAdmin == 1,
-			})
+			}) {
+				abortUnauthorized(c, "invalid or missing api key")
+				return
+			}
 			c.Set(requestAuthMethodGinKey, requestAuthMethodAPIKey)
 			c.Next()
 			return
@@ -373,7 +379,11 @@ func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 			return
 		}
 
-		setRequestSessionAccount(c, sessionState.Account)
+		if !setRequestSessionAccount(c, sessionState.Account) {
+			a.clearSessionCookie(c)
+			abortUnauthorized(c, "authentication required")
+			return
+		}
 		c.Set(requestAuthMethodGinKey, requestAuthMethodCookie)
 		c.Next()
 	}

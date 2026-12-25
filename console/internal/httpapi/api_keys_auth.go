@@ -23,6 +23,7 @@ var (
 	errAPIKeyNameRequired          = errors.New("name is required")
 	errAPIKeyNameTooLong           = errors.New("name length must be <= 64")
 	errAPIKeyNameConflict          = errors.New("api key name already exists")
+	errAPIKeyValueConflict         = errors.New("api key already exists")
 	errAPIKeyNotFound              = errors.New("api key not found")
 	errAPIKeyGenerateFailed        = errors.New("failed to generate api key")
 	errAPIKeyIDGenerateFailed      = errors.New("failed to generate api key id")
@@ -207,9 +208,10 @@ func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name st
 		return apiKeyRecord{}, err
 	}
 
+	generated := keyOverride == ""
 	for i := 0; i < 8; i++ {
 		var keyValue string
-		if keyOverride != "" {
+		if !generated {
 			keyValue = keyOverride
 		} else {
 			var genErr error
@@ -249,7 +251,7 @@ func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name st
 			NameKey:         record.NameKey,
 			SecretHash:      record.KeyHash,
 			SecretMasked:    record.KeyMasked,
-			Generated:       1,
+			Generated:       boolToInt64(generated),
 			CreatedAtUnixMs: record.CreatedAt.UnixMilli(),
 			UpdatedAtUnixMs: record.UpdatedAt.UnixMilli(),
 		})
@@ -273,7 +275,12 @@ func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name st
 			switch conflict {
 			case accessCredentialInsertConflictName:
 				return apiKeyRecord{}, errAPIKeyNameConflict
-			case accessCredentialInsertConflictSecretHash, accessCredentialInsertConflictID:
+			case accessCredentialInsertConflictSecretHash:
+				if generated {
+					continue
+				}
+				return apiKeyRecord{}, errAPIKeyValueConflict
+			case accessCredentialInsertConflictID:
 				continue
 			default:
 				return apiKeyRecord{}, err
@@ -282,5 +289,8 @@ func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name st
 		return apiKeyRecord{}, err
 	}
 
-	return apiKeyRecord{}, errAPIKeyGenerateFailed
+	if generated {
+		return apiKeyRecord{}, errAPIKeyGenerateFailed
+	}
+	return apiKeyRecord{}, errAPIKeyValueConflict
 }

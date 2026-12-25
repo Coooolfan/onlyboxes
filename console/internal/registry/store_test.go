@@ -159,7 +159,7 @@ func TestStoreSeedProvisionedWorkersCountsAsOffline(t *testing.T) {
 	now := time.Unix(1_700_003_000, 0)
 
 	seeded := store.SeedProvisionedWorkers([]ProvisionedWorker{
-		{NodeID: "seed-node-1", Labels: map[string]string{"region": "us"}},
+		{NodeID: "seed-node-1"},
 		{NodeID: "seed-node-2"},
 	}, now, 15*time.Second)
 	if seeded != 2 {
@@ -524,6 +524,50 @@ func TestStoreSeedProvisionedWorkerPropagatesFKError(t *testing.T) {
 	}, now, 15*time.Second)
 	if err == nil || inserted {
 		t.Fatalf("expected FK error for nonexistent owner, got inserted=%v err=%v", inserted, err)
+	}
+}
+
+func TestStoreUpsertIfCredentialExistsPreventsResurrection(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Unix(1_700_006_000, 0)
+
+	// Missing node and credential must fail without inserting a row.
+	err := store.UpsertIfCredentialExists(&registryv1.ConnectHello{
+		NodeId:   "deleted-node",
+		NodeName: "deleted-node",
+	}, "sess-1", "hash-1", now)
+	if !errors.Is(err, ErrWorkerCredentialMissing) {
+		t.Fatalf("expected ErrWorkerCredentialMissing, got %v", err)
+	}
+	if _, found := store.GetByNodeID("deleted-node", now, 15*time.Second); found {
+		t.Fatal("UpsertIfCredentialExists must not resurrect deleted worker node")
+	}
+
+	// Provision worker + credential, verify matching hash succeeds and wrong hash fails.
+	if inserted, err := store.SeedProvisionedWorker(ProvisionedWorker{
+		NodeID:     "prov-node",
+		WorkerType: WorkerTypeNormal,
+	}, now, 15*time.Second); err != nil || !inserted {
+		t.Fatalf("seed provisioned worker: inserted=%v err=%v", inserted, err)
+	}
+	if !store.PutCredentialHashIfAbsent("prov-node", "hash-good", "hmac-sha256", now) {
+		t.Fatal("put credential hash failed")
+	}
+	if err := store.UpsertIfCredentialExists(&registryv1.ConnectHello{
+		NodeId:   "prov-node",
+		NodeName: "prov-node",
+	}, "sess-wrong", "hash-wrong", now); !errors.Is(err, ErrWorkerCredentialMissing) {
+		t.Fatalf("expected ErrWorkerCredentialMissing on hash mismatch, got %v", err)
+	}
+	if err := store.UpsertIfCredentialExists(&registryv1.ConnectHello{
+		NodeId:   "prov-node",
+		NodeName: "prov-node",
+	}, "sess-good", "hash-good", now); err != nil {
+		t.Fatalf("expected UpsertIfCredentialExists to succeed, got %v", err)
+	}
+	view, found := store.GetByNodeID("prov-node", now, 15*time.Second)
+	if !found || view.SessionID != "sess-good" || !view.Provisioned {
+		t.Fatalf("unexpected worker view after upsert: found=%v view=%#v", found, view)
 	}
 }
 

@@ -2175,23 +2175,31 @@ func TestDispatchCommandContextCanceledAfterEnqueueCleansPending(t *testing.T) {
 
 func TestCloseTaskRuntimeRecordCancelRunsOnce(t *testing.T) {
 	svc := NewRegistryService(registrytest.NewStore(t), nil, 5, 15)
+	ctx, ctxCancel := context.WithCancel(context.Background())
+	var cancelCallCount int32
 	record := &taskRecord{
 		done: make(chan struct{}),
+		cancel: func() {
+			atomic.AddInt32(&cancelCallCount, 1)
+			ctxCancel()
+		},
 	}
 
-	var cancelCallCount int32
-	record.cancel = func() {
-		atomic.AddInt32(&cancelCallCount, 1)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			svc.closeTaskRuntimeRecord(record)
+		}()
 	}
-
-	svc.closeTaskRuntimeRecord(record)
-	svc.closeTaskRuntimeRecord(record)
+	wg.Wait()
 
 	if atomic.LoadInt32(&cancelCallCount) != 1 {
 		t.Fatalf("expected cancel to run once, got %d", atomic.LoadInt32(&cancelCallCount))
 	}
-	if record.cancel != nil {
-		t.Fatalf("expected cancel function to be cleared")
+	if ctx.Err() == nil {
+		t.Fatalf("expected task context to be canceled")
 	}
 
 	select {

@@ -334,8 +334,9 @@ func TestUpgradeFrom0150ToSchemaCleanup(t *testing.T) {
 	mustExec(`INSERT INTO worker_capabilities (node_id, capability_name, max_inflight) VALUES ('node_orphan', 'computerUse', 1)`)
 	mustExec(`INSERT INTO worker_credentials (node_id, secret_hash, hash_algo, created_at_unix_ms, updated_at_unix_ms) VALUES ('node_orphan', 'sh-orp', 'hmac', ?, ?)`, nowMS, nowMS)
 
-	// Terminal session routes (including colon inside session_id + orphan rows)
+	// Terminal session routes (including colon inside session_id, uppercase OBX prefix rejected by GLOB, + orphan rows)
 	mustExec(`INSERT INTO terminal_session_routes (scoped_session_id, node_id, lease_expires_unix_ms, last_used_unix_ms, created_at_unix_ms, updated_at_unix_ms) VALUES ('obx:acc_member:sess:with:colons', 'node_normal', ?, ?, ?, ?)`, futureMS, nowMS, nowMS, nowMS)
+	mustExec(`INSERT INTO terminal_session_routes (scoped_session_id, node_id, lease_expires_unix_ms, last_used_unix_ms, created_at_unix_ms, updated_at_unix_ms) VALUES ('OBX:acc_member:upper-prefix', 'node_normal', ?, ?, ?, ?)`, futureMS, nowMS, nowMS, nowMS)
 	mustExec(`INSERT INTO terminal_session_routes (scoped_session_id, node_id, lease_expires_unix_ms, last_used_unix_ms, created_at_unix_ms, updated_at_unix_ms) VALUES ('obx:acc_deleted:sess-orphan', 'node_normal', ?, ?, ?, ?)`, futureMS, nowMS, nowMS, nowMS)
 	mustExec(`INSERT INTO terminal_session_routes (scoped_session_id, node_id, lease_expires_unix_ms, last_used_unix_ms, created_at_unix_ms, updated_at_unix_ms) VALUES ('obx:acc_member:sess-orphan-node', 'node_orphan', ?, ?, ?, ?)`, futureMS, nowMS, nowMS, nowMS)
 
@@ -423,13 +424,19 @@ func TestUpgradeFrom0150ToSchemaCleanup(t *testing.T) {
 		t.Fatalf("expected only non-reserved worker labels to remain, got %#v err=%v", sysLabels, err)
 	}
 
-	// terminal_session_routes preserved session_id containing colons.
+	// terminal_session_routes preserved session_id containing colons and rejected uppercase OBX: prefix.
 	termRoute, err := upgraded.Queries.GetTerminalSessionRouteByOwnerAndSession(ctx, sqlc.GetTerminalSessionRouteByOwnerAndSessionParams{
 		OwnerID:   "acc_member",
 		SessionID: "sess:with:colons",
 	})
 	if err != nil || termRoute.NodeID != "node_normal" {
 		t.Fatalf("unexpected migrated terminal session route: %#v err=%v", termRoute, err)
+	}
+	if _, err := upgraded.Queries.GetTerminalSessionRouteByOwnerAndSession(ctx, sqlc.GetTerminalSessionRouteByOwnerAndSessionParams{
+		OwnerID:   "acc_member",
+		SessionID: "upper-prefix",
+	}); err == nil {
+		t.Fatal("expected uppercase OBX: scoped_session_id to be rejected by case-sensitive GLOB")
 	}
 
 	// proxy_routes preserved valid row and dropped orphan.
@@ -547,5 +554,92 @@ func TestOpenAppliesConnectionLevelPragmasAndConstraints(t *testing.T) {
 	}
 	if _, err := db.SQL.ExecContext(ctx, `INSERT INTO terminal_session_routes (owner_id, session_id, node_id, lease_expires_unix_ms, last_used_unix_ms, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc1', 's1', 'n1', 0, ?, ?, ?)`, nowMS, nowMS, nowMS); err == nil {
 		t.Fatal("expected CHECK (lease_expires_unix_ms > 0) to reject 0")
+	}
+}
+
+func TestSchemaCleanupMigrationDownAndUpRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "console-roundtrip.db")
+
+	db, err := Open(ctx, Options{
+		Path:             dbPath,
+		BusyTimeoutMS:    5000,
+		HashKey:          "test-hash-key",
+		TaskRetentionDay: 30,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() {
+		_ = db.Close()
+	}()
+
+	nowMS := time.Now().UnixMilli()
+	futureMS := time.Now().Add(time.Hour).UnixMilli()
+	mustExec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.SQL.ExecContext(ctx, query, args...); err != nil {
+			t.Fatalf("exec %q: %v", query, err)
+		}
+	}
+
+	mustExec(`INSERT INTO accounts (account_id, username, username_key, password_hash, hash_algo, is_admin, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc1', 'u1', 'u1', 'h', 'bcrypt', 0, ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO worker_nodes (node_id, session_id, provisioned, owner_id, worker_type, node_name, registered_at_unix_ms, last_seen_at_unix_ms) VALUES ('node1', 's1', 1, 'acc1', 'normal', 'n1', ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO terminal_session_routes (owner_id, session_id, node_id, lease_expires_unix_ms, last_used_unix_ms, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc1', 'ts1', 'node1', ?, ?, ?, ?)`, futureMS, nowMS, nowMS, nowMS)
+	mustExec(`INSERT INTO persistent_volumes (owner_id, volume_id, status, size_bytes, backend, last_error, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc1', 'vol-creating-recover', 'recovery_required', 0, '', 'volume_manual_recovery_required', ?, ?)`, nowMS, nowMS)
+	mustExec(`INSERT INTO persistent_volumes (owner_id, volume_id, status, size_bytes, backend, last_error, created_at_unix_ms, updated_at_unix_ms) VALUES ('acc1', 'vol-deleting-recover', 'recovery_required', 4096, 's3', 'volume_manual_recovery_required', ?, ?)`, nowMS, nowMS)
+
+	// Migrate Down from 11 to 10.
+	if err := goose.DownToContext(ctx, db.SQL, ".", 10); err != nil {
+		t.Fatalf("goose down to 10: %v", err)
+	}
+	if err := verifyForeignKeys(ctx, db.SQL); err != nil {
+		t.Fatalf("foreign keys after down to 10: %v", err)
+	}
+
+	for _, expectedIdx := range []struct {
+		name      string
+		substring string
+	}{
+		{name: "idx_worker_nodes_status_probe", substring: "session_id, last_seen_at_unix_ms"},
+		{name: "idx_persistent_volumes_operations", substring: "status, operation_until_unix_ms, updated_at_unix_ms"},
+		{name: "idx_tasks_owner_created", substring: "created_at_unix_ms DESC"},
+	} {
+		var indexSQL string
+		if err := db.SQL.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", expectedIdx.name).Scan(&indexSQL); err != nil {
+			t.Fatalf("expected index %s after down migration: %v", expectedIdx.name, err)
+		}
+		if !strings.Contains(indexSQL, expectedIdx.substring) {
+			t.Fatalf("index %s definition %q missing %q", expectedIdx.name, indexSQL, expectedIdx.substring)
+		}
+	}
+
+	var creatingStatus, deletingStatus string
+	if err := db.SQL.QueryRowContext(ctx, "SELECT status FROM persistent_volumes WHERE owner_id = 'acc1' AND volume_id = 'vol-creating-recover'").Scan(&creatingStatus); err != nil {
+		t.Fatalf("read vol-creating-recover after down: %v", err)
+	}
+	if creatingStatus != "creating" {
+		t.Fatalf("expected vol-creating-recover to roll back to creating, got %q", creatingStatus)
+	}
+	if err := db.SQL.QueryRowContext(ctx, "SELECT status FROM persistent_volumes WHERE owner_id = 'acc1' AND volume_id = 'vol-deleting-recover'").Scan(&deletingStatus); err != nil {
+		t.Fatalf("read vol-deleting-recover after down: %v", err)
+	}
+	if deletingStatus != "deleting" {
+		t.Fatalf("expected vol-deleting-recover to roll back to deleting, got %q", deletingStatus)
+	}
+
+	// Migrate back Up to 11.
+	if err := goose.UpContext(ctx, db.SQL, "."); err != nil {
+		t.Fatalf("goose up to 11 after down: %v", err)
+	}
+	if err := verifyForeignKeys(ctx, db.SQL); err != nil {
+		t.Fatalf("foreign keys after re-up to 11: %v", err)
+	}
+
+	for _, volID := range []string{"vol-creating-recover", "vol-deleting-recover"} {
+		vol, err := db.Queries.GetPersistentVolume(ctx, sqlc.GetPersistentVolumeParams{OwnerID: "acc1", VolumeID: volID})
+		if err != nil || vol.Status != "recovery_required" {
+			t.Fatalf("expected %s to return to recovery_required after re-up, got %#v err=%v", volID, vol, err)
+		}
 	}
 }

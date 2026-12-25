@@ -174,23 +174,6 @@ func (s *Store) GetByNodeID(nodeID string, now time.Time, offlineTTL time.Durati
 	}, true
 }
 
-func (s *Store) LabelsByNodeID(nodeID string) map[string]string {
-	trimmedNodeID := strings.TrimSpace(nodeID)
-	if trimmedNodeID == "" || s == nil || s.queries == nil {
-		return map[string]string{}
-	}
-
-	labelRows, err := s.queries.ListWorkerLabelsByNode(context.Background(), trimmedNodeID)
-	if err != nil {
-		return map[string]string{}
-	}
-	labels := make(map[string]string, len(labelRows))
-	for _, row := range labelRows {
-		labels[row.LabelKey] = row.LabelValue
-	}
-	return labels
-}
-
 func (s *Store) WorkerTypeByNodeID(nodeID string) string {
 	trimmedNodeID := strings.TrimSpace(nodeID)
 	if trimmedNodeID == "" || s == nil || s.queries == nil {

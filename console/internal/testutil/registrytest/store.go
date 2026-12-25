@@ -27,6 +27,9 @@ func NewStore(t testing.TB) *registry.Store {
 	if err != nil {
 		t.Fatalf("open test registry db: %v", err)
 	}
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
 	store, err := registry.NewStoreWithPersistence(db)
 	if err != nil {
 		t.Fatalf("new registry store: %v", err)

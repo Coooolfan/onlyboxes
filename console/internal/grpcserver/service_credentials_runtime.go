@@ -130,9 +130,10 @@ func (s *RegistryService) DeleteProvisionedWorker(nodeID string) (bool, error) {
 	return true, nil
 }
 
-// EvictAccountRuntime drops in-memory terminal routes owned by a deleted
-// account or bound to cascade-deleted workers, and disconnects any active
-// worker sessions whose backing row was removed by foreign-key cascade.
+// EvictAccountRuntime cancels inflight tasks and drops in-memory terminal
+// routes owned by a deleted account or bound to cascade-deleted workers, and
+// disconnects any active worker sessions whose backing row was removed by
+// foreign-key cascade.
 func (s *RegistryService) EvictAccountRuntime(accountID string) {
 	if s == nil {
 		return
@@ -141,6 +142,8 @@ func (s *RegistryService) EvictAccountRuntime(accountID string) {
 	if normalizedAccountID == "" {
 		return
 	}
+
+	s.cancelTasksByOwner(normalizedAccountID)
 
 	candidateNodes := make(map[string]struct{})
 	s.terminalRoutesMu.Lock()
@@ -192,21 +195,26 @@ func (s *RegistryService) EvictAccountRuntime(accountID string) {
 	}
 }
 
-func (s *RegistryService) getCredential(nodeID string) (string, bool) {
+func (s *RegistryService) lookupCredential(nodeID string) (string, bool, bool) {
 	trimmedNodeID := strings.TrimSpace(nodeID)
 	if trimmedNodeID == "" {
-		return "", false
+		return "", false, false
 	}
 
 	if s.store != nil {
 		if hash, exists := s.store.GetCredentialHash(trimmedNodeID); exists {
-			return hash, true
+			return hash, true, true
 		}
 	}
 
 	s.credentialsMu.RLock()
 	defer s.credentialsMu.RUnlock()
 	secret, ok := s.credentials[trimmedNodeID]
+	return secret, false, ok
+}
+
+func (s *RegistryService) getCredential(nodeID string) (string, bool) {
+	secret, _, ok := s.lookupCredential(nodeID)
 	return secret, ok
 }
 

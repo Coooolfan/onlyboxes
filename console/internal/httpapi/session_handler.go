@@ -174,7 +174,10 @@ func (h *WorkerHandler) RenewSessionLease(c *gin.Context) {
 }
 
 func (h *WorkerHandler) resolveConsoleSessionOwner(c *gin.Context, requireAdminAccountID bool) (string, bool) {
-	accountOwner, isAdmin := resolveWorkerAccessScope(c)
+	accountOwner, isAdmin, ok := resolveWorkerAccessScope(c)
+	if !ok {
+		return "", false
+	}
 	requested := strings.TrimSpace(c.Query("account_id"))
 	if isAdmin {
 		if requireAdminAccountID && requested == "" {

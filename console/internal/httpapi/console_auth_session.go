@@ -102,19 +102,20 @@ func normalizeSessionAccount(account SessionAccount) (SessionAccount, bool) {
 	return account, true
 }
 
-func setRequestSessionAccount(c *gin.Context, account SessionAccount) {
+func setRequestSessionAccount(c *gin.Context, account SessionAccount) bool {
 	if c == nil {
-		return
+		return false
 	}
 	normalized, ok := normalizeSessionAccount(account)
 	if !ok {
-		return
+		return false
 	}
 	c.Set(requestAccountGinKey, normalized)
 	if c.Request != nil {
 		ctx := context.WithValue(c.Request.Context(), accountContextKey{}, normalized)
 		c.Request = c.Request.WithContext(ctx)
 	}
+	return true
 }
 
 func requestSessionAccountFromContext(ctx context.Context) (SessionAccount, bool) {

@@ -49,7 +49,10 @@ type workerInflightResponse struct {
 }
 
 func (h *WorkerHandler) WorkerStats(c *gin.Context) {
-	ownerID, isAdmin := resolveWorkerAccessScope(c)
+	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
+	if !ok {
+		return
+	}
 
 	staleAfterSec, ok := parsePositiveIntQuery(c, "stale_after_sec", defaultStaleAfterSec)
 	if !ok {
@@ -81,7 +84,10 @@ func (h *WorkerHandler) WorkerStats(c *gin.Context) {
 }
 
 func (h *WorkerHandler) WorkerInflight(c *gin.Context) {
-	ownerID, isAdmin := resolveWorkerAccessScope(c)
+	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
+	if !ok {
+		return
+	}
 
 	if h.inflightStats == nil {
 		c.JSON(http.StatusOK, workerInflightResponse{

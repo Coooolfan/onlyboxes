@@ -140,6 +140,8 @@ ALTER TABLE worker_nodes_new RENAME TO worker_nodes;
 
 CREATE INDEX idx_worker_nodes_last_seen
     ON worker_nodes(last_seen_at_unix_ms);
+CREATE INDEX idx_worker_nodes_status_probe
+    ON worker_nodes(session_id, last_seen_at_unix_ms);
 CREATE INDEX idx_worker_nodes_owner_type
     ON worker_nodes(owner_id, worker_type)
     WHERE owner_id IS NOT NULL;
@@ -185,7 +187,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM terminal_session_routes
-WHERE scoped_session_id LIKE 'obx:%:%'
+WHERE scoped_session_id GLOB 'obx:*:*'
   AND lease_expires_unix_ms > 0
   AND instr(substr(scoped_session_id, 5), ':') > 1
   AND length(substr(scoped_session_id, 5 + instr(substr(scoped_session_id, 5), ':'))) > 0
@@ -496,6 +498,8 @@ ALTER TABLE worker_nodes_old RENAME TO worker_nodes;
 
 CREATE INDEX idx_worker_nodes_last_seen
     ON worker_nodes(last_seen_at_unix_ms);
+CREATE INDEX idx_worker_nodes_status_probe
+    ON worker_nodes(session_id, last_seen_at_unix_ms);
 
 DROP INDEX IF EXISTS idx_worker_caps_lookup;
 CREATE INDEX idx_worker_caps_lookup
@@ -607,7 +611,7 @@ DROP TABLE tasks;
 ALTER TABLE tasks_old RENAME TO tasks;
 
 CREATE INDEX idx_tasks_owner_created
-    ON tasks(owner_id, created_at_unix_ms);
+    ON tasks(owner_id, created_at_unix_ms DESC);
 CREATE INDEX idx_tasks_expires
     ON tasks(expires_at_unix_ms);
 CREATE INDEX idx_tasks_status
@@ -640,7 +644,12 @@ INSERT INTO persistent_volumes_old (
 SELECT
     owner_id,
     volume_id,
-    CASE WHEN status = 'recovery_required' THEN 'creating' ELSE status END,
+    -- Volumes only enter 'deleting' after creation populated backend/size_bytes.
+    CASE
+        WHEN status = 'recovery_required' AND (backend <> '' OR size_bytes > 0) THEN 'deleting'
+        WHEN status = 'recovery_required' THEN 'creating'
+        ELSE status
+    END,
     size_bytes,
     backend,
     mount_node,
@@ -654,6 +663,9 @@ FROM persistent_volumes;
 
 DROP TABLE persistent_volumes;
 ALTER TABLE persistent_volumes_old RENAME TO persistent_volumes;
+
+CREATE INDEX idx_persistent_volumes_operations
+    ON persistent_volumes(status, operation_until_unix_ms, updated_at_unix_ms);
 
 COMMIT;
 PRAGMA foreign_keys = ON;

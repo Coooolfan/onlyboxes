@@ -199,16 +199,6 @@ FROM worker_credentials
 WHERE node_id = ?
 LIMIT 1;
 
--- name: ListWorkerCredentials :many
-SELECT
-    node_id,
-    secret_hash,
-    hash_algo,
-    created_at_unix_ms,
-    updated_at_unix_ms
-FROM worker_credentials
-ORDER BY node_id ASC;
-
 -- name: InsertWorkerCredentialIfAbsent :execrows
 INSERT INTO worker_credentials (
     node_id,
