@@ -151,21 +151,21 @@ func RunSession(ctx context.Context, base BaseConfig, hooks SessionHooks) (bool,
 	if hooks.RecoverTerminalSessions != nil {
 		recoveryResults, err := RecoverTerminalSessionsWithTimeout(ctx, base.CallTimeout, ack.GetTerminalSessionRecoveryCandidates(), hooks.RecoverTerminalSessions)
 		if err != nil {
-			return true, fmt.Errorf("recover terminal sessions: %w", err)
+			return false, fmt.Errorf("recover terminal sessions: %w", err)
 		}
 		if err := stream.Send(&registryv1.ConnectRequest{
 			Payload: &registryv1.ConnectRequest_TerminalSessionRecoveryReport{
 				TerminalSessionRecoveryReport: &registryv1.TerminalSessionRecoveryReport{Results: recoveryResults},
 			},
 		}); err != nil {
-			return true, fmt.Errorf("send terminal session recovery report: %w", err)
+			return false, fmt.Errorf("send terminal session recovery report: %w", err)
 		}
 		recoveryResp, err := RecvWithTimeout(ctx, base.CallTimeout, stream.Recv)
 		if err != nil {
-			return true, fmt.Errorf("recv terminal session recovery ack: %w", err)
+			return false, fmt.Errorf("recv terminal session recovery ack: %w", err)
 		}
 		if recoveryResp.GetTerminalSessionRecoveryAck() == nil {
-			return true, fmt.Errorf("unexpected response while waiting for terminal session recovery ack")
+			return false, fmt.Errorf("unexpected response while waiting for terminal session recovery ack")
 		}
 		logTerminalRecoverySummary(recoveryResults)
 	}
@@ -368,7 +368,17 @@ func HeartbeatLoop(
 		if activeCountFn != nil {
 			activeCount = activeCountFn()
 		}
-		if err := EnqueueRequest(ctx, outbound, &registryv1.ConnectRequest{
+
+	drainAcks:
+		for {
+			select {
+			case <-heartbeatAckCh:
+			default:
+				break drainAcks
+			}
+		}
+
+		heartbeatReq := &registryv1.ConnectRequest{
 			Payload: &registryv1.ConnectRequest_Heartbeat{
 				Heartbeat: &registryv1.HeartbeatFrame{
 					NodeId:             workerID,
@@ -376,25 +386,43 @@ func HeartbeatLoop(
 					ActiveSessionCount: activeCount,
 				},
 			},
-		}); err != nil {
-			return fmt.Errorf("enqueue heartbeat: %w", err)
 		}
-
-		ackTimer := time.NewTimer(callTimeout)
 		select {
 		case <-ctx.Done():
-			ackTimer.Stop()
+			return fmt.Errorf("enqueue heartbeat: %w", ctx.Err())
+		case err := <-sessionErrCh:
+			return err
+		case outbound <- heartbeatReq:
+		}
+
+		var (
+			ackTimer   *time.Timer
+			ackTimeout <-chan time.Time
+		)
+		if callTimeout > 0 {
+			ackTimer = time.NewTimer(callTimeout)
+			ackTimeout = ackTimer.C
+		}
+		select {
+		case <-ctx.Done():
+			if ackTimer != nil {
+				ackTimer.Stop()
+			}
 			return ctx.Err()
 		case err := <-sessionErrCh:
-			ackTimer.Stop()
+			if ackTimer != nil {
+				ackTimer.Stop()
+			}
 			return err
-		case <-ackTimer.C:
+		case <-ackTimeout:
 			consecutiveAckTimeouts++
 			if consecutiveAckTimeouts >= 2 {
 				return context.DeadlineExceeded
 			}
 		case heartbeatAck := <-heartbeatAckCh:
-			ackTimer.Stop()
+			if ackTimer != nil {
+				ackTimer.Stop()
+			}
 			consecutiveAckTimeouts = 0
 			interval = DurationFromServer(heartbeatAck.GetHeartbeatIntervalSec(), interval)
 		}

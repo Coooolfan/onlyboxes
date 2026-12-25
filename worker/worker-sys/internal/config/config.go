@@ -34,7 +34,7 @@ func Load() Config {
 		ComputerUseWhitelistMode:   src.OneOf("WORKER_COMPUTER_USE_COMMAND_WHITELIST_MODE", computerUseWhitelistModeExact, computerUseWhitelistModePrefix, computerUseWhitelistModeExact, computerUseWhitelistModeAllowAll),
 		ComputerUseWhitelist:       configsource.ParseUniqueJSONStringList(src.Get("WORKER_COMPUTER_USE_COMMAND_WHITELIST")),
 		ReadImageAllowedPaths:      configsource.ParseUniqueJSONStringList(src.Get("WORKER_READ_IMAGE_ALLOWED_PATHS")),
-		ComputerUseMaxInflight:     src.PositiveInt("WORKER_COMPUTER_USE_MAX_INFLIGHT", defaultMaxInflight),
-		ReadImageMaxInflight:       src.PositiveInt("WORKER_READ_IMAGE_MAX_INFLIGHT", defaultMaxInflight),
+		ComputerUseMaxInflight:     src.BoundedInt("WORKER_COMPUTER_USE_MAX_INFLIGHT", defaultMaxInflight, 1, int(workerbase.MaxProtocolInt32)),
+		ReadImageMaxInflight:       src.BoundedInt("WORKER_READ_IMAGE_MAX_INFLIGHT", defaultMaxInflight, 1, int(workerbase.MaxProtocolInt32)),
 	}
 }

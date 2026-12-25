@@ -6,8 +6,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -277,16 +279,28 @@ func flatten(raw map[string]any) map[string]string {
 }
 
 func flattenInto(values map[string]string, prefix string, table map[string]any) {
-	for key, value := range table {
+	keys := make([]string, 0, len(table))
+	for key := range table {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+
+	fullKeyFor := func(key string) string {
 		fullKey := strings.ToLower(key)
 		if prefix != "" {
 			fullKey = prefix + "_" + fullKey
 		}
-		if nested, ok := value.(map[string]any); ok {
-			flattenInto(values, fullKey, nested)
+		return fullKey
+	}
+
+	for _, key := range keys {
+		if nested, ok := table[key].(map[string]any); ok {
+			flattenInto(values, fullKeyFor(key), nested)
 		}
-		if encoded, ok := encodeValue(value); ok {
-			values[fullKey] = encoded
+	}
+	for _, key := range keys {
+		if encoded, ok := encodeValue(table[key]); ok {
+			values[fullKeyFor(key)] = encoded
 		}
 	}
 }
@@ -301,8 +315,12 @@ func encodeValue(value any) (string, bool) {
 		return strconv.FormatInt(typed, 10), true
 	case float64:
 		return strconv.FormatFloat(typed, 'f', -1, 64), true
+	case time.Time:
+		return typed.Format(time.RFC3339Nano), true
 	case []any:
 		return encodeArray(typed)
+	case []map[string]any:
+		return encodeTableArray(typed)
 	case map[string]any:
 		return encodeTable(typed), true
 	default:
@@ -326,11 +344,39 @@ func encodeArray(items []any) (string, bool) {
 	return string(payload), true
 }
 
+func encodeTableArray(items []map[string]any) (string, bool) {
+	encoded := make([]any, 0, len(items))
+	for _, item := range items {
+		value, ok := normalizeJSONArrayItem(item)
+		if !ok {
+			return "", false
+		}
+		encoded = append(encoded, value)
+	}
+	payload, err := json.Marshal(encoded)
+	if err != nil {
+		return "", false
+	}
+	return string(payload), true
+}
+
 func normalizeJSONArrayItem(value any) (any, bool) {
 	switch typed := value.(type) {
 	case string, bool, int64, float64:
 		return typed, true
+	case time.Time:
+		return typed.Format(time.RFC3339Nano), true
 	case []any:
+		encoded := make([]any, 0, len(typed))
+		for _, item := range typed {
+			normalized, ok := normalizeJSONArrayItem(item)
+			if !ok {
+				return nil, false
+			}
+			encoded = append(encoded, normalized)
+		}
+		return encoded, true
+	case []map[string]any:
 		encoded := make([]any, 0, len(typed))
 		for _, item := range typed {
 			normalized, ok := normalizeJSONArrayItem(item)

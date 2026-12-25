@@ -1,9 +1,11 @@
 package config
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/onlyboxes/onlyboxes/pkg/configsource"
@@ -64,5 +66,23 @@ read_image_allowed_paths = ["/tmp"]
 	}
 	if !reflect.DeepEqual(cfg.ComputerUseWhitelist, []string{"ls", "cat"}) || !reflect.DeepEqual(cfg.ReadImageAllowedPaths, []string{"/tmp"}) {
 		t.Fatalf("unexpected lists: %v / %v", cfg.ComputerUseWhitelist, cfg.ReadImageAllowedPaths)
+	}
+}
+
+func TestLoadBoundsMaxInflightToProtocolInt32(t *testing.T) {
+	maxStr := strconv.FormatInt(workerbase.MaxProtocolInt32, 10)
+	t.Setenv("WORKER_COMPUTER_USE_MAX_INFLIGHT", maxStr)
+	t.Setenv("WORKER_READ_IMAGE_MAX_INFLIGHT", maxStr)
+	cfg := Load()
+	if cfg.ComputerUseMaxInflight != math.MaxInt32 || cfg.ReadImageMaxInflight != math.MaxInt32 {
+		t.Fatalf("expected MaxInt32 to be accepted, got %d / %d", cfg.ComputerUseMaxInflight, cfg.ReadImageMaxInflight)
+	}
+
+	overflowStr := strconv.FormatInt(workerbase.MaxProtocolInt32+1, 10)
+	t.Setenv("WORKER_COMPUTER_USE_MAX_INFLIGHT", overflowStr)
+	t.Setenv("WORKER_READ_IMAGE_MAX_INFLIGHT", overflowStr)
+	cfg = Load()
+	if cfg.ComputerUseMaxInflight != defaultMaxInflight || cfg.ReadImageMaxInflight != defaultMaxInflight {
+		t.Fatalf("expected values > MaxInt32 to fall back to default %d, got %d / %d", defaultMaxInflight, cfg.ComputerUseMaxInflight, cfg.ReadImageMaxInflight)
 	}
 }

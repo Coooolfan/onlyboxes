@@ -23,8 +23,8 @@ func buildHello(cfg config.Config) (*registryv1.ConnectHello, error) {
 			archLabel: runtime.GOARCH,
 		},
 		Capabilities: []*registryv1.CapabilityDeclaration{
-			{Name: computerUseCapabilityDeclared, MaxInflight: int32(max(cfg.ComputerUseMaxInflight, 1))},
-			{Name: readImageCapabilityDeclared, MaxInflight: int32(max(cfg.ReadImageMaxInflight, 1))},
+			{Name: computerUseCapabilityDeclared, MaxInflight: workerbase.ClampProtocolInt32(cfg.ComputerUseMaxInflight, 1)},
+			{Name: readImageCapabilityDeclared, MaxInflight: workerbase.ClampProtocolInt32(cfg.ReadImageMaxInflight, 1)},
 		},
 	})
 }

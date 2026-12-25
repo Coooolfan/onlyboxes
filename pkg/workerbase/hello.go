@@ -67,12 +67,22 @@ func BuildHello(base BaseConfig, opts HelloOptions) (*registryv1.ConnectHello, e
 	}, nil
 }
 
+func ClampProtocolInt32(value, minValue int) int32 {
+	if value < minValue {
+		value = minValue
+	}
+	if int64(value) > MaxProtocolInt32 {
+		return int32(MaxProtocolInt32)
+	}
+	return int32(value)
+}
+
 func StandardTerminalCapabilities(cfg TerminalConfig) []*registryv1.CapabilityDeclaration {
 	return []*registryv1.CapabilityDeclaration{
-		{Name: CapEcho, MaxInflight: int32(cfg.EchoMaxInflight)},
-		{Name: CapPythonExecDeclared, MaxInflight: int32(cfg.PythonExecMaxInflight)},
-		{Name: CapTerminalExecDeclared, MaxInflight: int32(cfg.TerminalExecMaxInflight)},
-		{Name: CapTerminalLeaseRenewDeclared, MaxInflight: int32(cfg.TerminalExecMaxInflight)},
-		{Name: CapTerminalResourceDeclared, MaxInflight: int32(cfg.TerminalResourceMaxInflight)},
+		{Name: CapEcho, MaxInflight: ClampProtocolInt32(cfg.EchoMaxInflight, 0)},
+		{Name: CapPythonExecDeclared, MaxInflight: ClampProtocolInt32(cfg.PythonExecMaxInflight, 0)},
+		{Name: CapTerminalExecDeclared, MaxInflight: ClampProtocolInt32(cfg.TerminalExecMaxInflight, 0)},
+		{Name: CapTerminalLeaseRenewDeclared, MaxInflight: ClampProtocolInt32(cfg.TerminalExecMaxInflight, 0)},
+		{Name: CapTerminalResourceDeclared, MaxInflight: ClampProtocolInt32(cfg.TerminalResourceMaxInflight, 0)},
 	}
 }

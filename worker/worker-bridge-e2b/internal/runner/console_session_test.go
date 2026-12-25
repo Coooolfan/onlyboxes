@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -96,6 +97,29 @@ func TestBuildHelloAdvertisesE2BDirectProxy(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("missing terminalProxy capability")
+	}
+}
+
+func TestBuildHelloClampsMaxInflightToProtocolInt32(t *testing.T) {
+	if int64(math.MaxInt) <= workerbase.MaxProtocolInt32 {
+		t.Skip("int cannot exceed MaxInt32 on this architecture")
+	}
+	overflow := int(workerbase.MaxProtocolInt32) + 1
+	cfg := consoleTestConfig()
+	cfg.ProxyEnabled = true
+	cfg.EchoMaxInflight = overflow
+	cfg.PythonExecMaxInflight = overflow
+	cfg.TerminalExecMaxInflight = overflow
+	cfg.TerminalResourceMaxInflight = overflow
+
+	hello, err := buildHello(cfg)
+	if err != nil {
+		t.Fatalf("buildHello failed: %v", err)
+	}
+	for _, capDecl := range hello.GetCapabilities() {
+		if capDecl.GetMaxInflight() != math.MaxInt32 {
+			t.Fatalf("expected %s MaxInflight clamped to MaxInt32, got %d", capDecl.GetName(), capDecl.GetMaxInflight())
+		}
 	}
 }
 

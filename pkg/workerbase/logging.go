@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var singleLineReplacer = strings.NewReplacer(
@@ -21,11 +24,7 @@ func formatSingleLine(format string, args ...any) string {
 	return singleLineReplacer.Replace(fmt.Sprintf(format, args...))
 }
 
-func init() {
-	ConfigureLogging(DefaultLogLevel, DefaultLogFormat, false)
-}
-
-func ConfigureLogging(level, format string, addSource bool) {
+func newLogHandler(w io.Writer, level, format string, addSource bool) slog.Handler {
 	resolvedLevel := slog.LevelInfo
 	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "debug":
@@ -39,18 +38,30 @@ func ConfigureLogging(level, format string, addSource bool) {
 		Level:     resolvedLevel,
 		AddSource: addSource,
 	}
-	var handler slog.Handler
 	if strings.ToLower(strings.TrimSpace(format)) == "text" {
-		handler = slog.NewTextHandler(os.Stdout, options)
-	} else {
-		handler = slog.NewJSONHandler(os.Stdout, options)
+		return slog.NewTextHandler(w, options)
 	}
-	slog.SetDefault(slog.New(handler))
+	return slog.NewJSONHandler(w, options)
 }
 
-func Infof(format string, args ...any)  { slog.Info(formatSingleLine(format, args...)) }
-func Warnf(format string, args ...any)  { slog.Warn(formatSingleLine(format, args...)) }
-func Fatalf(format string, args ...any) { slog.Error(formatSingleLine(format, args...)); os.Exit(1) }
+func ConfigureLogging(level, format string, addSource bool) {
+	slog.SetDefault(slog.New(newLogHandler(os.Stdout, level, format, addSource)))
+}
+
+func logf(level slog.Level, format string, args ...any) {
+	logger := slog.Default()
+	if !logger.Enabled(context.Background(), level) {
+		return
+	}
+	var pcs [1]uintptr
+	runtime.Callers(3, pcs[:])
+	r := slog.NewRecord(time.Now(), level, formatSingleLine(format, args...), pcs[0])
+	_ = logger.Handler().Handle(context.Background(), r)
+}
+
+func Infof(format string, args ...any)  { logf(slog.LevelInfo, format, args...) }
+func Warnf(format string, args ...any)  { logf(slog.LevelWarn, format, args...) }
+func Fatalf(format string, args ...any) { logf(slog.LevelError, format, args...); os.Exit(1) }
 
 // RunMain configures logging, listens for SIGINT/SIGTERM, and executes run.
 func RunMain(cfg BaseConfig, run func(context.Context) error) {

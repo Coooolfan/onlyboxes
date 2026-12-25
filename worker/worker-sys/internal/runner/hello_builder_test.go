@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"math"
 	"runtime"
 	"testing"
 
@@ -38,5 +39,29 @@ func TestBuildHelloAddsHostPlatformLabels(t *testing.T) {
 	}
 	if cfg.Labels[goosLabel] != "configured-os" || cfg.Labels[archLabel] != "configured-arch" {
 		t.Fatalf("build hello mutated configured labels: %#v", cfg.Labels)
+	}
+}
+
+func TestBuildHelloClampsMaxInflightToProtocolInt32(t *testing.T) {
+	if int64(math.MaxInt) <= workerbase.MaxProtocolInt32 {
+		t.Skip("int cannot exceed MaxInt32 on this architecture")
+	}
+	overflow := int(workerbase.MaxProtocolInt32) + 1
+	cfg := config.Config{
+		BaseConfig: workerbase.BaseConfig{
+			WorkerID:     "worker-12345678",
+			WorkerSecret: "secret",
+		},
+		ComputerUseMaxInflight: overflow,
+		ReadImageMaxInflight:   overflow,
+	}
+	hello, err := buildHello(cfg)
+	if err != nil {
+		t.Fatalf("build hello: %v", err)
+	}
+	for _, capDecl := range hello.GetCapabilities() {
+		if capDecl.GetMaxInflight() != math.MaxInt32 {
+			t.Fatalf("expected %s MaxInflight clamped to MaxInt32, got %d", capDecl.GetName(), capDecl.GetMaxInflight())
+		}
 	}
 }

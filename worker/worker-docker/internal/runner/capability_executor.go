@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
 	"strings"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
@@ -55,7 +54,6 @@ func buildCommandResultWithContext(baseCtx context.Context, dispatch *registryv1
 				if strings.EqualFold(strings.TrimSpace(req.Action), terminalResourceActionExport) && strings.TrimSpace(req.SignedURL) == "" {
 					return "terminalResource signed_url is required for export"
 				}
-				req.Headers = maps.Clone(req.Headers)
 				return ""
 			}, runTerminalResource)
 		case volumeproto.CapabilityNormalized:

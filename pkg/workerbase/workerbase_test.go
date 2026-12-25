@@ -1,11 +1,18 @@
 package workerbase
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,5 +118,112 @@ func TestHeartbeatLoopAckTimeoutHandling(t *testing.T) {
 	}
 	if len(outbound) < 2 {
 		t.Fatalf("expected at least 2 heartbeats, got %d", len(outbound))
+	}
+}
+
+func TestLoadTerminalBoundsMaxInflightToProtocolInt32(t *testing.T) {
+	defaults := TerminalDefaults{
+		LeaseDefaultSec:             60,
+		SessionMaxInflight:          1,
+		EchoMaxInflight:             4,
+		PythonExecMaxInflight:       5,
+		TerminalExecMaxInflight:     6,
+		TerminalResourceMaxInflight: 7,
+	}
+
+	maxStr := strconv.FormatInt(MaxProtocolInt32, 10)
+	t.Setenv("WORKER_ECHO_MAX_INFLIGHT", maxStr)
+	t.Setenv("WORKER_PYTHON_EXEC_MAX_INFLIGHT", maxStr)
+	t.Setenv("WORKER_TERMINAL_EXEC_MAX_INFLIGHT", maxStr)
+	t.Setenv("WORKER_TERMINAL_RESOURCE_MAX_INFLIGHT", maxStr)
+	atMax := LoadTerminal(LoadWorkerSource(), defaults)
+	if atMax.EchoMaxInflight != math.MaxInt32 ||
+		atMax.PythonExecMaxInflight != math.MaxInt32 ||
+		atMax.TerminalExecMaxInflight != math.MaxInt32 ||
+		atMax.TerminalResourceMaxInflight != math.MaxInt32 {
+		t.Fatalf("expected MaxInt32 to be accepted, got %+v", atMax)
+	}
+
+	overflowStr := strconv.FormatInt(MaxProtocolInt32+1, 10)
+	t.Setenv("WORKER_ECHO_MAX_INFLIGHT", overflowStr)
+	t.Setenv("WORKER_PYTHON_EXEC_MAX_INFLIGHT", overflowStr)
+	t.Setenv("WORKER_TERMINAL_EXEC_MAX_INFLIGHT", overflowStr)
+	t.Setenv("WORKER_TERMINAL_RESOURCE_MAX_INFLIGHT", overflowStr)
+	overflowed := LoadTerminal(LoadWorkerSource(), defaults)
+	if overflowed.EchoMaxInflight != defaults.EchoMaxInflight ||
+		overflowed.PythonExecMaxInflight != defaults.PythonExecMaxInflight ||
+		overflowed.TerminalExecMaxInflight != defaults.TerminalExecMaxInflight ||
+		overflowed.TerminalResourceMaxInflight != defaults.TerminalResourceMaxInflight {
+		t.Fatalf("expected values > MaxInt32 to fall back to defaults, got %+v", overflowed)
+	}
+
+	if int64(math.MaxInt) > MaxProtocolInt32 {
+		overflowInt := int(MaxProtocolInt32) + 1
+		caps := StandardTerminalCapabilities(TerminalConfig{
+			EchoMaxInflight:             overflowInt,
+			PythonExecMaxInflight:       overflowInt,
+			TerminalExecMaxInflight:     overflowInt,
+			TerminalResourceMaxInflight: overflowInt,
+		})
+		for _, capDecl := range caps {
+			if capDecl.GetMaxInflight() != math.MaxInt32 {
+				t.Fatalf("expected %s MaxInflight clamped to MaxInt32, got %d", capDecl.GetName(), capDecl.GetMaxInflight())
+			}
+		}
+	}
+}
+
+func TestLoggingAddSourceReportsCallerFileNotLoggingGo(t *testing.T) {
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(newLogHandler(&buf, "info", "json", true)))
+
+	_, _, wantLine, _ := runtime.Caller(0)
+	Infof("hello\n%s", "world")
+	wantLine++ // Infof is on the immediately following line.
+
+	var record struct {
+		Level  string `json:"level"`
+		Msg    string `json:"msg"`
+		Source struct {
+			File string `json:"file"`
+			Line int    `json:"line"`
+		} `json:"source"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &record); err != nil {
+		t.Fatalf("unmarshal log json (%q): %v", buf.String(), err)
+	}
+	if record.Level != "INFO" || record.Msg != `hello\nworld` {
+		t.Fatalf("unexpected log record: %+v", record)
+	}
+	if !strings.HasSuffix(record.Source.File, "workerbase_test.go") || strings.HasSuffix(record.Source.File, "logging.go") {
+		t.Fatalf("expected caller file workerbase_test.go, got %q", record.Source.File)
+	}
+	if record.Source.Line != wantLine {
+		t.Fatalf("expected caller line %d, got %d", wantLine, record.Source.Line)
+	}
+
+	buf.Reset()
+	_, _, warnLine, _ := runtime.Caller(0)
+	Warnf("warn %d", 42)
+	warnLine++
+	record = struct {
+		Level  string `json:"level"`
+		Msg    string `json:"msg"`
+		Source struct {
+			File string `json:"file"`
+			Line int    `json:"line"`
+		} `json:"source"`
+	}{}
+	if err := json.Unmarshal(buf.Bytes(), &record); err != nil {
+		t.Fatalf("unmarshal warn json (%q): %v", buf.String(), err)
+	}
+	if record.Level != "WARN" || record.Msg != "warn 42" {
+		t.Fatalf("unexpected warn record: %+v", record)
+	}
+	if !strings.HasSuffix(record.Source.File, "workerbase_test.go") || record.Source.Line != warnLine {
+		t.Fatalf("expected warn caller workerbase_test.go:%d, got %s:%d", warnLine, record.Source.File, record.Source.Line)
 	}
 }

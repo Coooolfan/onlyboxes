@@ -15,7 +15,7 @@ func buildHello(cfg config.Config) (*registryv1.ConnectHello, error) {
 		extraLabels = map[string]string{proxytoken.ProxyDirectLabel: proxytoken.ProxyDirectE2B}
 		capabilities = append(capabilities, &registryv1.CapabilityDeclaration{
 			Name:        terminalProxyCapabilityDeclared,
-			MaxInflight: int32(cfg.TerminalResourceMaxInflight),
+			MaxInflight: workerbase.ClampProtocolInt32(cfg.TerminalResourceMaxInflight, 0),
 		})
 	}
 	maxActive := cfg.TerminalMaxActiveSessions

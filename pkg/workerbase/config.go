@@ -111,10 +111,10 @@ func LoadTerminal(src configsource.Source, d TerminalDefaults) TerminalConfig {
 		TerminalExportMaxBytes:      src.NonNegativeInt("WORKER_TERMINAL_EXPORT_MAX_BYTES", 0),
 		TerminalSessionMaxInflight:  src.PositiveInt("WORKER_TERMINAL_SESSION_MAX_INFLIGHT", d.SessionMaxInflight),
 		TerminalMaxActiveSessions:   src.NonNegativeInt("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", 0),
-		EchoMaxInflight:             src.PositiveInt("WORKER_ECHO_MAX_INFLIGHT", d.EchoMaxInflight),
-		PythonExecMaxInflight:       src.PositiveInt("WORKER_PYTHON_EXEC_MAX_INFLIGHT", d.PythonExecMaxInflight),
-		TerminalExecMaxInflight:     src.PositiveInt("WORKER_TERMINAL_EXEC_MAX_INFLIGHT", d.TerminalExecMaxInflight),
-		TerminalResourceMaxInflight: src.PositiveInt("WORKER_TERMINAL_RESOURCE_MAX_INFLIGHT", d.TerminalResourceMaxInflight),
+		EchoMaxInflight:             src.BoundedInt("WORKER_ECHO_MAX_INFLIGHT", d.EchoMaxInflight, 1, int(MaxProtocolInt32)),
+		PythonExecMaxInflight:       src.BoundedInt("WORKER_PYTHON_EXEC_MAX_INFLIGHT", d.PythonExecMaxInflight, 1, int(MaxProtocolInt32)),
+		TerminalExecMaxInflight:     src.BoundedInt("WORKER_TERMINAL_EXEC_MAX_INFLIGHT", d.TerminalExecMaxInflight, 1, int(MaxProtocolInt32)),
+		TerminalResourceMaxInflight: src.BoundedInt("WORKER_TERMINAL_RESOURCE_MAX_INFLIGHT", d.TerminalResourceMaxInflight, 1, int(MaxProtocolInt32)),
 		ProxyEnabled:                src.BoolValue("WORKER_PROXY_ENABLED", false),
 	}
 }
