@@ -193,6 +193,15 @@ def sanitize_version(tag: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", tag)
 
 
+def validate_release_tag(tag: str) -> str:
+    if not tag or ".." in tag or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$", tag):
+        fatal(
+            "args",
+            f"Invalid release tag {tag!r}: must match ^[A-Za-z0-9][A-Za-z0-9._+-]{{0,127}}$ and must not contain '..'.",
+        )
+    return tag
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
         return None
@@ -389,7 +398,7 @@ def parse_sha256sums(content: str) -> Dict[str, str]:
     return checksums
 
 
-def fetch_release_sha256sums(tag: str) -> Optional[Dict[str, str]]:
+def fetch_release_sha256sums(tag: str, allow_missing: bool = False) -> Optional[Dict[str, str]]:
     url = RELEASE_ASSET_URL.format(repo=GITHUB_REPO, tag=tag, filename="SHA256SUMS")
     try:
         req = urllib.request.Request(url)
@@ -397,8 +406,17 @@ def fetch_release_sha256sums(tag: str) -> Optional[Dict[str, str]]:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            warn(f"SHA256SUMS not found for release {tag} (HTTP 404); skipping checksum verification.")
-            return None
+            if allow_missing:
+                warn(
+                    f"SHA256SUMS not found for release {tag} (HTTP 404); "
+                    "skipping checksum verification (--allow-missing-checksum)."
+                )
+                return None
+            fatal(
+                "verify",
+                f"SHA256SUMS not found for release {tag} (HTTP 404): {url}\n"
+                "  Pass --allow-missing-checksum to install a release without SHA256SUMS.",
+            )
         fatal("verify", f"Failed to download SHA256SUMS (HTTP {exc.code}): {url}")
     except urllib.error.URLError as exc:
         fatal("verify", f"Failed to download SHA256SUMS: {exc.reason}")
@@ -495,7 +513,7 @@ def render_compose(
     initial_api_key: str, http_port: int, grpc_port: int,
 ) -> None:
     rendered = COMPOSE_TEMPLATE.format(
-        image_tag=tag,
+        image_tag=sanitize_version(tag),
         hash_key=hash_key,
         admin_password=admin_password,
         initial_api_key=initial_api_key,
@@ -838,6 +856,11 @@ def parse_args() -> argparse.Namespace:
         "--worker-start", choices=["auto", "systemd", "foreground"], default="auto",
         help="Worker start mode (default: auto-detect)",
     )
+    parser.add_argument(
+        "--allow-missing-checksum",
+        action="store_true",
+        help="Allow installation to continue when a release lacks SHA256SUMS (HTTP 404)",
+    )
     return parser.parse_args()
 
 
@@ -851,6 +874,7 @@ def main() -> None:
         info("Resolving latest release tag from GitHub...")
         tag = resolve_latest_tag()
         info(f"Latest release tag: {tag}")
+    tag = validate_release_tag(tag)
     http_port = args.console_http_port
     grpc_port = args.console_grpc_port
 
@@ -896,7 +920,7 @@ def main() -> None:
 
     # --- Step: Download releases ---
     next_step("Download releases")
-    checksums = fetch_release_sha256sums(tag)
+    checksums = fetch_release_sha256sums(tag, allow_missing=args.allow_missing_checksum)
     if plan.console_start == "docker":
         render_compose(workdir, tag, hash_key, admin_password, api_key, http_port, grpc_port)
     else:

@@ -107,7 +107,16 @@ worker_runner() {
 }
 
 is_container_service() {
-    [ "$1" = "nginx" ] || { [ "$1" = "worker-docker" ] && [ "$(worker_runner)" = "orb" ]; }
+    local runner
+    if [ "$1" = "nginx" ]; then
+        return 0
+    fi
+    if [ "$1" = "worker-docker" ]; then
+        runner="$(worker_runner)"
+        [ "$runner" = "orb" ]
+        return
+    fi
+    return 1
 }
 
 # 服务命令包一层 tee：面板显示与日志落盘同源。显式走 bash 以兼容非 POSIX 默认 shell。
@@ -147,8 +156,8 @@ resolve_services() {
     done
 }
 
-session_exists() { tmux has-session -t "$SESSION" 2>/dev/null; }
-window_exists() { tmux list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null | grep -qx "$1"; }
+session_exists() { tmux has-session -t "=$SESSION" 2>/dev/null; }
+window_exists() { tmux list-windows -t "=$SESSION" -F '#{window_name}' 2>/dev/null | grep -qx "$1"; }
 port_listening() { [ -n "${1:-}" ] && lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
 container_running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null || true)" = "true" ]; }
 
@@ -161,7 +170,7 @@ descendant_pids() {
 
 snapshot_pids() {
     local pane_pid
-    pane_pid="$(tmux list-panes -t "$SESSION:$1" -F '#{pane_pid}' 2>/dev/null | head -n 1 || true)"
+    pane_pid="$(tmux list-panes -t "=$SESSION:$1" -F '#{pane_pid}' 2>/dev/null | head -n 1 || true)"
     [ -n "$pane_pid" ] || return 0
     descendant_pids "$pane_pid"
 }
@@ -219,11 +228,22 @@ wait_console() {
     die "Console 未就绪（http://127.0.0.1:${port}）"
 }
 
+log_field() {
+    local line="$1" key="$2" value
+    value="$(printf '%s' "$line" | sed -n "s/.*\"$key\":\"\([^\"]*\)\".*/\1/p")"
+    [ -n "$value" ] || value="$(printf '%s' "$line" | sed -n "s/.*[[:space:]]$key=\"\([^\"]*\)\".*/\1/p")"
+    [ -n "$value" ] || value="$(printf '%s' "$line" | sed -n "s/.*[[:space:]]$key=\([^[:space:]]*\).*/\1/p")"
+    printf '%s' "$value"
+}
+
 credential_field() {
-    local key="$1" value
+    local key="$1" value line
     [ -f "$CREDS_FILE" ] || return 0
     value="$(jq -r --arg key "$key" '.[$key] // empty' "$CREDS_FILE" 2>/dev/null || true)"
-    [ -n "$value" ] || value="$(sed -n "s/.*\"${key}\":\"\([^\"]*\)\".*/\1/p" "$CREDS_FILE")"
+    if [ -z "$value" ]; then
+        line="$(cat "$CREDS_FILE")"
+        value="$(log_field "$line" "$key")"
+    fi
     printf '%s' "$value"
 }
 
@@ -286,9 +306,10 @@ upsert_env() {
 }
 
 sync_worker_env() {
-    local target grpc_port
+    local target grpc_port runner
     grpc_port="$(configured_port CONSOLE_GRPC_ADDR 50051)"
-    if [ "$(worker_runner)" = "orb" ]; then target="0.250.250.254:${grpc_port}"; else target="127.0.0.1:${grpc_port}"; fi
+    runner="$(worker_runner)"
+    if [ "$runner" = "orb" ]; then target="0.250.250.254:${grpc_port}"; else target="127.0.0.1:${grpc_port}"; fi
     upsert_env "$WORKER_ENV" WORKER_CONSOLE_GRPC_TARGET "$target"
     upsert_env "$WORKER_ENV" WORKER_TERMINAL_LEASE_MAX_SEC "$WORKER_LEASE_MAX_SEC"
     upsert_env "$WORKER_ENV" WORKER_PROXY_ENABLED true
@@ -485,29 +506,22 @@ status_container() {
 
 # --- tmux 编排 ---
 
-ensure_session() {
-    session_exists || tmux new-session -d -s "$SESSION" -n __bootstrap__ -c "$ROOT_DIR"
-}
-
-cleanup_bootstrap() {
-    window_exists __bootstrap__ && tmux kill-window -t "$SESSION:__bootstrap__" 2>/dev/null || true
-}
-
 start_service() {
-    local svc="$1" dir log port
+    local svc="$1" dir log port runner
     if [ "$svc" = "nginx" ]; then start_nginx; return; fi
     if [ "$svc" = "worker-docker" ]; then
+        runner="$(worker_runner)"
         provision_worker
-        if [ "$(worker_runner)" = "orb" ]; then start_worker_orb; return; fi
+        if [ "$runner" = "orb" ]; then start_worker_orb; return; fi
     fi
 
     dir="$(svc_dir "$svc")"
     log="$LOG_DIR/$svc.log"
 
     if window_exists "$svc"; then
-        if tmux list-panes -t "$SESSION:$svc" -F '#{pane_dead}' 2>/dev/null | grep -qx 1; then
+        if tmux list-panes -t "=$SESSION:$svc" -F '#{pane_dead}' 2>/dev/null | grep -qx 1; then
             : >"$log"
-            tmux respawn-window -k -t "$SESSION:$svc" -c "$dir" "$(wrapped_cmd "$svc")"
+            tmux respawn-window -k -t "=$SESSION:$svc" -c "$dir" "$(wrapped_cmd "$svc")"
             echo "• $svc 进程已退出，已在原窗口重启（端口 $(svc_port "$svc")，日志 scripts/.dev/$svc.log）"
         else
             echo "• $svc 已在运行，跳过"
@@ -522,21 +536,28 @@ start_service() {
 
     mkdir -p "$LOG_DIR"
     : >"$log"
-    tmux new-window -t "$SESSION" -n "$svc" -c "$dir" "$(wrapped_cmd "$svc")"
-    tmux set-window-option -t "$SESSION:$svc" remain-on-exit on
+    if session_exists; then
+        tmux new-window -t "=$SESSION" -n "$svc" -c "$dir" "$(wrapped_cmd "$svc")"
+    else
+        tmux new-session -d -s "$SESSION" -n "$svc" -c "$dir" "$(wrapped_cmd "$svc")"
+    fi
+    tmux set-window-option -t "=$SESSION:$svc" remain-on-exit on
     echo "• ${svc} 启动中（端口 ${port}，日志 scripts/.dev/$svc.log）"
 }
 
 stop_service() {
-    local svc="$1" owned
+    local svc="$1" owned runner
     if [ "$svc" = "nginx" ]; then stop_container nginx "$NGINX_CONTAINER"; return; fi
-    if [ "$svc" = "worker-docker" ] && [ "$(worker_runner)" = "orb" ]; then
-        stop_container worker-docker "$WORKER_CONTAINER"
-        return
+    if [ "$svc" = "worker-docker" ]; then
+        runner="$(worker_runner)"
+        if [ "$runner" = "orb" ]; then
+            stop_container worker-docker "$WORKER_CONTAINER"
+            return
+        fi
     fi
     if ! window_exists "$svc"; then echo "• $svc 未在运行"; return; fi
     owned="$(snapshot_pids "$svc")"
-    tmux kill-window -t "$SESSION:$svc"
+    tmux kill-window -t "=$SESSION:$svc"
     echo "• $svc 已停止"
     reclaim_ports "$svc" "$owned"
 }
@@ -545,9 +566,7 @@ cmd_start() {
     require_tmux
     local services
     services=$(resolve_services default "$@")
-    ensure_session
     while IFS= read -r svc; do start_service "$svc"; done <<<"$services"
-    cleanup_bootstrap
     echo
     echo "已就绪。状态：scripts/dev.sh status ｜ 日志：scripts/dev.sh logs <svc> ｜ 控制台账号：scripts/dev.sh creds"
 }
@@ -560,8 +579,8 @@ cmd_stop() {
         stop_service "$svc"
     done < <(printf '%s\n' "$services" | awk '{ line[NR] = $0 } END { for (i = NR; i >= 1; i--) print line[i] }')
 
-    if session_exists && ! tmux list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null | grep -qvx __bootstrap__; then
-        tmux kill-session -t "$SESSION" 2>/dev/null || true
+    if session_exists && ! tmux list-windows -t "=$SESSION" -F '#{window_name}' 2>/dev/null | grep -qvx __bootstrap__; then
+        tmux kill-session -t "=$SESSION" 2>/dev/null || true
     fi
     case "$services" in
         *worker-docker* | *nginx*)
@@ -597,7 +616,7 @@ cmd_status() {
         for p in $port $extra; do port_listening "$p" || all_listening=0; done
 
         if window_exists "$svc"; then
-            if tmux list-panes -t "$SESSION:$svc" -F '#{pane_dead}' 2>/dev/null | grep -qx 1; then win="已退出"; else win="运行中"; fi
+            if tmux list-panes -t "=$SESSION:$svc" -F '#{pane_dead}' 2>/dev/null | grep -qx 1; then win="已退出"; else win="运行中"; fi
         else
             win="未启动"
         fi
@@ -624,14 +643,6 @@ cmd_logs() {
     local log="$LOG_DIR/$svc.log"
     [ -f "$log" ] || die "暂无 ${svc} 日志（先执行 scripts/dev.sh start ${svc}）"
     tail -n 200 "$log"
-}
-
-log_field() {
-    local line="$1" key="$2" value
-    value="$(printf '%s' "$line" | sed -n "s/.*\"$key\":\"\([^\"]*\)\".*/\1/p")"
-    [ -n "$value" ] || value="$(printf '%s' "$line" | sed -n "s/.*[[:space:]]$key=\"\([^\"]*\)\".*/\1/p")"
-    [ -n "$value" ] || value="$(printf '%s' "$line" | sed -n "s/.*[[:space:]]$key=\([^[:space:]]*\).*/\1/p")"
-    printf '%s' "$value"
 }
 
 cmd_creds() {
@@ -748,6 +759,10 @@ main() {
     local cmd="${1:-}"
     [ "$#" -gt 0 ] && shift || true
     case "$cmd" in
+        "" | -h | --help | help) usage; return ;;
+    esac
+    worker_runner >/dev/null
+    case "$cmd" in
         build) cmd_build "$@" ;;
         start) cmd_start "$@" ;;
         stop) cmd_stop "$@" ;;
@@ -755,7 +770,6 @@ main() {
         status) cmd_status "$@" ;;
         logs) cmd_logs "$@" ;;
         creds) cmd_creds "$@" ;;
-        "" | -h | --help | help) usage ;;
         *) die "未知命令 '$cmd'（执行 scripts/dev.sh --help 查看用法）" ;;
     esac
 }
