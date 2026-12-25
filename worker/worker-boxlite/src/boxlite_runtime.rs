@@ -599,8 +599,7 @@ async fn run_command_in_box(
     let execution_result = match run_with_deadline(deadline_unix_ms, execution.wait()).await {
         Ok(Ok(result)) => result,
         Ok(Err(err)) => {
-            stdout_task.abort();
-            stderr_task.abort();
+            drop((stdout_task, stderr_task));
             if box_exists(runtime, box_id).await? {
                 return Err(BoxliteCommandError::ExecutionFailed(format!(
                     "wait command failed: {err}"
@@ -610,8 +609,7 @@ async fn run_command_in_box(
         }
         Err(()) => {
             let _ = execution.kill().await;
-            stdout_task.abort();
-            stderr_task.abort();
+            drop((stdout_task, stderr_task));
             return Err(BoxliteCommandError::DeadlineExceeded);
         }
     };
@@ -703,29 +701,19 @@ impl StreamCollector {
         Self { handle, cancel }
     }
 
-    fn abort(&self) {
-        self.cancel.cancel();
-        self.handle.abort();
-    }
-
     async fn finish_with_deadline(mut self, grace_deadline: Option<tokio::time::Instant>) -> String {
-        let finished = match grace_deadline {
+        let result = match grace_deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, &mut self.handle).await {
-                Ok(result) => Some(result),
+                Ok(result) => result,
                 Err(_) => {
                     self.cancel.cancel();
-                    None
+                    (&mut self.handle).await
                 }
             },
             None => {
                 self.cancel.cancel();
-                None
+                (&mut self.handle).await
             }
-        };
-
-        let result = match finished {
-            Some(result) => result,
-            None => (&mut self.handle).await,
         };
 
         match result {

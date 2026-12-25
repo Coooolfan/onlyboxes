@@ -1031,6 +1031,21 @@ impl TerminalSessionManager {
             .backend
             .cleanup_orphan_session_boxes(&recovered_names)
             .await;
+        {
+            let mut sessions = self.sessions.lock().await;
+            let orphan_ids: Vec<String> = sessions
+                .keys()
+                .filter(|id| !recovered_names.contains(&terminal_session_resource_name(id)))
+                .cloned()
+                .collect();
+            for id in orphan_ids {
+                if let Some(session) = sessions.remove(&id) {
+                    if session.capacity_reserved {
+                        self.release_capacity_reservation();
+                    }
+                }
+            }
+        }
         tracing::info!(
             executor_kind = crate::config::EXECUTOR_KIND,
             discovered = recovered_names.len() + orphan_cleaned,
@@ -1052,16 +1067,12 @@ impl TerminalSessionManager {
         lease_expires_at: SystemTime,
     ) -> Result<bool, TerminalOperationError> {
         {
-            let mut sessions = self.sessions.lock().await;
-            if let Some(session) = sessions.get_mut(session_id) {
+            let sessions = self.sessions.lock().await;
+            if let Some(session) = sessions.get(session_id) {
                 if session.destroying || session.box_id.trim().is_empty() {
                     return Err(TerminalOperationError::ExecutionFailed(
                         "terminal session is not recoverable".to_owned(),
                     ));
-                }
-                if session.volume_key.is_empty() {
-                    session.lease_expires_at = lease_expires_at;
-                    return Ok(true);
                 }
             } else if self.retiring_volumes.lock().await.contains_key(session_id) {
                 return Err(TerminalOperationError::ExecutionFailed(
@@ -1073,6 +1084,12 @@ impl TerminalSessionManager {
         let Some((box_id, volume_key, volume_lease)) =
             self.backend.recover_session_box(session_id).await?
         else {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(removed) = sessions.remove(session_id) {
+                if removed.capacity_reserved {
+                    self.release_capacity_reservation();
+                }
+            }
             return Ok(false);
         };
 
