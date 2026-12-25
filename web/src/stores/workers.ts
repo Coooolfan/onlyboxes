@@ -74,14 +74,11 @@ export const useWorkersStore = defineStore('workers', () => {
     page.value = 1
   }
 
-  const handleUnauthorized = () => redirectToLogin()
-
   async function loadDashboard(): Promise<void> {
     await runGuardedLoad(
       requests,
       loading,
       errorMessage,
-      handleUnauthorized,
       'Failed to load workers.',
       async (signal, isStale) => {
         const [statsRes, listRes, inflightRes] = await Promise.all([
@@ -157,7 +154,7 @@ export const useWorkersStore = defineStore('workers', () => {
       return payload
     } catch (error) {
       if (isUnauthorizedError(error)) {
-        await handleUnauthorized()
+        await redirectToLogin()
         return null
       }
       errorMessage.value = toErrorMessage(error, 'Failed to create worker.')
@@ -179,7 +176,6 @@ export const useWorkersStore = defineStore('workers', () => {
         confirmLabel: 'Delete Worker',
         destructive: true,
       },
-      handleUnauthorized,
       'Failed to delete worker.',
       async () => {
         await deleteWorkerAPI(nodeID)

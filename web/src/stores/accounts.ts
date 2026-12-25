@@ -2,7 +2,6 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 
 import { deleteAccountAPI, fetchAccountsAPI } from '@/services/auth.api'
-import { redirectToLogin } from '@/stores/auth-redirect'
 import { runConfirmedDelete, runGuardedLoad } from '@/stores/helpers'
 import { registerFeatureStore } from '@/stores/session'
 import { createRequestGuard } from '@/utils/async'
@@ -32,15 +31,12 @@ export const useAccountsStore = defineStore('accounts', () => {
     deletingAccountID.value = ''
   }
 
-  const handleUnauthorized = () => redirectToLogin()
-
   async function loadAccounts(targetPage = page.value): Promise<void> {
     page.value = Math.max(1, Math.floor(targetPage))
     await runGuardedLoad(
       requests,
       loading,
       errorMessage,
-      handleUnauthorized,
       'Failed to load accounts.',
       async (signal, isStale) => {
         const payload = await fetchAccountsAPI(page.value, accountPageSize, signal)
@@ -81,7 +77,6 @@ export const useAccountsStore = defineStore('accounts', () => {
         confirmLabel: 'Delete Account',
         destructive: true,
       },
-      handleUnauthorized,
       'Failed to delete account.',
       async () => {
         await deleteAccountAPI(accountID)

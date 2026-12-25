@@ -1,14 +1,12 @@
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
 
-import { isUnauthorizedError } from '@/services/http'
 import {
   createTrustedTokenAPI,
   deleteTrustedTokenAPI,
   fetchTrustedTokensAPI,
 } from '@/services/workers.api'
-import { redirectToLogin } from '@/stores/auth-redirect'
-import { runConfirmedDelete, runGuardedLoad } from '@/stores/helpers'
+import { runConfirmedDelete, runGuardedLoad, runNamedCreate } from '@/stores/helpers'
 import { registerFeatureStore } from '@/stores/session'
 import { createRequestGuard } from '@/utils/async'
 import type { TrustedTokenCreateResponse, TrustedTokenItem } from '@/types/workers'
@@ -32,14 +30,11 @@ export const useTokensStore = defineStore('tokens', () => {
     creatingTrustedToken.value = false
   }
 
-  const handleUnauthorized = () => redirectToLogin()
-
   async function loadTokens(): Promise<void> {
     await runGuardedLoad(
       requests,
       loading,
       errorMessage,
-      handleUnauthorized,
       'Failed to load trusted tokens.',
       async (signal, isStale) => {
         const payload = await fetchTrustedTokensAPI(signal)
@@ -52,32 +47,24 @@ export const useTokensStore = defineStore('tokens', () => {
   }
 
   async function createTrustedToken(name: string): Promise<TrustedTokenCreateResponse> {
-    if (creatingTrustedToken.value) {
-      throw new Error('Trusted token creation already in progress.')
-    }
-    const trimmedName = name.trim()
-    if (!trimmedName) {
-      throw new Error('name is required')
-    }
-
-    creatingTrustedToken.value = true
-    errorMessage.value = ''
-    try {
-      const created = await createTrustedTokenAPI({ name: trimmedName })
-      const tokenValue = created.token.trim()
-      if (!tokenValue) {
-        throw new Error('API returned empty token value.')
-      }
-      await loadTokens()
-      return { ...created, token: tokenValue }
-    } catch (error) {
-      if (isUnauthorizedError(error)) {
-        await handleUnauthorized()
-      }
-      throw error instanceof Error ? error : new Error('Failed to create trusted token.')
-    } finally {
-      creatingTrustedToken.value = false
-    }
+    return runNamedCreate(
+      name,
+      creatingTrustedToken,
+      errorMessage,
+      {
+        inProgress: 'Trusted token creation already in progress.',
+        fallback: 'Failed to create trusted token.',
+      },
+      async (trimmedName) => {
+        const created = await createTrustedTokenAPI({ name: trimmedName })
+        const tokenValue = created.token.trim()
+        if (!tokenValue) {
+          throw new Error('API returned empty token value.')
+        }
+        await loadTokens()
+        return { ...created, token: tokenValue }
+      },
+    )
   }
 
   async function deleteTrustedToken(tokenID: string): Promise<void> {
@@ -93,7 +80,6 @@ export const useTokensStore = defineStore('tokens', () => {
         confirmLabel: 'Delete Token',
         destructive: true,
       },
-      handleUnauthorized,
       'Failed to delete trusted token.',
       async () => {
         await deleteTrustedTokenAPI(tokenID)
