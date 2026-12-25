@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
 """Onlyboxes one-click installer for Linux and macOS."""
 
+import sys
+
+MIN_PYTHON = (3, 7)
+if sys.version_info < MIN_PYTHON:
+    print(
+        "Onlyboxes installer requires Python {}.{} or newer.".format(*MIN_PYTHON),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 import argparse
 import atexit
+import hashlib
 import json
 import os
 import platform
@@ -13,21 +24,12 @@ import signal
 import stat
 import string
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Dict, List, NoReturn, Optional, Tuple
-
-MIN_PYTHON = (3, 6)
-if sys.version_info < MIN_PYTHON:
-    print(
-        "Onlyboxes installer requires Python {}.{} or newer.".format(*MIN_PYTHON),
-        file=sys.stderr,
-    )
-    sys.exit(1)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -64,6 +66,9 @@ ARCH_MAP = {
 POLL_INTERVAL = 3
 CONSOLE_READY_TIMEOUT = 60
 WORKER_ONLINE_TIMEOUT = 60
+API_REQUEST_TIMEOUT = 15
+DOWNLOAD_TIMEOUT = 60
+CHECKSUM_TIMEOUT = 15
 
 CONSOLE_SERVICE_NAME = "onlyboxes-console"
 PLATFORM_NAME = "macos" if platform.system() == "Darwin" else "linux"
@@ -145,6 +150,34 @@ def info(message: str) -> None:
     print(f"  {message}")
 
 
+def warn(message: str) -> None:
+    print(f"  {_c('33', '⚠')} {message}", file=sys.stderr)
+
+
+def write_secret_file(path: Path, content: str) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(path), flags, 0o600)
+    fh = None
+    try:
+        os.fchmod(fd, 0o600)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        with fh:
+            fh.write(content)
+    except BaseException:
+        if fh is None:
+            os.close(fd)
+        raise
+
+
+def _unlink_quiet(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def next_step(title: str) -> None:
     global _step_num
     _step_num += 1
@@ -217,13 +250,15 @@ def api_request(
     if api_key:
         req.add_header("Authorization", f"Bearer {api_key}")
     try:
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=API_REQUEST_TIMEOUT) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace") if exc.fp else ""
         fatal("api", f"{method} {url} returned {exc.code}: {detail}")
     except urllib.error.URLError as exc:
         fatal("api", f"{method} {url} failed: {exc.reason}")
+    except OSError as exc:
+        fatal("api", f"{method} {url} failed: {exc}")
     return {}  # unreachable
 
 
@@ -337,7 +372,66 @@ def prepare_workdir(workdir: Path, plan: DeploymentPlan) -> None:
     info(f"Working directory ready: {workdir}")
 
 
-def download_and_extract_release(workdir: Path, tag: str, binary_name: str) -> Path:
+def parse_sha256sums(content: str) -> Dict[str, str]:
+    checksums: Dict[str, str] = {}
+    for line_no, raw_line in enumerate(content.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", line)
+        if not match:
+            raise ValueError(f"Malformed SHA256SUMS line {line_no}: {raw_line!r}")
+        digest = match.group(1).lower()
+        name = match.group(2).strip()
+        if name.startswith("./"):
+            name = name[2:]
+        checksums[name] = digest
+    return checksums
+
+
+def fetch_release_sha256sums(tag: str) -> Optional[Dict[str, str]]:
+    url = RELEASE_ASSET_URL.format(repo=GITHUB_REPO, tag=tag, filename="SHA256SUMS")
+    try:
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=CHECKSUM_TIMEOUT) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            warn(f"SHA256SUMS not found for release {tag} (HTTP 404); skipping checksum verification.")
+            return None
+        fatal("verify", f"Failed to download SHA256SUMS (HTTP {exc.code}): {url}")
+    except urllib.error.URLError as exc:
+        fatal("verify", f"Failed to download SHA256SUMS: {exc.reason}")
+    except OSError as exc:
+        fatal("verify", f"Failed to download SHA256SUMS: {exc}")
+
+    try:
+        checksums = parse_sha256sums(raw)
+    except ValueError as exc:
+        fatal("verify", str(exc))
+    if not checksums:
+        fatal("verify", f"SHA256SUMS for release {tag} is empty.")
+    return checksums
+
+
+def verify_sha256(filename: str, actual_digest: str, checksums: Dict[str, str]) -> None:
+    expected = checksums.get(filename)
+    if expected is None:
+        fatal("verify", f"{filename} not found in release SHA256SUMS.")
+    if not secrets.compare_digest(actual_digest.lower(), expected.lower()):
+        fatal(
+            "verify",
+            f"SHA256 mismatch for {filename}: expected {expected}, got {actual_digest.lower()}",
+        )
+    info(f"SHA256 verified: {actual_digest.lower()}")
+
+
+def download_and_extract_release(
+    workdir: Path,
+    tag: str,
+    binary_name: str,
+    checksums: Optional[Dict[str, str]] = None,
+) -> Path:
     arch = ARCH_MAP[platform.machine()]
     filename = f"{binary_name}_{sanitize_version(tag)}_{PLATFORM_NAME}_{arch}.zip"
     url = RELEASE_ASSET_URL.format(repo=GITHUB_REPO, tag=tag, filename=filename)
@@ -345,17 +439,18 @@ def download_and_extract_release(workdir: Path, tag: str, binary_name: str) -> P
     zip_path = workdir / "install-artifacts" / f"{binary_name}-release.zip"
     info(f"Downloading {url}")
 
+    hasher = hashlib.sha256()
     try:
         req = urllib.request.Request(url)
-        with urllib.request.urlopen(req) as resp:
-            total = int(resp.headers.get("Content-Length", 0))
+        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp, open(zip_path, "wb") as out:
+            total = int(resp.headers.get("Content-Length", 0) or 0)
             downloaded = 0
-            chunks = []
             while True:
                 chunk = resp.read(64 * 1024)
                 if not chunk:
                     break
-                chunks.append(chunk)
+                out.write(chunk)
+                hasher.update(chunk)
                 downloaded += len(chunk)
                 if total and sys.stdout.isatty():
                     pct = downloaded * 100 // total
@@ -364,11 +459,22 @@ def download_and_extract_release(workdir: Path, tag: str, binary_name: str) -> P
                     print(f"\r  Downloading... {mb:.1f}/{total_mb:.1f} MB ({pct}%)", end="", flush=True)
             if total and sys.stdout.isatty():
                 print()
-            zip_path.write_bytes(b"".join(chunks))
     except urllib.error.HTTPError as exc:
+        _unlink_quiet(zip_path)
         fatal("download", f"Failed to download release asset (HTTP {exc.code}): {filename}")
     except urllib.error.URLError as exc:
+        _unlink_quiet(zip_path)
         fatal("download", f"Failed to download release asset: {exc.reason}")
+    except OSError as exc:
+        _unlink_quiet(zip_path)
+        fatal("download", f"Failed to download release asset: {exc}")
+
+    if checksums is not None:
+        try:
+            verify_sha256(filename, hasher.hexdigest(), checksums)
+        except SystemExit:
+            _unlink_quiet(zip_path)
+            raise
 
     info("Extracting binary...")
     bin_path = workdir / "bin" / binary_name
@@ -377,7 +483,7 @@ def download_and_extract_release(workdir: Path, tag: str, binary_name: str) -> P
         if len(names) != 1:
             fatal("extract", f"Expected 1 file in zip, got {len(names)}: {names}")
         with zf.open(names[0]) as src, open(bin_path, "wb") as dst:
-            dst.write(src.read())
+            shutil.copyfileobj(src, dst)
 
     bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     info(f"Binary installed at {bin_path}")
@@ -397,7 +503,7 @@ def render_compose(
         grpc_port=grpc_port,
     )
     compose_path = workdir / "docker-compose.yml"
-    compose_path.write_text(rendered)
+    write_secret_file(compose_path, rendered)
     info(f"Compose file written to {compose_path}")
 
 
@@ -445,7 +551,8 @@ def create_worker(http_port: int, api_key: str) -> Tuple[str, str]:
 def install_systemd_service(service_name: str, unit_content: str) -> None:
     service_path = Path(f"/etc/systemd/system/{service_name}.service")
     try:
-        service_path.write_text(unit_content)
+        service_path.write_text(unit_content, encoding="utf-8")
+        service_path.chmod(0o644)
     except PermissionError:
         fatal("systemd", f"Permission denied writing {service_path}. Run as root or with sudo.")
 
@@ -463,6 +570,42 @@ def install_systemd_service(service_name: str, unit_content: str) -> None:
         )
 
     info(f"Service {service_name} enabled and started.")
+
+
+def _validate_no_newlines(label: str, value: str) -> None:
+    if "\n" in value or "\r" in value:
+        fatal("systemd", f"{label} must not contain newline characters.")
+
+
+def systemd_escape_unit_path(path: Path) -> str:
+    raw = str(path)
+    _validate_no_newlines("systemd unit path", raw)
+    if raw != raw.strip():
+        fatal("systemd", f"systemd unit path must not have leading or trailing whitespace: {raw!r}")
+    return raw.replace("%", "%%")
+
+
+def systemd_quote_exec(path: Path) -> str:
+    raw = str(path)
+    _validate_no_newlines("ExecStart path", raw)
+    escaped = raw.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
+
+
+def format_systemd_env_file(env_vars: Dict[str, str]) -> str:
+    lines: List[str] = []
+    for k, v in env_vars.items():
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            fatal("systemd", f"Invalid environment variable name: {k!r}")
+        _validate_no_newlines(f"Environment variable {k}", v)
+        escaped = v.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'{k}="{escaped}"')
+    return "\n".join(lines) + "\n"
+
+
+def write_systemd_env_file(env_path: Path, env_vars: Dict[str, str]) -> None:
+    write_secret_file(env_path, format_systemd_env_file(env_vars))
+    info(f"Environment file written to {env_path}")
 
 
 def console_env_vars(
@@ -500,25 +643,26 @@ def generate_systemd_unit(
     description: str,
     workdir: Path,
     bin_path: Path,
-    env_vars: Dict[str, str],
+    env_file: Path,
     after: str = "network-online.target",
     requires: str = "",
 ) -> str:
+    _validate_no_newlines("Description", description)
+    escaped_desc = description.replace("%", "%%")
     requires_line = f"Requires={requires}\n" if requires else ""
-    env_lines = "\n".join(f"Environment={k}={v}" for k, v in env_vars.items())
     return (
         f"[Unit]\n"
-        f"Description={description}\n"
+        f"Description={escaped_desc}\n"
         f"After={after}\n"
         f"Wants=network-online.target\n"
         f"{requires_line}\n"
         f"[Service]\n"
         f"Type=simple\n"
-        f"WorkingDirectory={workdir}\n"
-        f"ExecStart={bin_path}\n"
+        f"WorkingDirectory={systemd_escape_unit_path(workdir)}\n"
+        f"EnvironmentFile={systemd_escape_unit_path(env_file)}\n"
+        f"ExecStart={systemd_quote_exec(bin_path)}\n"
         f"Restart=always\n"
-        f"RestartSec=3\n"
-        f"{env_lines}\n\n"
+        f"RestartSec=3\n\n"
         f"[Install]\n"
         f"WantedBy=multi-user.target\n"
     )
@@ -752,11 +896,12 @@ def main() -> None:
 
     # --- Step: Download releases ---
     next_step("Download releases")
+    checksums = fetch_release_sha256sums(tag)
     if plan.console_start == "docker":
         render_compose(workdir, tag, hash_key, admin_password, api_key, http_port, grpc_port)
     else:
-        download_and_extract_release(workdir, tag, "onlyboxes-console")
-    download_and_extract_release(workdir, tag, plan.worker_name)
+        download_and_extract_release(workdir, tag, "onlyboxes-console", checksums=checksums)
+    download_and_extract_release(workdir, tag, plan.worker_name, checksums=checksums)
 
     # --- Step: Deploy console ---
     if plan.console_start == "docker":
@@ -767,7 +912,9 @@ def main() -> None:
         console_bin = workdir / "bin" / "onlyboxes-console"
         if plan.console_start == "systemd":
             next_step("Setup console systemd service")
-            unit = generate_systemd_unit("Onlyboxes Console", workdir, console_bin, c_env)
+            console_env_file = workdir / f"{CONSOLE_SERVICE_NAME}.env"
+            write_systemd_env_file(console_env_file, c_env)
+            unit = generate_systemd_unit("Onlyboxes Console", workdir, console_bin, console_env_file)
             install_systemd_service(CONSOLE_SERVICE_NAME, unit)
         else:  # foreground
             next_step("Start console (foreground)")
@@ -789,11 +936,13 @@ def main() -> None:
     if plan.worker_start == "systemd":
         next_step(f"Setup {plan.worker_name} systemd service")
         is_docker = plan.worker_runtime == "docker"
+        worker_env_file = workdir / f"{plan.worker_name}.env"
+        write_systemd_env_file(worker_env_file, w_env)
         unit = generate_systemd_unit(
             f"Onlyboxes Worker {plan.worker_runtime.capitalize()}",
             workdir,
             worker_bin,
-            w_env,
+            worker_env_file,
             after="network-online.target docker.service" if is_docker else "network-online.target",
             requires="docker.service" if is_docker else "",
         )

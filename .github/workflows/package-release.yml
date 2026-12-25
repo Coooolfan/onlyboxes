@@ -430,7 +430,9 @@ jobs:
         uses: actions/setup-go@v6
         with:
           go-version-file: pkg/volume/go.mod
-          cache-dependency-path: pkg/volume/go.sum
+          cache-dependency-path: |
+            api/go.sum
+            pkg/volume/go.sum
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -700,6 +702,31 @@ jobs:
       - push-runtime-images
       - deploy-cloudflare
     steps:
+      - name: Generate and upload SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_RAW: ${{ needs.prepare-release.outputs.version_raw }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "${VERSION_RAW}" \
+            --pattern '*.zip' \
+            --dir release-assets \
+            --repo "${GITHUB_REPOSITORY}"
+          (
+            cd release-assets
+            export LC_ALL=C
+            shopt -s nullglob
+            zips=(*.zip)
+            if (( ${#zips[@]} == 0 )); then
+              echo "::error::No .zip release assets found for ${VERSION_RAW}" >&2
+              exit 1
+            fi
+            sha256sum "${zips[@]}" > SHA256SUMS
+            cat SHA256SUMS
+          )
+          gh release upload "${VERSION_RAW}" release-assets/SHA256SUMS --clobber --repo "${GITHUB_REPOSITORY}"
+
       - name: Mark release as published
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

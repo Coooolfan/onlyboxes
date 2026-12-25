@@ -36,6 +36,7 @@ ALL_SERVICES=(console web website worker-docker nginx)
 die() { echo "错误：$*" >&2; exit 1; }
 require_cmd() { command -v "$1" >/dev/null 2>&1 || die "${2:-未找到 $1}"; }
 require_tmux() { require_cmd tmux "未找到 tmux，请先安装（brew install tmux）"; }
+docker_ready() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
 require_docker() { require_cmd docker; docker info >/dev/null 2>&1 || die "Docker/OrbStack 未启动或当前用户无法访问 Docker API"; }
 
 svc_dir() {
@@ -248,8 +249,11 @@ authenticate_console() {
     [ -n "$username" ] && [ -n "$password" ] || die "没有可用的 Console API Key 或管理员凭据；先执行 scripts/dev.sh creds"
     mkdir -p "$LOG_DIR"
     body="$(jq -nc --arg username "$username" --arg password "$password" '{username:$username,password:$password}')"
-    curl -fsS -c "$COOKIE_FILE" -H 'Content-Type: application/json' -d "$body" "http://127.0.0.1:${port}/api/v1/auth/login" >/dev/null ||
-        die "Console 管理员登录失败"
+    (
+        umask 077
+        rm -f "$COOKIE_FILE"
+        curl -fsS -c "$COOKIE_FILE" -H 'Content-Type: application/json' -d "$body" "http://127.0.0.1:${port}/api/v1/auth/login" >/dev/null
+    ) || { rm -f "$COOKIE_FILE"; die "Console 管理员登录失败"; }
     chmod 600 "$COOKIE_FILE"
     AUTH_KIND="cookie"; AUTH_VALUE="$COOKIE_FILE"
 }
@@ -269,15 +273,16 @@ console_api() {
 
 upsert_env() {
     local file="$1" key="$2" value="$3" tmp
-    tmp="$(mktemp "$LOG_DIR/.worker-env.XXXXXX")"
-    awk -v key="$key" -v value="$value" '
+    tmp="$( (umask 077 && mktemp "$LOG_DIR/.worker-env.XXXXXX") )"
+    if ! awk -v key="$key" -v value="$value" '
         BEGIN { found = 0 }
         index($0, key "=") == 1 { print key "=" value; found = 1; next }
         { print }
         END { if (!found) print key "=" value }
-    ' "$file" >"$tmp"
-    chmod 600 "$tmp"
-    mv "$tmp" "$file"
+    ' "$file" >"$tmp" || ! chmod 600 "$tmp" || ! mv "$tmp" "$file"; then
+        rm -f "$tmp"
+        return 1
+    fi
 }
 
 sync_worker_env() {
@@ -294,8 +299,9 @@ sync_worker_env() {
 write_worker_env() {
     local node_id="$1" secret="$2" tmp
     mkdir -p "$LOG_DIR"
-    tmp="$(mktemp "$LOG_DIR/.worker-env.XXXXXX")"
-    cat >"$tmp" <<EOF
+    tmp="$( (umask 077 && mktemp "$LOG_DIR/.worker-env.XXXXXX") )"
+    if ! {
+        cat >"$tmp" <<EOF &&
 WORKER_ID=$node_id
 WORKER_SECRET=$secret
 WORKER_CONSOLE_INSECURE=true
@@ -305,8 +311,12 @@ WORKER_HEARTBEAT_JITTER_PCT=20
 WORKER_LOG_LEVEL=info
 WORKER_LOG_FORMAT=json
 EOF
-    chmod 600 "$tmp"
-    mv "$tmp" "$WORKER_ENV"
+        chmod 600 "$tmp" &&
+        mv "$tmp" "$WORKER_ENV"
+    }; then
+        rm -f "$tmp"
+        return 1
+    fi
     sync_worker_env
 }
 
@@ -376,7 +386,10 @@ start_worker_orb() {
 
 stop_container() {
     local label="$1" container="$2"
-    require_docker
+    if ! docker_ready; then
+        echo "• ${label} 跳过停止（Docker 不可用）"
+        return
+    fi
     if docker rm -f "$container" >/dev/null 2>&1; then
         echo "• ${label} 已停止"
     else
@@ -385,31 +398,53 @@ stop_container() {
 }
 
 render_nginx_config() {
-    local domain token domain_regex http_port
+    local domain token domain_regex http_port tmp placeholder
     domain="$(env_value "$ENV_FILE" CONSOLE_PROXY_PUBLIC_BASE_DOMAIN)"
     token="$(env_value "$ENV_FILE" CONSOLE_PROXY_INTERNAL_AUTH_TOKEN)"
     [ -n "$domain" ] || die "scripts/dev.env 缺少 CONSOLE_PROXY_PUBLIC_BASE_DOMAIN"
     [ -n "$token" ] || die "scripts/dev.env 缺少 CONSOLE_PROXY_INTERNAL_AUTH_TOKEN"
+    [ -f "$NGINX_EXAMPLE" ] || die "缺少 Nginx 配置模板：$NGINX_EXAMPLE"
+    for placeholder in \
+        'public-preview\.example\.com' \
+        'public-preview.example.com' \
+        'http://127.0.0.1:8089/internal/v1/proxy/resolve' \
+        'replace-with-console-proxy-internal-token'; do
+        grep -qF "$placeholder" "$NGINX_EXAMPLE" || die "Nginx 配置模板缺少预期占位符：$placeholder"
+    done
     mkdir -p "$LOG_DIR"
     case "$domain" in *[!A-Za-z0-9.-]*) die "公共预览域名包含不支持的字符：$domain" ;; esac
-    case "$token" in *$'\n'* | *'"'* | *'#'* | *'&'* | *'\'*) die "CONSOLE_PROXY_INTERNAL_AUTH_TOKEN 包含不支持的字符" ;; esac
+    case "$token" in *$'\n'* | *'"'* | *'#'* | *'&'* | *'\'* | *'$'*) die "CONSOLE_PROXY_INTERNAL_AUTH_TOKEN 包含不支持的字符" ;; esac
     domain_regex="$(printf '%s' "$domain" | sed 's/\./\\\\./g')"
     http_port="$(configured_port CONSOLE_HTTP_ADDR 8089)"
-    {
-        printf 'events {}\n\nhttp {\n'
-        sed \
-            -e 's/listen 443 ssl;/listen 80;/' \
-            -e '/^[[:space:]]*http2 on;/d' \
-            -e '/^[[:space:]]*ssl_certificate/d' \
-            -e "s#public-preview\\\\\\.example\\\\\\.com#${domain_regex}#g" \
-            -e "s#public-preview\\.example\\.com#${domain}#g" \
-            -e 's#resolver .*;#resolver 127.0.0.11 valid=30s ipv6=off;#' \
-            -e "s#http://127\\.0\\.0\\.1:8089/internal/v1/proxy/resolve#http://host.docker.internal:${http_port}/internal/v1/proxy/resolve#" \
-            -e "s#replace-with-console-proxy-internal-token#${token}#g" \
-            "$NGINX_EXAMPLE" | sed 's/^/    /'
-        printf '}\n'
-    } >"$NGINX_CONFIG"
-    chmod 600 "$NGINX_CONFIG"
+    tmp="$( (umask 077 && mktemp "$LOG_DIR/.public-preview-nginx.XXXXXX") )"
+    if ! (
+        umask 077
+        {
+            printf 'events {}\n\nhttp {\n'
+            sed \
+                -e 's/listen 443 ssl;/listen 80;/' \
+                -e '/^[[:space:]]*http2 on;/d' \
+                -e '/^[[:space:]]*ssl_certificate/d' \
+                -e "s#public-preview\\\\\\.example\\\\\\.com#${domain_regex}#g" \
+                -e "s#public-preview\\.example\\.com#${domain}#g" \
+                -e 's#resolver .*;#resolver 127.0.0.11 valid=30s ipv6=off;#' \
+                -e "s#http://127\\.0\\.0\\.1:8089/internal/v1/proxy/resolve#http://host.docker.internal:${http_port}/internal/v1/proxy/resolve#" \
+                -e "s#replace-with-console-proxy-internal-token#${token}#g" \
+                "$NGINX_EXAMPLE" | sed 's/^/    /'
+            printf '}\n'
+        } >"$tmp"
+    ); then
+        rm -f "$tmp"
+        die "渲染 Nginx 配置失败"
+    fi
+    if grep -qF 'replace-with-console-proxy-internal-token' "$tmp" ||
+        grep -qF 'http://127.0.0.1:8089/internal/v1/proxy/resolve' "$tmp" ||
+        { [ "$domain" != "public-preview.example.com" ] && { grep -qF 'public-preview.example.com' "$tmp" || grep -qF 'public-preview\.example\.com' "$tmp"; }; }; then
+        rm -f "$tmp"
+        die "渲染后的 Nginx 配置仍包含未替换的占位符"
+    fi
+    chmod 600 "$tmp"
+    mv "$tmp" "$NGINX_CONFIG"
 }
 
 start_nginx() {
@@ -432,16 +467,19 @@ start_nginx() {
 }
 
 status_container() {
-    require_docker
     local component="$1" container port state docker_status image listen="-"
     case "$component" in
         worker-docker) container="$WORKER_CONTAINER"; port=8091 ;;
         nginx) container="$NGINX_CONTAINER"; port="$HTTP_PORT" ;;
     esac
+    port_listening "$port" && listen="LISTEN"
+    if ! docker_ready; then
+        printf '%-14s %-14s %-8s %s\n' "$component" "$port" "$listen" "未运行（Docker 不可用）"
+        return
+    fi
     docker_status="$(docker ps -a --filter "name=^/${container}$" --format '{{.Status}}' | head -n 1)"
     image="$(docker inspect -f '{{.Config.Image}}' "$container" 2>/dev/null || true)"
     if [ -n "$docker_status" ]; then state="${docker_status}${image:+（${image}）}"; else state="未创建"; fi
-    port_listening "$port" && listen="LISTEN"
     printf '%-14s %-14s %-8s %s\n' "$component" "$port" "$listen" "$state"
 }
 
@@ -526,7 +564,11 @@ cmd_stop() {
         tmux kill-session -t "$SESSION" 2>/dev/null || true
     fi
     case "$services" in
-        *worker-docker* | *nginx*) require_docker; docker network rm "$DOCKER_NETWORK" >/dev/null 2>&1 || true ;;
+        *worker-docker* | *nginx*)
+            if docker_ready; then
+                docker network rm "$DOCKER_NETWORK" >/dev/null 2>&1 || true
+            fi
+            ;;
     esac
 }
 
@@ -605,9 +647,13 @@ cmd_creds() {
         password="$(log_field "$line" password)"
         if [ -n "$username" ] && [ -n "$password" ]; then
             if [ ! -f "$CREDS_FILE" ]; then
+                local tmp_creds
                 mkdir -p "$LOG_DIR"
-                printf '%s\n' "$line" >"$CREDS_FILE"
-                chmod 600 "$CREDS_FILE"
+                tmp_creds="$( (umask 077 && mktemp "$LOG_DIR/.console-creds.XXXXXX") )"
+                if ! (umask 077 && printf '%s\n' "$line" >"$tmp_creds") || ! chmod 600 "$tmp_creds" || ! mv "$tmp_creds" "$CREDS_FILE"; then
+                    rm -f "$tmp_creds"
+                    die "写入管理员凭据失败"
+                fi
             fi
             api_key_name="$(log_field "$line" api_key_name)"
             api_key="$(log_field "$line" api_key)"
@@ -638,6 +684,7 @@ EOF
 
 cmd_build() {
     [ "${1:-}" = worker-docker ] && [ "$#" -le 2 ] || die "用法：scripts/dev.sh build worker-docker [amd64|arm64]"
+    require_cmd go
     local arch="${2:-$(go env GOARCH)}" dest
     case "$arch" in
         amd64 | arm64) ;;
@@ -658,7 +705,7 @@ cmd_build() {
 }
 
 usage() {
-    cat <<'EOF'
+    cat <<EOF
 Onlyboxes 本地开发服务编排（tmux + Docker/OrbStack）
 
 用法：scripts/dev.sh <命令> [服务...]
