@@ -86,12 +86,12 @@ func NewAPIKeyAuth(db *persistence.DB) (*APIKeyAuth, error) {
 }
 
 func (a *APIKeyAuth) ListAPIKeys(c *gin.Context) {
-	if a == nil || a.queries == nil {
-		c.JSON(http.StatusOK, apiKeyListResponse{Items: []apiKeyItem{}, Total: 0})
-		return
-	}
 	account, ok := requireSessionAccount(c)
 	if !ok {
+		return
+	}
+	if a == nil || a.queries == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "api key store is unavailable"})
 		return
 	}
 
@@ -122,12 +122,12 @@ func (a *APIKeyAuth) ListAPIKeys(c *gin.Context) {
 }
 
 func (a *APIKeyAuth) CreateAPIKey(c *gin.Context) {
-	if a == nil || a.queries == nil || a.hasher == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "api key store is unavailable"})
-		return
-	}
 	account, ok := requireSessionAccount(c)
 	if !ok {
+		return
+	}
+	if a == nil || a.queries == nil || a.hasher == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "api key store is unavailable"})
 		return
 	}
 
@@ -161,12 +161,12 @@ func (a *APIKeyAuth) CreateAPIKey(c *gin.Context) {
 }
 
 func (a *APIKeyAuth) DeleteAPIKey(c *gin.Context) {
-	if a == nil || a.queries == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "api key store is unavailable"})
-		return
-	}
 	account, ok := requireSessionAccount(c)
 	if !ok {
+		return
+	}
+	if a == nil || a.queries == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "api key store is unavailable"})
 		return
 	}
 

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"errors"
 	"maps"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -406,12 +407,31 @@ func parsePaginationQuery(c *gin.Context, defaultPageSize int, clampMax bool) (i
 			return 0, 0, false
 		}
 	}
+	if page-1 > math.MaxInt/pageSize {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "page is too large"})
+		return 0, 0, false
+	}
 	return page, pageSize, true
 }
 
 func pageBounds(total, page, pageSize int) (int, int) {
-	start := min((page-1)*pageSize, total)
-	end := min(start+pageSize, total)
+	if total <= 0 || pageSize <= 0 {
+		return 0, 0
+	}
+	if page <= 0 {
+		page = 1
+	}
+	if page-1 > total/pageSize {
+		return total, total
+	}
+	start := (page - 1) * pageSize
+	if start >= total {
+		return total, total
+	}
+	end := total
+	if pageSize < total-start {
+		end = start + pageSize
+	}
 	return start, end
 }
 

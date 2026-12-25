@@ -284,10 +284,10 @@ func (a *ConsoleAuth) DeleteAccount(c *gin.Context) {
 		return
 	}
 
+	a.deleteSessionsByAccountID(targetAccountID)
 	if a.onAccountDeleted != nil {
 		a.onAccountDeleted(targetAccountID)
 	}
-	a.deleteSessionsByAccountID(targetAccountID)
 	c.Status(http.StatusNoContent)
 }
 

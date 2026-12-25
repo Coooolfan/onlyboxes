@@ -192,12 +192,12 @@ func parseBearerToken(value string) (string, bool) {
 }
 
 func (a *MCPAuth) ListTokens(c *gin.Context) {
-	if a == nil || a.queries == nil {
-		c.JSON(http.StatusOK, trustedTokenListResponse{Items: []trustedTokenItem{}, Total: 0})
-		return
-	}
 	account, ok := requireSessionAccount(c)
 	if !ok {
+		return
+	}
+	if a == nil || a.queries == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "token store is unavailable"})
 		return
 	}
 
@@ -228,12 +228,12 @@ func (a *MCPAuth) ListTokens(c *gin.Context) {
 }
 
 func (a *MCPAuth) CreateToken(c *gin.Context) {
-	if a == nil || a.queries == nil || a.hasher == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "token store is unavailable"})
-		return
-	}
 	account, ok := requireSessionAccount(c)
 	if !ok {
+		return
+	}
+	if a == nil || a.queries == nil || a.hasher == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "token store is unavailable"})
 		return
 	}
 
@@ -273,12 +273,12 @@ func (a *MCPAuth) CreateToken(c *gin.Context) {
 }
 
 func (a *MCPAuth) DeleteToken(c *gin.Context) {
-	if a == nil || a.queries == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "token store is unavailable"})
-		return
-	}
 	account, ok := requireSessionAccount(c)
 	if !ok {
+		return
+	}
+	if a == nil || a.queries == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "token store is unavailable"})
 		return
 	}
 

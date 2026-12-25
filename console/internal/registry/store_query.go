@@ -2,6 +2,8 @@ package registry
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"strings"
 	"time"
 
@@ -33,14 +35,17 @@ func (s *Store) ListScoped(
 	if pageSize <= 0 {
 		pageSize = 20
 	}
+	if page-1 > total/pageSize {
+		return []WorkerView{}, total
+	}
 
 	start := (page - 1) * pageSize
 	if start >= total {
 		return []WorkerView{}, total
 	}
-	end := start + pageSize
-	if end > total {
-		end = total
+	end := total
+	if pageSize < total-start {
+		end = start + pageSize
 	}
 	return filtered[start:end], total
 }
@@ -121,6 +126,21 @@ func (s *Store) listFilteredViews(
 
 func (s *Store) Stats(now time.Time, offlineTTL time.Duration, staleAfter time.Duration) WorkerStats {
 	return s.StatsScoped(now, offlineTTL, staleAfter, "", "")
+}
+
+func (s *Store) NodeExists(nodeID string) (bool, error) {
+	trimmedNodeID := strings.TrimSpace(nodeID)
+	if trimmedNodeID == "" || s == nil || s.queries == nil {
+		return false, nil
+	}
+	_, err := s.queries.GetWorkerNodeByID(context.Background(), trimmedNodeID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) GetByNodeID(nodeID string, now time.Time, offlineTTL time.Duration) (WorkerView, bool) {

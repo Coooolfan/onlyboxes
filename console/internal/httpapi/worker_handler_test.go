@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -751,4 +752,72 @@ func TestRequireAuthFailsClosedOnInvalidSessionAccount(t *testing.T) {
 	if handlerCalled {
 		t.Fatal("RequireAuth must abort and not invoke downstream handler when session account is invalid")
 	}
+}
+
+func TestPaginationOverflowRejectedWithoutPanic(t *testing.T) {
+	store := registrytest.NewStore(t)
+	store.Upsert(&registryv1.ConnectHello{NodeId: "node-1", NodeName: "node-1"}, "session-1", time.Now())
+
+	bundle := newTestAuthBundle(t, false)
+	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)
+	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
+	cookie := loginSessionCookie(t, router)
+
+	for _, path := range []string{
+		"/api/v1/workers?page=9223372036854775807&page_size=2",
+		"/api/v1/accounts?page=9223372036854775807&page_size=2",
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(cookie)
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		if res.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400 on page overflow, got %d body=%s", path, res.Code, res.Body.String())
+		}
+	}
+
+	start, end := pageBounds(5, math.MaxInt, 2)
+	if start != 5 || end != 5 {
+		t.Fatalf("expected pageBounds overflow to clamp to (5,5), got (%d,%d)", start, end)
+	}
+	workers, total := store.ListScoped(registry.StatusAll, math.MaxInt, 2, time.Now(), 15*time.Second, "", "")
+	if total != 1 || len(workers) != 0 {
+		t.Fatalf("expected Store.ListScoped overflow to return empty page with total=1, got total=%d len=%d", total, len(workers))
+	}
+}
+
+func TestNilAPIKeyAndTokenListHandlersFailClosed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var nilAPIKey *APIKeyAuth
+	var nilMCP *MCPAuth
+
+	t.Run("unauthenticated returns 401", func(t *testing.T) {
+		router := gin.New()
+		router.GET("/api-keys", nilAPIKey.ListAPIKeys)
+		router.GET("/tokens", nilMCP.ListTokens)
+		for _, path := range []string{"/api-keys", "/tokens"} {
+			res := httptest.NewRecorder()
+			router.ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, nil))
+			if res.Code != http.StatusUnauthorized {
+				t.Fatalf("%s: expected 401, got %d body=%s", path, res.Code, res.Body.String())
+			}
+		}
+	})
+
+	t.Run("authenticated returns 503", func(t *testing.T) {
+		router := gin.New()
+		router.Use(func(c *gin.Context) {
+			c.Set(requestAccountGinKey, SessionAccount{AccountID: testDashboardAccountID, Username: "admin", IsAdmin: true})
+			c.Next()
+		})
+		router.GET("/api-keys", nilAPIKey.ListAPIKeys)
+		router.GET("/tokens", nilMCP.ListTokens)
+		for _, path := range []string{"/api-keys", "/tokens"} {
+			res := httptest.NewRecorder()
+			router.ServeHTTP(res, httptest.NewRequest(http.MethodGet, path, nil))
+			if res.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s: expected 503, got %d body=%s", path, res.Code, res.Body.String())
+			}
+		}
+	})
 }

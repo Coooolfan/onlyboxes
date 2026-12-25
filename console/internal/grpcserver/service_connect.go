@@ -109,14 +109,14 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 		return status.Error(codes.Internal, "failed to persist worker registration")
 	}
 
+	if err := session.enqueueControl(stream.Context(), newConnectAck(sessionID, s.heartbeatIntervalSec, volumeConfig, recoveryCandidates...)); err != nil {
+		return status.Error(codes.Internal, "failed to send connect ack")
+	}
+
 	writerErrCh := make(chan error, 1)
 	go func() {
 		writerErrCh <- writerLoop(stream, session)
 	}()
-
-	if err := session.enqueueControl(stream.Context(), newConnectAck(sessionID, s.heartbeatIntervalSec, volumeConfig, recoveryCandidates...)); err != nil {
-		return status.Error(codes.Internal, "failed to send connect ack")
-	}
 
 	type receivedFrame struct {
 		request *registryv1.ConnectRequest

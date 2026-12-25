@@ -168,11 +168,19 @@ func (s *RegistryService) EvictAccountRuntime(accountID string) {
 	}
 	s.sessionsMu.RUnlock()
 
-	now := s.nowFn()
-	offlineTTL := time.Duration(s.offlineTTLSec) * time.Second
 	var orphanedNodes []string
 	for nodeID := range candidateNodes {
-		if _, found := s.store.GetByNodeID(nodeID, now, offlineTTL); !found {
+		exists, err := s.store.NodeExists(nodeID)
+		if err != nil {
+			slog.Warn(
+				"failed to check worker node existence during account eviction",
+				"node_id", nodeID,
+				"account_id", normalizedAccountID,
+				"error", err,
+			)
+			continue
+		}
+		if !exists {
 			orphanedNodes = append(orphanedNodes, nodeID)
 		}
 	}

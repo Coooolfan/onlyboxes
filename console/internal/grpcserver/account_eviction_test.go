@@ -327,3 +327,54 @@ func TestEvictAccountRuntimeCancelsInflightTaskOnSharedNormalWorker(t *testing.T
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestEvictAccountRuntimeDoesNotEvictWorkersOnDBError(t *testing.T) {
+	store := registrytest.NewStore(t)
+	insertTestAccountForEviction(t, store, "acc-other")
+	insertTestAccountForEviction(t, store, "acc-deleted")
+
+	svc := NewRegistryService(store, nil, 5, 15)
+	now := time.Now()
+	nodeID, _, err := svc.CreateProvisionedWorkerForOwner("acc-other", registry.WorkerTypeNormal, now, 15*time.Second)
+	if err != nil {
+		t.Fatalf("create worker: %v", err)
+	}
+
+	session := newActiveSession(nodeID, "conn-healthy", &registryv1.ConnectHello{
+		NodeId:       nodeID,
+		NodeName:     "shared-worker",
+		ExecutorKind: "docker",
+	})
+	svc.swapSession(session)
+
+	otherTenantSession := scopeTerminalSessionID("acc-other", "sess-alive")
+	svc.terminalRoutesMu.Lock()
+	svc.terminalSessionToNode[otherTenantSession] = terminalSessionRoute{
+		NodeID:             nodeID,
+		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
+		LastUsedUnixMs:     now.UnixMilli(),
+		CreatedAtUnixMs:    now.UnixMilli(),
+	}
+	svc.terminalNodeToSessionIDIndex[nodeID] = map[string]struct{}{otherTenantSession: {}}
+	svc.terminalRoutesMu.Unlock()
+
+	// Close the underlying SQL handle to simulate a DB failure during lookup.
+	if err := store.Persistence().Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	svc.EvictAccountRuntime("acc-deleted")
+
+	select {
+	case <-session.done:
+		t.Fatal("healthy worker session must not be disconnected when DB lookup fails")
+	default:
+	}
+
+	svc.terminalRoutesMu.RLock()
+	_, routePresent := svc.terminalSessionToNode[otherTenantSession]
+	svc.terminalRoutesMu.RUnlock()
+	if !routePresent {
+		t.Fatal("other tenant's terminal route must not be dropped when DB lookup fails")
+	}
+}
