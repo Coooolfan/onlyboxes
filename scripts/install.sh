@@ -32,7 +32,7 @@ else
 fi
 
 if [[ -t 0 ]] || [[ -e /dev/tty ]]; then
-  exec python3 "$TMPDIR/install.py" ${@+"$@"} < /dev/tty
+  python3 "$TMPDIR/install.py" ${@+"$@"} < /dev/tty
 else
-  exec python3 "$TMPDIR/install.py" ${@+"$@"}
+  python3 "$TMPDIR/install.py" ${@+"$@"}
 fi

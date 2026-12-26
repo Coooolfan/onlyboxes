@@ -106,18 +106,15 @@ worker_runner() {
     if [ "$(uname -s)" = "Darwin" ]; then printf 'orb'; else printf 'native'; fi
 }
 
-is_container_service() {
-    local runner
-    if [ "$1" = "nginx" ]; then
-        return 0
-    fi
-    if [ "$1" = "worker-docker" ]; then
-        runner="$(worker_runner)"
-        [ "$runner" = "orb" ]
-        return
-    fi
-    return 1
+svc_container() {
+    case "$1" in
+        nginx) printf '%s' "$NGINX_CONTAINER" ;;
+        worker-docker) [ "$(worker_runner)" = "orb" ] && printf '%s' "$WORKER_CONTAINER" || return 1 ;;
+        *) return 1 ;;
+    esac
 }
+
+is_container_service() { svc_container "$1" >/dev/null; }
 
 # 服务命令包一层 tee：面板显示与日志落盘同源。显式走 bash 以兼容非 POSIX 默认 shell。
 wrapped_cmd() {
@@ -317,25 +314,41 @@ console_api() {
 }
 
 upsert_env() {
-    local file="$1" key="$2" value="$3"
-    atomic_write_secret "$file" worker-env awk -v key="$key" -v value="$value" '
-        BEGIN { found = 0 }
-        index($0, key "=") == 1 { print key "=" value; found = 1; next }
-        { print }
-        END { if (!found) print key "=" value }
-    ' "$file"
+    local file="$1"
+    shift
+    printf '%s\n' "$@" | atomic_write_secret "$file" worker-env awk '
+        NR == FNR {
+            idx = index($0, "=")
+            k = substr($0, 1, idx - 1)
+            order[++n] = k
+            vals[k] = substr($0, idx + 1)
+            next
+        }
+        {
+            idx = index($0, "=")
+            k = idx > 0 ? substr($0, 1, idx - 1) : ""
+            if (k in vals) {
+                if (!seen[k]) { print k "=" vals[k]; seen[k] = 1 }
+                next
+            }
+            print
+        }
+        END {
+            for (i = 1; i <= n; i++) if (!seen[order[i]]) print order[i] "=" vals[order[i]]
+        }
+    ' - "$file"
 }
 
 sync_worker_env() {
-    local target grpc_port runner
+    local target grpc_port
     grpc_port="$(configured_port CONSOLE_GRPC_ADDR 50051)"
-    runner="$(worker_runner)"
-    if [ "$runner" = "orb" ]; then target="0.250.250.254:${grpc_port}"; else target="127.0.0.1:${grpc_port}"; fi
-    upsert_env "$WORKER_ENV" WORKER_CONSOLE_GRPC_TARGET "$target"
-    upsert_env "$WORKER_ENV" WORKER_TERMINAL_LEASE_MAX_SEC "$WORKER_LEASE_MAX_SEC"
-    upsert_env "$WORKER_ENV" WORKER_PROXY_ENABLED true
-    upsert_env "$WORKER_ENV" WORKER_PROXY_LISTEN_ADDR :8091
-    upsert_env "$WORKER_ENV" WORKER_PROXY_ADVERTISE_ADDR "${DOCKER_GATEWAY}:8091"
+    if [ "$(worker_runner)" = "orb" ]; then target="0.250.250.254:${grpc_port}"; else target="127.0.0.1:${grpc_port}"; fi
+    upsert_env "$WORKER_ENV" \
+        "WORKER_CONSOLE_GRPC_TARGET=$target" \
+        "WORKER_TERMINAL_LEASE_MAX_SEC=$WORKER_LEASE_MAX_SEC" \
+        "WORKER_PROXY_ENABLED=true" \
+        "WORKER_PROXY_LISTEN_ADDR=:8091" \
+        "WORKER_PROXY_ADVERTISE_ADDR=${DOCKER_GATEWAY}:8091"
 }
 
 write_worker_env() {
@@ -496,10 +509,8 @@ start_nginx() {
 
 status_container() {
     local component="$1" container port state docker_status image listen="-"
-    case "$component" in
-        worker-docker) container="$WORKER_CONTAINER"; port=8091 ;;
-        nginx) container="$NGINX_CONTAINER"; port="$HTTP_PORT" ;;
-    esac
+    container="$(svc_container "$component")"
+    port="$(svc_port "$component")"
     port_listening "$port" && listen="LISTEN"
     if ! docker_ready; then
         printf '%-14s %-14s %-8s %s\n' "$component" "$port" "$listen" "未运行（Docker 不可用）"
@@ -553,14 +564,10 @@ start_service() {
 }
 
 stop_service() {
-    local svc="$1" owned runner
-    if [ "$svc" = "nginx" ]; then stop_container nginx "$NGINX_CONTAINER"; return; fi
-    if [ "$svc" = "worker-docker" ]; then
-        runner="$(worker_runner)"
-        if [ "$runner" = "orb" ]; then
-            stop_container worker-docker "$WORKER_CONTAINER"
-            return
-        fi
+    local svc="$1" owned container
+    if container="$(svc_container "$svc")"; then
+        stop_container "$svc" "$container"
+        return
     fi
     if ! window_exists "$svc"; then echo "• $svc 未在运行"; return; fi
     owned="$(snapshot_pids "$svc")"
@@ -586,9 +593,6 @@ cmd_stop() {
         stop_service "$svc"
     done < <(printf '%s\n' "$services" | awk '{ line[NR] = $0 } END { for (i = NR; i >= 1; i--) print line[i] }')
 
-    if session_exists && ! tmux list-windows -t "=$SESSION" -F '#{window_name}' 2>/dev/null | grep -qvx __bootstrap__; then
-        tmux kill-session -t "=$SESSION" 2>/dev/null || true
-    fi
     case "$services" in
         *worker-docker* | *nginx*)
             if docker_ready; then
@@ -639,12 +643,12 @@ cmd_status() {
 }
 
 cmd_logs() {
-    local svc="${1:-}"
+    local svc="${1:-}" container
     [ -n "$svc" ] || die "用法：scripts/dev.sh logs <${ALL_SERVICES[*]}>"
     is_valid_service "$svc" || die "未知服务 '$svc'（可选：${ALL_SERVICES[*]}）"
-    if is_container_service "$svc"; then
+    if container="$(svc_container "$svc")"; then
         require_docker
-        if [ "$svc" = "nginx" ]; then docker logs --tail 200 "$NGINX_CONTAINER"; else docker logs --tail 200 "$WORKER_CONTAINER"; fi
+        docker logs --tail 200 "$container"
         return
     fi
     local log="$LOG_DIR/$svc.log"
@@ -656,17 +660,11 @@ cmd_creds() {
     local line="" log="$LOG_DIR/console.log" username password api_key_name api_key
     sync_creds_cache
     if [ -f "$CREDS_FILE" ]; then
-        line="$(cat "$CREDS_FILE")"
-    elif [ -f "$log" ]; then
-        line="$(grep -F 'console admin account initialized' "$log" | tail -n 1 || true)"
-    fi
-
-    if [ -n "$line" ]; then
-        username="$(log_field "$line" username)"
-        password="$(log_field "$line" password)"
+        username="$(credential_field username)"
+        password="$(credential_field password)"
         if [ -n "$username" ] && [ -n "$password" ]; then
-            api_key_name="$(log_field "$line" api_key_name)"
-            api_key="$(log_field "$line" api_key)"
+            api_key_name="$(credential_field api_key_name)"
+            api_key="$(credential_field api_key)"
             echo "console 管理员账号（首次初始化时生成）"
             echo "  用户名：$username"
             echo "  密码：  $password"
@@ -675,6 +673,12 @@ cmd_creds() {
             echo "登录地址：http://localhost:5178"
             return
         fi
+        line="$(cat "$CREDS_FILE")"
+    elif [ -f "$log" ]; then
+        line="$(grep -F 'console admin account initialized' "$log" | tail -n 1 || true)"
+    fi
+
+    if [ -n "$line" ]; then
         echo "无法从下面这行日志中解析出管理员凭据：" >&2
         printf '%s\n' "$line" >&2
         exit 1

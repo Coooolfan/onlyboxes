@@ -330,7 +330,7 @@ jobs:
           (
             cd "worker/${WORKER}"
             CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" go build -trimpath \
-              -ldflags "-X github.com/onlyboxes/onlyboxes/worker/${WORKER}/internal/buildinfo.Version=${VERSION_RAW}" \
+              -ldflags "-X github.com/onlyboxes/onlyboxes/pkg/workerbase.Version=${VERSION_RAW}" \
               -o "../../build/${WORKER_BIN}" \
               "./cmd/${WORKER}"
           )
@@ -580,17 +580,17 @@ jobs:
       matrix:
         include:
           - variant: default
-            dockerfile: docker/default-work-image/Dockerfile
+            target: default
             build_args: USE_CN_MIRROR=false
             alias_tag: default
             latest: true
           - variant: default-cn
-            dockerfile: docker/default-work-image/Dockerfile
+            target: default
             build_args: USE_CN_MIRROR=true
             alias_tag: default-cn
             latest: false
           - variant: lobehub
-            dockerfile: docker/lobehub-sandbox-image.dockerfile
+            target: lobehub
             build_args: ""
             alias_tag: lobehub
             latest: false
@@ -640,7 +640,8 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
+          file: docker/default-work-image/Dockerfile
+          target: ${{ matrix.target }}
           build-args: ${{ matrix.build_args }}
           platforms: linux/amd64,linux/arm64
           push: true

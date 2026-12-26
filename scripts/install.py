@@ -30,7 +30,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Callable, Dict, List, NoReturn, Optional, Tuple
+from typing import Dict, List, NoReturn, Optional, Tuple
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -172,13 +172,6 @@ def write_secret_file(path: Path, content: str) -> None:
         raise
 
 
-def _unlink_quiet(path: Path) -> None:
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        pass
-
-
 def next_step(title: str) -> None:
     global _step_num
     _step_num += 1
@@ -254,7 +247,6 @@ def open_url(
     stage: str,
     action: str,
     include_http_body: bool = False,
-    on_error: Optional[Callable[[], None]] = None,
     reraise_http_codes: Tuple[int, ...] = (),
 ):
     try:
@@ -263,18 +255,12 @@ def open_url(
     except urllib.error.HTTPError as exc:
         if exc.code in reraise_http_codes:
             raise
-        if on_error:
-            on_error()
         detail = exc.read().decode(errors="replace") if include_http_body and exc.fp else ""
         suffix = f": {detail}" if detail else ""
         fatal(stage, f"{action} (HTTP {exc.code}){suffix}")
     except urllib.error.URLError as exc:
-        if on_error:
-            on_error()
         fatal(stage, f"{action}: {exc.reason}")
     except OSError as exc:
-        if on_error:
-            on_error()
         fatal(stage, f"{action}: {exc}")
 
 
@@ -480,36 +466,36 @@ def download_and_extract_release(
     info(f"Downloading {url}")
 
     hasher = hashlib.sha256()
-    with open_url(
-        urllib.request.Request(url),
-        DOWNLOAD_TIMEOUT,
-        "download",
-        f"Failed to download release asset ({filename})",
-        on_error=lambda: _unlink_quiet(zip_path),
-    ) as resp, open(zip_path, "wb") as out:
-        total = int(resp.headers.get("Content-Length", 0) or 0)
-        downloaded = 0
-        while True:
-            chunk = resp.read(64 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            hasher.update(chunk)
-            downloaded += len(chunk)
+    try:
+        with open_url(
+            urllib.request.Request(url),
+            DOWNLOAD_TIMEOUT,
+            "download",
+            f"Failed to download release asset ({filename})",
+        ) as resp, open(zip_path, "wb") as out:
+            total = int(resp.headers.get("Content-Length", 0) or 0)
+            downloaded = 0
+            while True:
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                hasher.update(chunk)
+                downloaded += len(chunk)
+                if total and sys.stdout.isatty():
+                    pct = downloaded * 100 // total
+                    mb = downloaded / 1024 / 1024
+                    total_mb = total / 1024 / 1024
+                    print(f"\r  Downloading... {mb:.1f}/{total_mb:.1f} MB ({pct}%)", end="", flush=True)
             if total and sys.stdout.isatty():
-                pct = downloaded * 100 // total
-                mb = downloaded / 1024 / 1024
-                total_mb = total / 1024 / 1024
-                print(f"\r  Downloading... {mb:.1f}/{total_mb:.1f} MB ({pct}%)", end="", flush=True)
-        if total and sys.stdout.isatty():
-            print()
+                print()
 
-    if checksums is not None:
-        try:
+        if checksums is not None:
             verify_sha256(filename, hasher.hexdigest(), checksums)
-        except SystemExit:
-            _unlink_quiet(zip_path)
-            raise
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            zip_path.unlink()
+        raise
 
     info("Extracting binary...")
     bin_path = workdir / "bin" / binary_name
@@ -638,11 +624,6 @@ def format_systemd_env_file(env_vars: Dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_systemd_env_file(env_path: Path, env_vars: Dict[str, str]) -> None:
-    write_secret_file(env_path, format_systemd_env_file(env_vars))
-    info(f"Environment file written to {env_path}")
-
-
 def console_env_vars(
     workdir: Path, hash_key: str, admin_password: str,
     initial_api_key: str, http_port: int, grpc_port: int,
@@ -701,6 +682,30 @@ def generate_systemd_unit(
         f"[Install]\n"
         f"WantedBy=multi-user.target\n"
     )
+
+
+def launch_service(
+    mode: str,
+    service_name: str,
+    description: str,
+    workdir: Path,
+    env_vars: Dict[str, str],
+    after: str = "network-online.target",
+    requires: str = "",
+) -> None:
+    bin_path = workdir / "bin" / service_name
+    if mode == "systemd":
+        next_step(f"Setup {service_name} systemd service")
+        env_file = workdir / f"{service_name}.env"
+        write_secret_file(env_file, format_systemd_env_file(env_vars))
+        info(f"Environment file written to {env_file}")
+        unit = generate_systemd_unit(description, workdir, bin_path, env_file, after=after, requires=requires)
+        install_systemd_service(service_name, unit)
+    else:  # foreground
+        next_step(f"Start {service_name} (foreground)")
+        proc = subprocess.Popen([str(bin_path)], cwd=str(workdir), env={**os.environ, **env_vars})
+        _fg_processes.append(proc)
+        info(f"{description} started (pid={proc.pid})")
 
 
 # ---------------------------------------------------------------------------
@@ -775,72 +780,75 @@ def print_summary(
     plan: DeploymentPlan, workdir: Path, http_port: int,
     admin_password: str, worker_id: str, worker_secret: str,
 ) -> None:
-    lines = [
-        "",
-        "=" * 56,
-        "  Installation complete",
-        "=" * 56,
-        "",
-        f"  Console:          http://127.0.0.1:{http_port}",
-        f"  Username:         admin",
-        f"  Password:         {admin_password}",
-        f"  Worker ID:        {worker_id}",
-        f"  Worker Secret:    {worker_secret}",
-        f"  Console:          {plan.console_start}",
-        f"  Worker runtime:   {plan.worker_runtime}",
-        f"  Worker:           {plan.worker_start}",
-        "",
-        "  ⚠ Save the password and worker secret now.",
-        "    They cannot be retrieved later.",
+    bar = "=" * 56
+    sections = [
+        f"""
+{bar}
+  Installation complete
+{bar}
+
+  Console:          http://127.0.0.1:{http_port}
+  Username:         admin
+  Password:         {admin_password}
+  Worker ID:        {worker_id}
+  Worker Secret:    {worker_secret}
+  Console:          {plan.console_start}
+  Worker runtime:   {plan.worker_runtime}
+  Worker:           {plan.worker_start}
+
+  ⚠ Save the password and worker secret now.
+    They cannot be retrieved later."""
     ]
 
-    # Collect systemd services
-    systemd_services: List[str] = []
-    if plan.console_start == "systemd":
-        systemd_services.append(CONSOLE_SERVICE_NAME)
-    if plan.worker_start == "systemd":
-        systemd_services.append(plan.worker_name)
+    systemd_services = [
+        svc for svc, mode in (
+            (CONSOLE_SERVICE_NAME, plan.console_start),
+            (plan.worker_name, plan.worker_start),
+        )
+        if mode == "systemd"
+    ]
 
-    if systemd_services:
-        lines.append("")
-        for svc in systemd_services:
-            lines.append(f"  Start {svc}:")
-            lines.append(f"    systemctl start {svc}")
-            lines.append(f"  Stop {svc}:")
-            lines.append(f"    systemctl stop {svc}")
-            lines.append(f"  Status {svc}:")
-            lines.append(f"    systemctl status {svc}")
-            lines.append(f"  Logs {svc}:")
-            lines.append(f"    journalctl -u {svc} -n 200 --no-pager")
-            lines.append("")
+    for svc in systemd_services:
+        sections.append(
+            f"""
+  Start {svc}:
+    systemctl start {svc}
+  Stop {svc}:
+    systemctl stop {svc}
+  Status {svc}:
+    systemctl status {svc}
+  Logs {svc}:
+    journalctl -u {svc} -n 200 --no-pager"""
+        )
 
     if plan.has_foreground:
-        lines.append("")
-        lines.append("  Foreground services are running.")
-        lines.append("  Press Ctrl+C to stop them.")
+        sections.append("\n  Foreground services are running.\n  Press Ctrl+C to stop them.")
 
-    # Uninstall
-    lines.append("")
-    lines.append("  Uninstall:")
+    uninstall: List[str] = []
     for svc in systemd_services:
-        lines.append(f"    systemctl stop {svc}")
-        lines.append(f"    systemctl disable {svc}")
-        lines.append(f"    rm /etc/systemd/system/{svc}.service")
+        uninstall.extend([
+            f"    systemctl stop {svc}",
+            f"    systemctl disable {svc}",
+            f"    rm /etc/systemd/system/{svc}.service",
+        ])
     if systemd_services:
-        lines.append("    systemctl daemon-reload")
+        uninstall.append("    systemctl daemon-reload")
     if plan.console_start == "docker":
-        lines.append(f"    docker compose -f {workdir}/docker-compose.yml down")
-    lines.append(f"    rm -rf {workdir}")
+        uninstall.append(f"    docker compose -f {workdir}/docker-compose.yml down")
+    uninstall.append(f"    rm -rf {workdir}")
 
-    lines.append("")
-    lines.append("  Next:")
-    lines.append(f"    - Open the console in your browser: http://127.0.0.1:{http_port}")
-    lines.append('    - Log in with username "admin" and the password shown above')
-    lines.append("    - Create a mcp token and configure it in your MCP client")
-    lines.append("    - Also see: https://github.com/Coooolfan/onlyboxes?tab=readme-ov-file#6-verify-readiness")
-    lines.append("")
+    sections.append("\n  Uninstall:\n" + "\n".join(uninstall))
+    sections.append(
+        f"""
+  Next:
+    - Open the console in your browser: http://127.0.0.1:{http_port}
+    - Log in with username "admin" and the password shown above
+    - Create a mcp token and configure it in your MCP client
+    - Also see: https://github.com/Coooolfan/onlyboxes?tab=readme-ov-file#6-verify-readiness
+"""
+    )
 
-    print("\n".join(lines))
+    print("\n".join(sections))
 
 
 # ---------------------------------------------------------------------------
@@ -949,19 +957,13 @@ def main() -> None:
         next_step("Start console (Docker Compose)")
         run_cmd(["docker", "compose", "up", "-d"], cwd=str(workdir))
     else:
-        c_env = console_env_vars(workdir, hash_key, admin_password, api_key, http_port, grpc_port)
-        console_bin = workdir / "bin" / "onlyboxes-console"
-        if plan.console_start == "systemd":
-            next_step("Setup console systemd service")
-            console_env_file = workdir / f"{CONSOLE_SERVICE_NAME}.env"
-            write_systemd_env_file(console_env_file, c_env)
-            unit = generate_systemd_unit("Onlyboxes Console", workdir, console_bin, console_env_file)
-            install_systemd_service(CONSOLE_SERVICE_NAME, unit)
-        else:  # foreground
-            next_step("Start console (foreground)")
-            proc = subprocess.Popen([str(console_bin)], cwd=str(workdir), env={**os.environ, **c_env})
-            _fg_processes.append(proc)
-            info(f"Console started (pid={proc.pid})")
+        launch_service(
+            plan.console_start,
+            CONSOLE_SERVICE_NAME,
+            "Onlyboxes Console",
+            workdir,
+            console_env_vars(workdir, hash_key, admin_password, api_key, http_port, grpc_port),
+        )
 
     # --- Step: Wait for console ready ---
     next_step("Wait for console to become ready")
@@ -972,27 +974,16 @@ def main() -> None:
     worker_id, worker_secret = create_worker(http_port, api_key)
 
     # --- Step: Start worker ---
-    w_env = worker_env_vars(plan, workdir, grpc_port, worker_id, worker_secret)
-    worker_bin = workdir / "bin" / plan.worker_name
-    if plan.worker_start == "systemd":
-        next_step(f"Setup {plan.worker_name} systemd service")
-        is_docker = plan.worker_runtime == "docker"
-        worker_env_file = workdir / f"{plan.worker_name}.env"
-        write_systemd_env_file(worker_env_file, w_env)
-        unit = generate_systemd_unit(
-            f"Onlyboxes Worker {plan.worker_runtime.capitalize()}",
-            workdir,
-            worker_bin,
-            worker_env_file,
-            after="network-online.target docker.service" if is_docker else "network-online.target",
-            requires="docker.service" if is_docker else "",
-        )
-        install_systemd_service(plan.worker_name, unit)
-    else:  # foreground
-        next_step(f"Start worker-{plan.worker_runtime} (foreground)")
-        proc = subprocess.Popen([str(worker_bin)], cwd=str(workdir), env={**os.environ, **w_env})
-        _fg_processes.append(proc)
-        info(f"Worker started (pid={proc.pid})")
+    is_docker = plan.worker_runtime == "docker"
+    launch_service(
+        plan.worker_start,
+        plan.worker_name,
+        f"Onlyboxes Worker {plan.worker_runtime.capitalize()}",
+        workdir,
+        worker_env_vars(plan, workdir, grpc_port, worker_id, worker_secret),
+        after="network-online.target docker.service" if is_docker else "network-online.target",
+        requires="docker.service" if is_docker else "",
+    )
 
     # --- Step: Wait worker online ---
     next_step("Waiting for worker to come online")

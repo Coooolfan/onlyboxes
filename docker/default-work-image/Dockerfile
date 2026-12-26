@@ -1,4 +1,4 @@
-FROM ubuntu:24.04
+FROM ubuntu:24.04 AS default
 
 ARG TARGETARCH
 ARG USE_CN_MIRROR=false
@@ -67,3 +67,56 @@ WORKDIR /tmp
 ENV PIP_BREAK_SYSTEM_PACKAGES=1 \
     PIP_ROOT_USER_ACTION=ignore \
     AGENT_BROWSER_ENGINE=lightpanda
+
+FROM default AS lobehub
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      bash \
+      gh \
+      build-essential \
+      ffmpeg \
+      fonts-noto-cjk \
+      fonts-noto-color-emoji \
+      libreoffice \
+      pandoc \
+      poppler-utils; \
+    rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    python3 -m pip install --no-cache-dir --break-system-packages \
+      aiofiles \
+      anyio \
+      fastapi \
+      matplotlib \
+      numpy \
+      opencv-python-headless \
+      pandas \
+      plotly \
+      pydantic \
+      python-dotenv \
+      PyPDF2 \
+      pytest \
+      reportlab \
+      scipy \
+      scikit-learn \
+      toml \
+      uvicorn \
+      xlrd \
+      pyyaml
+
+RUN set -eux; \
+    npm install -g \
+      @anthropic-ai/claude-code \
+      @lobehub/cli \
+      @openai/codex \
+      @earendil-works/pi-coding-agent \
+      tsx \
+      @marp-team/marp-cli; \
+    rm -rf /root/.npm
+
+RUN set -eux; \
+    BUN_INSTALL=/usr/local/bun bash -o pipefail -c 'curl -fsSL https://bun.sh/install | bash'; \
+    ln -sf /usr/local/bun/bin/bun /usr/local/bin/bun; \
+    ln -sf /usr/local/bun/bin/bunx /usr/local/bin/bunx
