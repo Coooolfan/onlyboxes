@@ -86,7 +86,6 @@ impl Config {
     }
 
     pub fn from_source(src: &Source) -> Self {
-
         let heartbeat_interval_sec = src.positive(
             "WORKER_HEARTBEAT_INTERVAL_SEC",
             DEFAULT_HEARTBEAT_INTERVAL_SEC,
@@ -176,7 +175,7 @@ impl Config {
                 "WORKER_TERMINAL_SESSION_MAX_INFLIGHT",
                 DEFAULT_TERMINAL_SESSION_MAX_INFLIGHT,
             ),
-            terminal_max_active_sessions: src.non_negative_u32(
+            terminal_max_active_sessions: src.positive(
                 "WORKER_TERMINAL_MAX_ACTIVE_SESSIONS",
                 DEFAULT_TERMINAL_MAX_ACTIVE_SESSIONS,
             ),
@@ -222,7 +221,6 @@ fn parse_proxy_ports(raw: &str) -> Vec<u16> {
         trimmed
             .split(',')
             .filter_map(|part| part.trim().parse::<u16>().ok())
-            .filter(|port| *port > 0)
             .collect::<Vec<_>>()
     };
     ports.retain(|port| *port > 0);
@@ -233,11 +231,8 @@ fn parse_proxy_ports(raw: &str) -> Vec<u16> {
 
 fn parse_json_port(value: serde_json::Value) -> Option<u16> {
     match value {
-        serde_json::Value::Number(num) => num
-            .as_u64()
-            .and_then(|port| u16::try_from(port).ok())
-            .filter(|port| *port > 0),
-        serde_json::Value::String(text) => text.trim().parse::<u16>().ok().filter(|port| *port > 0),
+        serde_json::Value::Number(num) => num.as_u64().and_then(|port| u16::try_from(port).ok()),
+        serde_json::Value::String(text) => text.trim().parse::<u16>().ok(),
         _ => None,
     }
 }
@@ -281,50 +276,11 @@ fn default_call_timeout_sec(heartbeat_interval_sec: u64) -> u64 {
 #[cfg(test)]
 impl Default for Config {
     fn default() -> Self {
-        Self {
-            config_file: None,
-            console_grpc_target: DEFAULT_CONSOLE_TARGET.to_owned(),
-            console_tls: false,
-            worker_id: "worker-12345678".to_owned(),
-            worker_secret: "secret".to_owned(),
-            heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SEC),
-            heartbeat_jitter_pct: DEFAULT_HEARTBEAT_JITTER_PCT,
-            call_timeout: Duration::from_secs(default_call_timeout_sec(
-                DEFAULT_HEARTBEAT_INTERVAL_SEC,
-            )),
-            node_name: String::new(),
-            labels: BTreeMap::new(),
-            persistent_volume_enabled: false,
-            boxlite_home: String::new(),
-            python_exec_image: DEFAULT_PYTHON_EXEC_IMAGE.to_owned(),
-            python_exec_memory_mib: DEFAULT_PYTHON_EXEC_MEMORY_MIB,
-            python_exec_cpus: DEFAULT_PYTHON_EXEC_CPUS,
-            python_exec_max_processes: DEFAULT_PYTHON_EXEC_MAX_PROCESSES,
-            python_exec_disk_size_gb: DEFAULT_PYTHON_EXEC_DISK_SIZE_GB,
-            terminal_exec_image: DEFAULT_TERMINAL_EXEC_IMAGE.to_owned(),
-            terminal_exec_memory_mib: DEFAULT_TERMINAL_EXEC_MEMORY_MIB,
-            terminal_exec_cpus: DEFAULT_TERMINAL_EXEC_CPUS,
-            terminal_exec_max_processes: DEFAULT_TERMINAL_EXEC_MAX_PROCESSES,
-            terminal_exec_disk_size_gb: DEFAULT_TERMINAL_EXEC_DISK_SIZE_GB,
-            terminal_lease_min_sec: DEFAULT_TERMINAL_LEASE_MIN_SEC,
-            terminal_lease_max_sec: DEFAULT_TERMINAL_LEASE_MAX_SEC,
-            terminal_lease_default_sec: DEFAULT_TERMINAL_LEASE_DEFAULT_SEC,
-            terminal_output_limit_bytes: DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES,
-            terminal_export_max_bytes: 0,
-            terminal_session_max_inflight: DEFAULT_TERMINAL_SESSION_MAX_INFLIGHT,
-            terminal_max_active_sessions: DEFAULT_TERMINAL_MAX_ACTIVE_SESSIONS,
-            echo_max_inflight: DEFAULT_MAX_INFLIGHT as i32,
-            python_exec_max_inflight: DEFAULT_MAX_INFLIGHT as i32,
-            terminal_exec_max_inflight: DEFAULT_MAX_INFLIGHT as i32,
-            terminal_resource_max_inflight: DEFAULT_MAX_INFLIGHT as i32,
-            proxy_enabled: false,
-            proxy_listen_addr: DEFAULT_PROXY_LISTEN_ADDR.to_owned(),
-            proxy_advertise_addr: String::new(),
-            proxy_sandbox_ports: Vec::new(),
-            log_level: DEFAULT_LOG_LEVEL.to_owned(),
-            log_format: DEFAULT_LOG_FORMAT.to_owned(),
-            log_add_source: DEFAULT_LOG_ADD_SOURCE,
-        }
+        Self::from_source(&Source::from_env_map([
+            ("WORKER_CONSOLE_INSECURE", "true"),
+            ("WORKER_ID", "worker-12345678"),
+            ("WORKER_SECRET", "secret"),
+        ]))
     }
 }
 

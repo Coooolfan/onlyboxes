@@ -5,7 +5,6 @@ edition = "2021"
 build = "build.rs"
 
 [dependencies]
-async-trait = "0.1"
 base64 = "0.22"
 hmac = "0.12"
 boxlite = { version = "0.10.0", features = ["gvproxy"] }
@@ -17,12 +16,15 @@ sha2 = "0.10"
 thiserror = "2"
 toml = "0.8"
 tokio = { version = "1", features = ["io-util", "macros", "process", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-stream = { version = "0.1", features = ["net"] }
+tokio-stream = "0.1"
 tokio-util = "0.7"
 tonic = { version = "0.12", features = ["tls", "transport"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }
 
 [features]
 integration = []

@@ -1,7 +1,7 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use hmac::{Hmac, Mac};
@@ -91,12 +91,11 @@ pub(crate) async fn run(
             accepted = listener.accept() => {
                 let (stream, _) = accepted.map_err(|err| RunnerError::Message(format!("accept sandbox proxy connection: {err}")))?;
                 let manager = manager.clone();
-                let worker_id = cfg.worker_id.clone();
                 let cfg = cfg.clone();
                 let key = key.clone();
                 let shutdown = shutdown.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = handle_connection(stream, worker_id, key, cfg, manager, shutdown).await {
+                    if let Err(err) = handle_connection(stream, key, cfg, manager, shutdown).await {
                         tracing::debug!(error = %err, "sandbox proxy connection closed");
                     }
                 });
@@ -117,7 +116,6 @@ fn derive_key(secret: &str) -> Result<Vec<u8>, RunnerError> {
 
 async fn handle_connection(
     mut client: TcpStream,
-    worker_id: String,
     key: Vec<u8>,
     cfg: Arc<Config>,
     manager: Arc<TerminalSessionManager>,
@@ -133,7 +131,7 @@ async fn handle_connection(
         Err(status) => return write_error(&mut client, status, "invalid route token").await,
     };
     let claims = match verify_token(&key, &token) {
-        Ok(claims) if claims.worker_id == worker_id => claims,
+        Ok(claims) if claims.worker_id == cfg.worker_id => claims,
         _ => return write_error(&mut client, 401, "invalid route token").await,
     };
     let box_id = match manager
@@ -269,16 +267,14 @@ fn verify_token(key: &[u8], token: &str) -> Result<RouteClaims, ()> {
         .decode(signature)
         .map_err(|_| ())?;
     let mut mac = HmacSha256::new_from_slice(key).map_err(|_| ())?;
-    mac.update(format!("{TOKEN_PREFIX}{payload}").as_bytes());
+    mac.update(TOKEN_PREFIX.as_bytes());
+    mac.update(payload.as_bytes());
     mac.verify_slice(&signature).map_err(|_| ())?;
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .map_err(|_| ())?;
     let claims: RouteClaims = serde_json::from_slice(&payload).map_err(|_| ())?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| ())?
-        .as_millis() as i64;
+    let now = boxlite_runtime::now_unix_ms();
     if claims.worker_id.trim().is_empty()
         || claims.session_id.trim().is_empty()
         || claims.port == 0

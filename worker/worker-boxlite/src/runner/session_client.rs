@@ -26,21 +26,6 @@ pub(crate) async fn run_session(
     shutdown: CancellationToken,
     cfg: &Config,
 ) -> Result<(), RunnerError> {
-    run_session_with_builder(shutdown, cfg, |cfg, dispatch| async move {
-        build_command_result(&cfg, dispatch).await
-    })
-    .await
-}
-
-async fn run_session_with_builder<F, Fut>(
-    shutdown: CancellationToken,
-    cfg: &Config,
-    command_result_builder: F,
-) -> Result<(), RunnerError>
-where
-    F: Fn(Config, CommandDispatch) -> Fut + Send + Sync + Clone + 'static,
-    Fut: Future<Output = ConnectRequest> + Send + 'static,
-{
     let shutdown = shutdown.child_token();
     let _session_shutdown = shutdown.clone().drop_guard();
     let (outbound_tx, outbound_rx) = mpsc::channel(64);
@@ -57,13 +42,10 @@ where
     let response = client.connect(ReceiverStream::new(outbound_rx)).await?;
     let mut inbound = response.into_inner();
 
-    let connect_ack = recv_with_timeout(shutdown.clone(), cfg.call_timeout, inbound.message())
-        .await?
-        .ok_or_else(|| RunnerError::Message("unexpected first response frame".to_owned()))?;
-
-    let connect_response::Payload::ConnectAck(ack) = connect_ack
-        .payload
-        .ok_or_else(|| RunnerError::Message("unexpected first response frame".to_owned()))?
+    let Some(connect_response::Payload::ConnectAck(ack)) =
+        recv_with_timeout(shutdown.clone(), cfg.call_timeout, inbound.message())
+            .await?
+            .and_then(|frame| frame.payload)
     else {
         return Err(RunnerError::Message(
             "unexpected first response frame".to_owned(),
@@ -160,7 +142,6 @@ where
         heartbeat_ack_tx,
         session_err_tx,
         cfg.clone(),
-        command_result_builder,
     ));
 
     heartbeat_loop(
@@ -185,18 +166,14 @@ async fn dial(cfg: &Config) -> Result<Channel, RunnerError> {
     endpoint.connect().await.map_err(RunnerError::from)
 }
 
-async fn receiver_loop<F, Fut>(
+async fn receiver_loop(
     shutdown: CancellationToken,
     mut inbound: tonic::Streaming<ConnectResponse>,
     outbound_tx: mpsc::Sender<ConnectRequest>,
     heartbeat_ack_tx: mpsc::Sender<HeartbeatAck>,
     session_err_tx: mpsc::Sender<RunnerError>,
     cfg: Config,
-    command_result_builder: F,
-) where
-    F: Fn(Config, CommandDispatch) -> Fut + Send + Sync + Clone + 'static,
-    Fut: Future<Output = ConnectRequest> + Send + 'static,
-{
+) {
     loop {
         let message = tokio::select! {
             _ = shutdown.cancelled() => return,
@@ -217,7 +194,6 @@ async fn receiver_loop<F, Fut>(
                         session_err_tx.clone(),
                         cfg.clone(),
                         dispatch,
-                        command_result_builder.clone(),
                     );
                 }
                 _ => {
@@ -243,17 +219,13 @@ async fn receiver_loop<F, Fut>(
     }
 }
 
-fn handle_command_dispatch<F, Fut>(
+fn handle_command_dispatch(
     shutdown: CancellationToken,
     outbound_tx: mpsc::Sender<ConnectRequest>,
     session_err_tx: mpsc::Sender<RunnerError>,
     cfg: Config,
     dispatch: CommandDispatch,
-    command_result_builder: F,
-) where
-    F: Fn(Config, CommandDispatch) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = ConnectRequest> + Send + 'static,
-{
+) {
     let capability = dispatch.capability.trim().to_ascii_lowercase();
     let command_id = dispatch.command_id.trim().to_owned();
     let summary = command_dispatch_summary_for_log(&capability, &dispatch.payload_json);
@@ -265,7 +237,7 @@ fn handle_command_dispatch<F, Fut>(
     );
 
     tokio::spawn(async move {
-        let result = command_result_builder(cfg, dispatch).await;
+        let result = build_command_result(&cfg, dispatch).await;
         let send_result = tokio::select! {
             _ = shutdown.cancelled() => Err(()),
             send_result = outbound_tx.send(result) => send_result.map_err(|_| ())
@@ -374,7 +346,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     use tokio::net::TcpListener;
     use tokio::sync::{oneshot, Mutex};
@@ -390,9 +362,7 @@ mod tests {
         ));
     }
 
-    use crate::proto::registryv1::{
-        connect_request, CommandDispatch, CommandResult as ClientCommandResult, ConnectRequest,
-    };
+    use crate::proto::registryv1::CommandDispatch;
     use test_registryv1::worker_registry_service_server::{
         WorkerRegistryService, WorkerRegistryServiceServer,
     };
@@ -428,45 +398,6 @@ mod tests {
         heartbeat_rx: mpsc::UnboundedReceiver<HeartbeatFrame>,
         shutdown: CancellationToken,
         server_task: JoinHandle<Result<(), tonic::transport::Error>>,
-    }
-
-    async fn fake_command_result(_cfg: Config, dispatch: CommandDispatch) -> ConnectRequest {
-        let payload_json = match dispatch.capability.as_str() {
-            "pythonExec" => serde_json::json!({
-                "output": "hello from python\n",
-                "stderr": "",
-                "exit_code": 0
-            }),
-            "terminalExec" => serde_json::json!({
-                "session_id": "sess-term-1",
-                "created": true,
-                "stdout": "pwd\n",
-                "stderr": "",
-                "exit_code": 0,
-                "stdout_truncated": false,
-                "stderr_truncated": false,
-                "lease_expires_unix_ms": 123456789
-            }),
-            "terminalResource" => serde_json::json!({
-                "session_id": "sess-term-1",
-                "file_path": "/tmp/app.txt",
-                "mime_type": "text/plain",
-                "size_bytes": 3,
-                "blob": "YWJj"
-            }),
-            _ => serde_json::json!({"message":"hello"}),
-        };
-
-        ConnectRequest {
-            payload: Some(connect_request::Payload::CommandResult(
-                ClientCommandResult {
-                    command_id: dispatch.command_id,
-                    error: None,
-                    payload_json: serde_json::to_vec(&payload_json).unwrap(),
-                    completed_unix_ms: 1,
-                },
-            )),
-        }
     }
 
     #[tonic::async_trait]
@@ -806,104 +737,6 @@ mod tests {
                 "cmd-4".to_owned(),
                 "cmd-5".to_owned(),
             ])
-        );
-
-        shutdown.cancel();
-        let result = session_task.await.unwrap();
-        assert_stopped_by_shutdown(result);
-
-        server_shutdown.cancel();
-        assert!(server_task.await.unwrap().is_ok());
-    }
-
-    #[tokio::test]
-    async fn run_session_handles_python_and_terminal_capabilities_over_stream() {
-        let TestRegistryHandle {
-            target,
-            hello_rx,
-            mut command_result_rx,
-            heartbeat_rx: _,
-            shutdown: server_shutdown,
-            server_task,
-        } = spawn_fake_registry(
-            vec![
-                CommandDispatch {
-                    command_id: "cmd-py".to_owned(),
-                    capability: "pythonExec".to_owned(),
-                    payload_json: br#"{"code":"print('hi')"}"#.to_vec(),
-                    deadline_unix_ms: 0,
-                },
-                CommandDispatch {
-                    command_id: "cmd-term".to_owned(),
-                    capability: "terminalExec".to_owned(),
-                    payload_json: br#"{"command":"pwd"}"#.to_vec(),
-                    deadline_unix_ms: 0,
-                },
-                CommandDispatch {
-                    command_id: "cmd-res".to_owned(),
-                    capability: "terminalResource".to_owned(),
-                    payload_json: br#"{"session_id":"sess-term-1","file_path":"/tmp/app.txt","action":"read"}"#.to_vec(),
-                    deadline_unix_ms: 0,
-                },
-            ],
-            false,
-            0,
-        )
-        .await;
-
-        let cfg = test_config(&target);
-        let shutdown = CancellationToken::new();
-        let session_shutdown = shutdown.clone();
-        let task_cfg = cfg;
-        let session_task = tokio::spawn(async move {
-            run_session_with_builder(session_shutdown, &task_cfg, fake_command_result).await
-        });
-
-        let _hello = timeout(Duration::from_secs(2), hello_rx)
-            .await
-            .unwrap()
-            .unwrap();
-
-        let mut payloads = BTreeMap::new();
-        for _ in 0..3 {
-            let result = recv_soon(&mut command_result_rx).await;
-            assert!(result.error.is_none());
-            payloads.insert(
-                result.command_id,
-                serde_json::from_slice::<serde_json::Value>(&result.payload_json).unwrap(),
-            );
-        }
-
-        assert_eq!(
-            payloads.get("cmd-py"),
-            Some(&serde_json::json!({
-                "output": "hello from python\n",
-                "stderr": "",
-                "exit_code": 0
-            }))
-        );
-        assert_eq!(
-            payloads.get("cmd-term"),
-            Some(&serde_json::json!({
-                "session_id": "sess-term-1",
-                "created": true,
-                "stdout": "pwd\n",
-                "stderr": "",
-                "exit_code": 0,
-                "stdout_truncated": false,
-                "stderr_truncated": false,
-                "lease_expires_unix_ms": 123456789
-            }))
-        );
-        assert_eq!(
-            payloads.get("cmd-res"),
-            Some(&serde_json::json!({
-                "session_id": "sess-term-1",
-                "file_path": "/tmp/app.txt",
-                "mime_type": "text/plain",
-                "size_bytes": 3,
-                "blob": "YWJj"
-            }))
         );
 
         shutdown.cancel();

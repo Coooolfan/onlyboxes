@@ -36,9 +36,15 @@ impl Source {
     pub fn from_file(path: &Path) -> Result<Self, LoadFileError> {
         let raw = fs::read_to_string(path).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
-                LoadFileError::NotFound(format!("failed to read config file {}: {err}", path.display()))
+                LoadFileError::NotFound(format!(
+                    "failed to read config file {}: {err}",
+                    path.display()
+                ))
             } else {
-                LoadFileError::Other(format!("failed to read config file {}: {err}", path.display()))
+                LoadFileError::Other(format!(
+                    "failed to read config file {}: {err}",
+                    path.display()
+                ))
             }
         })?;
 
@@ -140,13 +146,6 @@ impl Source {
             .unwrap_or(default_value)
     }
 
-    pub fn non_negative_u32(&self, env_key: &str, default_value: u32) -> u32 {
-        self.get(env_key)
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(default_value)
-    }
-
     pub fn percent_u8(&self, env_key: &str, default_value: u8) -> u8 {
         self.get(env_key)
             .trim()
@@ -218,8 +217,7 @@ fn encode_value(value: &toml::Value) -> Option<String> {
         toml::Value::Float(value) => Some(value.to_string()),
         toml::Value::Boolean(value) => Some(value.to_string()),
         toml::Value::Array(items) => {
-            let encoded = items.iter().map(toml_to_json).collect::<Option<Vec<_>>>()?;
-            serde_json::to_string(&encoded).ok()
+            (!items.iter().any(has_datetime)).then(|| serde_json::to_string(items).ok())?
         }
         toml::Value::Table(table) => {
             let encoded = table
@@ -232,29 +230,12 @@ fn encode_value(value: &toml::Value) -> Option<String> {
     }
 }
 
-fn toml_to_json(value: &toml::Value) -> Option<serde_json::Value> {
+fn has_datetime(value: &toml::Value) -> bool {
     match value {
-        toml::Value::String(value) => Some(serde_json::Value::String(value.clone())),
-        toml::Value::Integer(value) => Some(serde_json::Value::from(*value)),
-        toml::Value::Float(value) => {
-            serde_json::Number::from_f64(*value).map(serde_json::Value::Number)
-        }
-        toml::Value::Boolean(value) => Some(serde_json::Value::Bool(*value)),
-        toml::Value::Array(items) => items
-            .iter()
-            .map(toml_to_json)
-            .collect::<Option<Vec<_>>>()
-            .map(serde_json::Value::Array),
-        toml::Value::Table(table) => {
-            let mut map = serde_json::Map::new();
-            for (key, value) in table {
-                if let Some(json_value) = toml_to_json(value) {
-                    map.insert(key.clone(), json_value);
-                }
-            }
-            Some(serde_json::Value::Object(map))
-        }
-        toml::Value::Datetime(_) => None,
+        toml::Value::Datetime(_) => true,
+        toml::Value::Array(items) => items.iter().any(has_datetime),
+        toml::Value::Table(table) => table.values().any(has_datetime),
+        _ => false,
     }
 }
 
@@ -377,20 +358,6 @@ region = "cn"
             "json"
         );
         assert_eq!(src.percent_u8("WORKER_HEARTBEAT_JITTER_PCT", 20), 20);
-    }
-
-    #[test]
-    fn non_negative_u32_accepts_zero_and_falls_back_for_invalid_values() {
-        let src = source_from_toml("limit = 7\n");
-        assert_eq!(src.non_negative_u32("WORKER_LIMIT", 0), 7);
-
-        let mut zero = Source::default().with_empty_env();
-        zero.values.insert("limit".to_owned(), "0".to_owned());
-        assert_eq!(zero.non_negative_u32("WORKER_LIMIT", 9), 0);
-
-        let mut invalid = Source::default().with_empty_env();
-        invalid.values.insert("limit".to_owned(), "-1".to_owned());
-        assert_eq!(invalid.non_negative_u32("WORKER_LIMIT", 9), 9);
     }
 
     #[test]

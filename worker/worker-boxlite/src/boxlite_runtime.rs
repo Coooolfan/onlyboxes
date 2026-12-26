@@ -18,6 +18,7 @@ use crate::config::Config;
 const BOX_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 const OUTPUT_DRAIN_GRACE_TIMEOUT: Duration = Duration::from_millis(250);
 const POST_CANCEL_DRAIN_CHUNK_LIMIT: usize = 64;
+pub(crate) const TERMINAL_SESSION_BOX_PREFIX: &str = "onlyboxes-terminal-v1-";
 const TERMINAL_EXEC_IDLE_COMMAND: &str = "while true; do sleep 3600; done";
 const TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE: &str = "terminal session manager is closed";
 
@@ -271,7 +272,7 @@ pub(crate) async fn cleanup_orphan_terminal_session_boxes(
 }
 
 fn volume_box_name(name: &str) -> Option<(&str, &str)> {
-    let (base, id) = name.rsplit_once("-pv-")?;
+    let (base, id) = name.rsplit_once(crate::volume::VOLUME_BOX_SEPARATOR)?;
     uuid::Uuid::parse_str(id).ok()?;
     is_onlyboxes_terminal_session_box_name(base).then_some((base, id))
 }
@@ -306,9 +307,19 @@ pub(crate) async fn release_unused_volumes(cfg: &Config, managed_sessions: &Hash
 }
 
 fn is_onlyboxes_terminal_session_box_name(name: &str) -> bool {
-    const PREFIX: &str = "onlyboxes-terminal-v1-";
-    name.strip_prefix(PREFIX)
+    name.strip_prefix(TERMINAL_SESSION_BOX_PREFIX)
         .is_some_and(crate::volume::is_valid_key)
+}
+
+async fn exec_in_terminal_box(
+    cfg: &Config,
+    box_id: &str,
+    command: BoxCommand,
+    deadline_unix_ms: i64,
+) -> Result<CollectedExecOutput, BoxliteCommandError> {
+    let runtime = runtime(cfg)?;
+    let litebox = get_terminal_session_box(runtime, box_id).await?;
+    run_command_in_box(runtime, box_id, litebox.as_ref(), command, deadline_unix_ms).await
 }
 
 pub(crate) async fn exec_terminal_shell(
@@ -317,12 +328,9 @@ pub(crate) async fn exec_terminal_shell(
     command: &str,
     deadline_unix_ms: i64,
 ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-    let runtime = runtime(cfg)?;
-    let litebox = get_terminal_session_box(runtime, box_id).await?;
-    run_command_in_box(
-        runtime,
+    exec_in_terminal_box(
+        cfg,
         box_id,
-        litebox.as_ref(),
         BoxCommand::new("sh").args(["-lc", command]),
         deadline_unix_ms,
     )
@@ -337,12 +345,9 @@ pub(crate) async fn exec_terminal_resource_probe(
     max_read_bytes: usize,
     deadline_unix_ms: i64,
 ) -> Result<CollectedExecOutput, BoxliteCommandError> {
-    let runtime = runtime(cfg)?;
-    let litebox = get_terminal_session_box(runtime, box_id).await?;
-    run_command_in_box(
-        runtime,
+    exec_in_terminal_box(
+        cfg,
         box_id,
-        litebox.as_ref(),
         resource_probe_command(action, file_path, max_read_bytes),
         deadline_unix_ms,
     )
@@ -462,11 +467,20 @@ fn runtime(cfg: &Config) -> Result<&'static BoxliteRuntime, BoxliteCommandError>
     }
 }
 
-fn init_runtime(cfg: &Config) -> Result<BoxliteRuntime, String> {
-    let mut options = BoxliteOptions::default();
-    if !cfg.boxlite_home.trim().is_empty() {
-        options.home_dir = PathBuf::from(cfg.boxlite_home.trim());
+pub(crate) fn boxlite_home_dir(cfg: &Config) -> PathBuf {
+    let home = cfg.boxlite_home.trim();
+    if home.is_empty() {
+        BoxliteOptions::default().home_dir
+    } else {
+        PathBuf::from(home)
     }
+}
+
+fn init_runtime(cfg: &Config) -> Result<BoxliteRuntime, String> {
+    let options = BoxliteOptions {
+        home_dir: boxlite_home_dir(cfg),
+        ..Default::default()
+    };
 
     BoxliteRuntime::new(options).map_err(|err| format!("initialize Boxlite runtime: {err}"))
 }
@@ -701,7 +715,10 @@ impl StreamCollector {
         Self { handle, cancel }
     }
 
-    async fn finish_with_deadline(mut self, grace_deadline: Option<tokio::time::Instant>) -> String {
+    async fn finish_with_deadline(
+        mut self,
+        grace_deadline: Option<tokio::time::Instant>,
+    ) -> String {
         let result = match grace_deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, &mut self.handle).await {
                 Ok(result) => result,
@@ -837,11 +854,14 @@ pub(crate) fn remaining_until_deadline(deadline_unix_ms: i64) -> Option<Duration
     Some(Duration::from_millis((deadline_unix_ms - now_ms) as u64))
 }
 
-pub(crate) fn now_unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+pub(crate) fn system_time_to_unix_ms(time: std::time::SystemTime) -> i64 {
+    time.duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or_default()
+}
+
+pub(crate) fn now_unix_ms() -> i64 {
+    system_time_to_unix_ms(std::time::SystemTime::now())
 }
 
 fn resolve_cpus(cpus: u32) -> u8 {
@@ -960,14 +980,12 @@ mod tests {
     async fn stream_collectors_preserve_output_when_streams_stay_open() {
         let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (stderr_tx, stderr_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let stdout_collector =
-            StreamCollector::spawn(Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
-                stdout_rx,
-            )));
-        let stderr_collector =
-            StreamCollector::spawn(Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
-                stderr_rx,
-            )));
+        let stdout_collector = StreamCollector::spawn(Some(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(stdout_rx),
+        ));
+        let stderr_collector = StreamCollector::spawn(Some(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(stderr_rx),
+        ));
 
         stdout_tx.send("hello ".to_owned()).unwrap();
         stdout_tx.send("world\n".to_owned()).unwrap();
@@ -995,10 +1013,9 @@ mod tests {
     #[tokio::test]
     async fn stream_collectors_stop_promptly_on_continuous_stream_and_zero_grace() {
         let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let stdout_collector =
-            StreamCollector::spawn(Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
-                stdout_rx,
-            )));
+        let stdout_collector = StreamCollector::spawn(Some(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(stdout_rx),
+        ));
         let stderr_collector =
             StreamCollector::spawn(Some(tokio_stream::iter(vec!["err".to_owned()])));
 
@@ -1019,17 +1036,15 @@ mod tests {
             "zero grace should stop immediately, elapsed={elapsed:?}"
         );
 
-        let flood_collector = StreamCollector::spawn(Some(tokio_stream::iter(
-            std::iter::repeat_with(|| "x".to_owned()),
-        )));
+        let flood_collector =
+            StreamCollector::spawn(Some(tokio_stream::iter(std::iter::repeat_with(|| {
+                "x".to_owned()
+            }))));
         let empty_collector = StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None);
         let started = tokio::time::Instant::now();
-        let (flood_out, empty_out) = finish_stream_collectors(
-            flood_collector,
-            empty_collector,
-            Duration::from_millis(30),
-        )
-        .await;
+        let (flood_out, empty_out) =
+            finish_stream_collectors(flood_collector, empty_collector, Duration::from_millis(30))
+                .await;
         let elapsed = started.elapsed();
         assert!(!flood_out.is_empty());
         assert!(empty_out.is_empty());
@@ -1045,10 +1060,9 @@ mod tests {
         stdout_tx.send("chunk-1\n".to_owned()).unwrap();
         stdout_tx.send("chunk-2\n".to_owned()).unwrap();
 
-        let stdout_collector =
-            StreamCollector::spawn(Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
-                stdout_rx,
-            )));
+        let stdout_collector = StreamCollector::spawn(Some(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(stdout_rx),
+        ));
         let empty_collector = StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None);
 
         let (stdout, stderr) =

@@ -70,7 +70,7 @@ pub async fn run(shutdown: CancellationToken, cfg: Config) -> Result<(), RunnerE
     validate_terminal_max_active_sessions(cfg.terminal_max_active_sessions)?;
     sandbox_proxy::validate_config(&cfg)?;
     if cfg.persistent_volume_enabled {
-        crate::volume::validate_host().map_err(|err| {
+        crate::volume::validate_host().await.map_err(|err| {
             RunnerError::VolumeConfiguration(format!("WORKER_PERSISTENT_VOLUME_ENABLED: {err}"))
         })?;
     }
