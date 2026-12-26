@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func (a *ConsoleAuth) Login(c *gin.Context) {
@@ -36,13 +37,7 @@ func (a *ConsoleAuth) Login(c *gin.Context) {
 	}
 
 	a.setSessionCookie(c, sessionID, expiresAt)
-	c.JSON(http.StatusOK, accountSessionResponse{
-		Authenticated:       true,
-		Account:             sessionAccount,
-		RegistrationEnabled: a.registrationEnabled,
-		ConsoleVersion:      consoleVersion(),
-		ConsoleRepoURL:      consoleRepoURL(),
-	})
+	c.JSON(http.StatusOK, a.sessionResponse(sessionAccount))
 }
 
 func (a *ConsoleAuth) Session(c *gin.Context) {
@@ -50,13 +45,7 @@ func (a *ConsoleAuth) Session(c *gin.Context) {
 	if !ok {
 		return
 	}
-	c.JSON(http.StatusOK, accountSessionResponse{
-		Authenticated:       true,
-		Account:             account,
-		RegistrationEnabled: a.registrationEnabled,
-		ConsoleVersion:      consoleVersion(),
-		ConsoleRepoURL:      consoleRepoURL(),
-	})
+	c.JSON(http.StatusOK, a.sessionResponse(account))
 }
 
 func (a *ConsoleAuth) Register(c *gin.Context) {
@@ -80,16 +69,11 @@ func (a *ConsoleAuth) Register(c *gin.Context) {
 		return
 	}
 
-	now := time.Now()
-	if a.nowFn != nil {
-		now = a.nowFn()
-	}
-
 	created, err := createAccountWithRetry(c.Request.Context(), a.queries, createAccountInput{
 		Username: req.Username,
 		Password: req.Password,
 		IsAdmin:  false,
-		Now:      now,
+		Now:      nowFrom(a.nowFn),
 	})
 	if err != nil {
 		switch {
@@ -161,15 +145,10 @@ func (a *ConsoleAuth) ChangePassword(c *gin.Context) {
 		return
 	}
 
-	now := time.Now()
-	if a.nowFn != nil {
-		now = a.nowFn()
-	}
-
 	updatedRows, err := a.queries.UpdateAccountPasswordByID(c.Request.Context(), sqlc.UpdateAccountPasswordByIDParams{
 		PasswordHash:    newPasswordHash,
 		HashAlgo:        dashboardPasswordHashAlgo,
-		UpdatedAtUnixMs: now.UnixMilli(),
+		UpdatedAtUnixMs: nowFrom(a.nowFn).UnixMilli(),
 		AccountID:       strings.TrimSpace(sessionAccount.AccountID),
 	})
 	if err != nil {
@@ -233,7 +212,7 @@ func (a *ConsoleAuth) ListAccounts(c *gin.Context) {
 		})
 	}
 
-	c.JSON(http.StatusOK, accountListResponse{
+	c.JSON(http.StatusOK, pagedResponse[accountListItem]{
 		Items:    items,
 		Total:    int(total),
 		Page:     page,
@@ -259,7 +238,7 @@ func (a *ConsoleAuth) DeleteAccount(c *gin.Context) {
 
 	deletedRows, err := a.queries.DeleteNonAdminAccountByID(c.Request.Context(), targetAccountID)
 	if err != nil {
-		if isSQLiteForeignKeyError(err) {
+		if isSQLiteErrorCode(err, sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY, sqlite3.SQLITE_CONSTRAINT_TRIGGER) {
 			c.JSON(http.StatusConflict, gin.H{"error": "account still owns persistent volumes"})
 			return
 		}
@@ -309,7 +288,7 @@ func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 				return
 			}
 			if isDashboardJITToken(token) {
-				if a.dashboardJITVerifier == nil || a.db == nil || a.queries == nil {
+				if a.dashboardJITVerifier == nil || a.db == nil {
 					abortUnauthorized(c, "invalid or missing api key")
 					return
 				}
@@ -318,7 +297,7 @@ func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 					abortUnauthorized(c, "invalid or missing api key")
 					return
 				}
-				account, ok := ensureJITAccount(c.Request.Context(), a.db, a.queries, a.nowFn, identity)
+				account, ok := ensureJITAccount(c.Request.Context(), a.db, a.nowFn, identity)
 				if !ok {
 					abortUnauthorized(c, "invalid or missing api key")
 					return
@@ -371,14 +350,14 @@ func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 			return
 		}
 
-		sessionState, ok := a.sessionState(c.Request.Context(), sessionID)
+		sessionAccount, ok := a.sessionState(c.Request.Context(), sessionID)
 		if !ok {
 			a.clearSessionCookie(c)
 			abortUnauthorized(c, "authentication required")
 			return
 		}
 
-		if !setRequestSessionAccount(c, sessionState.Account) {
+		if !setRequestSessionAccount(c, sessionAccount) {
 			a.clearSessionCookie(c)
 			abortUnauthorized(c, "authentication required")
 			return

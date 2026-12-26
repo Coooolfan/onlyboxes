@@ -14,6 +14,7 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"golang.org/x/crypto/bcrypt"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func ResolveDashboardCredentials(username string, password string) (DashboardCredentials, error) {
@@ -111,8 +112,8 @@ func InitializeAdminAccount(
 			return fmt.Errorf("create initial admin api key: %w", createErr)
 		}
 		result.APIKeyInitialized = true
-		result.APIKeyName = record.Name
-		result.APIKeyPlaintext = record.Key
+		result.APIKeyName = record.name
+		result.APIKeyPlaintext = record.secret
 		return nil
 	})
 	if err != nil {
@@ -235,19 +236,12 @@ func createAccountWithRetry(
 			}, nil
 		}
 
-		if isSQLiteConstraintError(err) {
-			conflict, classifyErr := classifyAccountInsertConflict(ctx, queries, accountID, usernameKey)
-			if classifyErr != nil {
-				return createdAccount{}, classifyErr
-			}
-			switch conflict {
-			case accountInsertConflictAccountID:
+		if isSQLiteErrorCode(err, sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY) {
+			retry, conflictErr := resolveAccountInsertConflict(ctx, queries, accountID, usernameKey, err)
+			if retry {
 				continue
-			case accountInsertConflictUsernameKey:
-				return createdAccount{}, errAccountRegistrationConflict
-			default:
-				return createdAccount{}, err
 			}
+			return createdAccount{}, conflictErr
 		}
 		return createdAccount{}, err
 	}
@@ -255,34 +249,35 @@ func createAccountWithRetry(
 	return createdAccount{}, errors.New("failed to create account")
 }
 
-func classifyAccountInsertConflict(
+func resolveAccountInsertConflict(
 	ctx context.Context,
 	queries *sqlc.Queries,
 	accountID string,
 	usernameKey string,
-) (accountInsertConflict, error) {
+	insertErr error,
+) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if queries == nil {
-		return accountInsertConflictUnknown, nil
+		return false, insertErr
 	}
 
 	_, err := queries.GetAccountByID(ctx, strings.TrimSpace(accountID))
 	if exists, checkErr := rowExists(err); checkErr != nil {
-		return accountInsertConflictUnknown, checkErr
+		return false, checkErr
 	} else if exists {
-		return accountInsertConflictAccountID, nil
+		return true, nil
 	}
 
 	_, err = queries.GetAccountByUsernameKey(ctx, strings.TrimSpace(usernameKey))
 	if exists, checkErr := rowExists(err); checkErr != nil {
-		return accountInsertConflictUnknown, checkErr
+		return false, checkErr
 	} else if exists {
-		return accountInsertConflictUsernameKey, nil
+		return false, errAccountRegistrationConflict
 	}
 
-	return accountInsertConflictUnknown, nil
+	return false, insertErr
 }
 
 func generateAccountID() (string, error) {

@@ -36,18 +36,9 @@ func handleMCPExportFileTool(
 	computerUseSessionIDPrefix string,
 	input mcpExportFileToolInput,
 ) (*mcp.CallToolResult, mcpExportFileToolOutput, error) {
-	sessionID := strings.TrimSpace(input.SessionID)
-	if sessionID == "" {
-		return nil, mcpExportFileToolOutput{}, invalidParamsError("session_id is required")
-	}
-	filePath := strings.TrimSpace(input.FilePath)
-	if filePath == "" {
-		return nil, mcpExportFileToolOutput{}, invalidParamsError("file_path is required")
-	}
-
-	timeout, errMsg := parseTimeoutMS(input.TimeoutMS, defaultMCPTaskTimeoutMS, minMCPTaskTimeoutMS, maxMCPTaskTimeoutMS)
-	if errMsg != "" {
-		return nil, mcpExportFileToolOutput{}, invalidParamsError(errMsg)
+	sessionID, filePath, resourceCapability, timeout, err := parseResourceToolInput(input, computerUseSessionIDPrefix)
+	if err != nil {
+		return nil, mcpExportFileToolOutput{}, err
 	}
 	if dispatcher == nil {
 		return nil, mcpExportFileToolOutput{}, errors.New("task dispatcher is unavailable")
@@ -64,17 +55,13 @@ func handleMCPExportFileTool(
 		return nil, mcpExportFileToolOutput{}, errors.New("failed to generate upload URL")
 	}
 
-	resourceCapability := terminalResourceCapabilityName
-	if isComputerUseSessionID(sessionID, computerUseSessionIDPrefix) {
-		resourceCapability = readImageCapabilityName
-	}
-	resourceResult, err := callResourceCapability(ctx, dispatcher, resourceCapability, mcpTerminalResourcePayload{
+	resourceResult, err := runSyncMCPTask[mcpTerminalResourceResult](ctx, dispatcher, resourceCapability, mcpTerminalResourcePayload{
 		SessionID: sessionID,
 		FilePath:  filePath,
 		Action:    "export",
 		SignedURL: uploadURL,
 		Headers:   exportStoreUploadHeaders(uploadURL),
-	}, timeout)
+	}, timeout, "")
 	if err != nil {
 		return nil, mcpExportFileToolOutput{}, err
 	}

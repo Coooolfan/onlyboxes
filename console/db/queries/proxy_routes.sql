@@ -51,18 +51,5 @@ SELECT
     created_at_unix_ms,
     expires_at_unix_ms
 FROM proxy_routes
-WHERE expires_at_unix_ms > ?
-ORDER BY created_at_unix_ms DESC, route_key ASC;
-
--- name: ListActiveProxyRoutesByOwner :many
-SELECT
-    route_key,
-    owner_id,
-    session_id,
-    node_id,
-    port,
-    created_at_unix_ms,
-    expires_at_unix_ms
-FROM proxy_routes
-WHERE owner_id = ? AND expires_at_unix_ms > ?
+WHERE (?1 = '' OR owner_id = ?1) AND expires_at_unix_ms > ?2
 ORDER BY created_at_unix_ms DESC, route_key ASC;

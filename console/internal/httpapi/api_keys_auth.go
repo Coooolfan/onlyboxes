@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -17,18 +16,10 @@ const (
 	apiKeyIDPrefix     = "apik_"
 	apiKeyByteLength   = 32
 	apiKeyIDByteLength = 16
+	apiKeyLabel        = "api key"
 )
 
-var (
-	errAPIKeyNameRequired          = errors.New("name is required")
-	errAPIKeyNameTooLong           = errors.New("name length must be <= 64")
-	errAPIKeyNameConflict          = errors.New("api key name already exists")
-	errAPIKeyValueConflict         = errors.New("api key already exists")
-	errAPIKeyNotFound              = errors.New("api key not found")
-	errAPIKeyGenerateFailed        = errors.New("failed to generate api key")
-	errAPIKeyIDGenerateFailed      = errors.New("failed to generate api key id")
-	ErrAPIKeyPersistenceDBRequired = errors.New("api key auth requires non-nil persistence db")
-)
+var ErrAPIKeyPersistenceDBRequired = errors.New("api key auth requires non-nil persistence db")
 
 type apiKeyItem struct {
 	ID        string    `json:"id"`
@@ -36,11 +27,6 @@ type apiKeyItem struct {
 	KeyMasked string    `json:"key_masked"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
-}
-
-type apiKeyListResponse struct {
-	Items []apiKeyItem `json:"items"`
-	Total int          `json:"total"`
 }
 
 type createAPIKeyRequest struct {
@@ -54,18 +40,6 @@ type createAPIKeyResponse struct {
 	KeyMasked string    `json:"key_masked"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
-}
-
-type apiKeyRecord struct {
-	ID        string
-	AccountID string
-	Name      string
-	NameKey   string
-	Key       string
-	KeyHash   string
-	KeyMasked string
-	CreatedAt time.Time
-	UpdatedAt time.Time
 }
 
 type APIKeyAuth struct {
@@ -86,38 +60,18 @@ func NewAPIKeyAuth(db *persistence.DB) (*APIKeyAuth, error) {
 }
 
 func (a *APIKeyAuth) ListAPIKeys(c *gin.Context) {
-	account, ok := requireSessionAccount(c)
-	if !ok {
-		return
+	var queries *sqlc.Queries
+	if a != nil {
+		queries = a.queries
 	}
-	if a == nil || a.queries == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "api key store is unavailable"})
-		return
-	}
-
-	records, err := a.queries.ListAccessCredentialsByAccountAndKind(c.Request.Context(), sqlc.ListAccessCredentialsByAccountAndKindParams{
-		AccountID: account.AccountID,
-		Kind:      credentialKindAPIKey,
-	})
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list api keys"})
-		return
-	}
-
-	items := make([]apiKeyItem, 0, len(records))
-	for _, record := range records {
-		items = append(items, apiKeyItem{
+	listAccessCredentials(c, queries, credentialKindAPIKey, apiKeyLabel, func(record sqlc.AccessCredential) apiKeyItem {
+		return apiKeyItem{
 			ID:        record.CredentialID,
 			Name:      record.Name,
 			KeyMasked: record.SecretMasked,
 			CreatedAt: time.UnixMilli(record.CreatedAtUnixMs),
 			UpdatedAt: time.UnixMilli(record.UpdatedAtUnixMs),
-		})
-	}
-
-	c.JSON(http.StatusOK, apiKeyListResponse{
-		Items: items,
-		Total: len(items),
+		}
 	})
 }
 
@@ -140,9 +94,9 @@ func (a *APIKeyAuth) CreateAPIKey(c *gin.Context) {
 	record, err := a.createAPIKey(c.Request.Context(), account.AccountID, req.Name, "")
 	if err != nil {
 		switch {
-		case errors.Is(err, errAPIKeyNameRequired), errors.Is(err, errAPIKeyNameTooLong):
+		case errors.Is(err, errCredentialNameRequired), errors.Is(err, errCredentialNameTooLong):
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		case errors.Is(err, errAPIKeyNameConflict):
+		case errors.Is(err, errCredentialNameConflict):
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create api key"})
@@ -151,41 +105,21 @@ func (a *APIKeyAuth) CreateAPIKey(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusCreated, createAPIKeyResponse{
-		ID:        record.ID,
-		Name:      record.Name,
-		Key:       record.Key,
-		KeyMasked: record.KeyMasked,
-		CreatedAt: record.CreatedAt,
-		UpdatedAt: record.UpdatedAt,
+		ID:        record.id,
+		Name:      record.name,
+		Key:       record.secret,
+		KeyMasked: record.secretMasked,
+		CreatedAt: record.createdAt,
+		UpdatedAt: record.updatedAt,
 	})
 }
 
 func (a *APIKeyAuth) DeleteAPIKey(c *gin.Context) {
-	account, ok := requireSessionAccount(c)
-	if !ok {
-		return
+	var queries *sqlc.Queries
+	if a != nil {
+		queries = a.queries
 	}
-	if a == nil || a.queries == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "api key store is unavailable"})
-		return
-	}
-
-	apiKeyID := strings.TrimSpace(c.Param("api_key_id"))
-	if apiKeyID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "api_key_id is required"})
-		return
-	}
-
-	err := deleteAccessCredential(c.Request.Context(), a.queries, credentialKindAPIKey, apiKeyID, account.AccountID, errAPIKeyNotFound)
-	if err != nil {
-		if errors.Is(err, errAPIKeyNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "api key not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete api key"})
-		return
-	}
-	c.Status(http.StatusNoContent)
+	deleteAccessCredentialHandler(c, queries, credentialKindAPIKey, "api_key_id", apiKeyLabel)
 }
 
 func (a *APIKeyAuth) lookupAPIKey(ctx context.Context, token string) (sqlc.AccessCredential, bool) {
@@ -195,39 +129,20 @@ func (a *APIKeyAuth) lookupAPIKey(ctx context.Context, token string) (sqlc.Acces
 	return lookupAccessCredentialByHash(ctx, a.queries, a.hasher, credentialKindAPIKey, token)
 }
 
-func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name string, keyOverride string) (apiKeyRecord, error) {
+func (a *APIKeyAuth) createAPIKey(ctx context.Context, accountID string, name string, keyOverride string) (createdAccessCredential, error) {
 	var secretOverride *string
 	if keyOverride != "" {
 		secretOverride = &keyOverride
 	}
-	created, err := createAccessCredential(ctx, a.queries, a.hasher, a.nowFn, accessCredentialSpec{
-		kind:            credentialKindAPIKey,
-		accountID:       accountID,
-		name:            name,
-		secretOverride:  secretOverride,
-		idPrefix:        apiKeyIDPrefix,
-		idByteLength:    apiKeyIDByteLength,
-		secretPrefix:    apiKeyPrefix,
-		secretByteLen:   apiKeyByteLength,
-		errNameRequired: errAPIKeyNameRequired,
-		errNameTooLong:  errAPIKeyNameTooLong,
-		errNameConflict: errAPIKeyNameConflict,
-		errValConflict:  errAPIKeyValueConflict,
-		errGenFailed:    errAPIKeyGenerateFailed,
-		errIDGenFailed:  errAPIKeyIDGenerateFailed,
+	return createAccessCredential(ctx, a.queries, a.hasher, a.nowFn, accessCredentialSpec{
+		kind:           credentialKindAPIKey,
+		label:          apiKeyLabel,
+		accountID:      accountID,
+		name:           name,
+		secretOverride: secretOverride,
+		idPrefix:       apiKeyIDPrefix,
+		idByteLength:   apiKeyIDByteLength,
+		secretPrefix:   apiKeyPrefix,
+		secretByteLen:  apiKeyByteLength,
 	})
-	if err != nil {
-		return apiKeyRecord{}, err
-	}
-	return apiKeyRecord{
-		ID:        created.id,
-		AccountID: created.accountID,
-		Name:      created.name,
-		NameKey:   created.nameKey,
-		Key:       created.secret,
-		KeyHash:   created.secretHash,
-		KeyMasked: created.secretMasked,
-		CreatedAt: created.createdAt,
-		UpdatedAt: created.updatedAt,
-	}, nil
 }

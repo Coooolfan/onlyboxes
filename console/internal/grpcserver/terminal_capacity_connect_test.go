@@ -30,9 +30,6 @@ func TestActiveSessionTerminalCapacityPresence(t *testing.T) {
 	if !unlimitedSnapshot.known || unlimitedSnapshot.maxActiveSessions != 0 || unlimitedSnapshot.activeSessionCount != 9 {
 		t.Fatalf("explicit unlimited capacity was not preserved: %#v", unlimitedSnapshot)
 	}
-	if !unlimitedSnapshot.observedAt.Equal(now) {
-		t.Fatalf("unexpected initial observation time: %s", unlimitedSnapshot.observedAt)
-	}
 }
 
 func TestConnectInitializesAndHeartbeatUpdatesTerminalCapacity(t *testing.T) {
@@ -40,50 +37,28 @@ func TestConnectInitializesAndHeartbeatUpdatesTerminalCapacity(t *testing.T) {
 	now := time.Unix(1_700_200_100, 0)
 	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-1": "secret-1"}, 5, 15)
 	svc.nowFn = func() time.Time { return now }
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, sessionID, err := connectWorkerWithHello(client, &registryv1.ConnectHello{
-		NodeId:       "node-1",
-		WorkerSecret: "secret-1",
-		Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec, MaxInflight: 4}},
-		TerminalSessionCapacity: &registryv1.TerminalSessionCapacity{
-			MaxActiveSessions:  4,
-			ActiveSessionCount: 3,
-		},
-	})
-	if err != nil {
-		t.Fatalf("connect worker: %v", err)
-	}
-	defer stream.CloseSend()
+	stream, sessionID := connectTerminalWorker(t, client, "node-1", "secret-1", terminalCapacity(4, 3))
 
 	session := svc.getSession("node-1")
 	if session == nil {
 		t.Fatal("expected active session")
 	}
 	initial := session.terminalSessionCapacitySnapshot()
-	if !initial.known || initial.maxActiveSessions != 4 || initial.activeSessionCount != 3 || !initial.observedAt.Equal(now) {
+	if !initial.known || initial.maxActiveSessions != 4 || initial.activeSessionCount != 3 {
 		t.Fatalf("unexpected initial capacity snapshot: %#v", initial)
 	}
 
 	now = now.Add(time.Second)
-	if err := stream.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_Heartbeat{
-			Heartbeat: &registryv1.HeartbeatFrame{
-				NodeId:             "node-1",
-				SessionId:          sessionID,
-				ActiveSessionCount: 2,
-			},
-		},
-	}); err != nil {
-		t.Fatalf("send heartbeat: %v", err)
-	}
-	if response, err := stream.Recv(); err != nil || response.GetHeartbeatAck() == nil {
-		t.Fatalf("receive heartbeat ack: response=%#v err=%v", response, err)
-	}
+	sendHeartbeatAndExpectAck(t, stream, &registryv1.HeartbeatFrame{
+		NodeId:             "node-1",
+		SessionId:          sessionID,
+		ActiveSessionCount: 2,
+	})
 
 	updated := session.terminalSessionCapacitySnapshot()
-	if !updated.known || updated.maxActiveSessions != 4 || updated.activeSessionCount != 2 || !updated.observedAt.Equal(now) {
+	if !updated.known || updated.maxActiveSessions != 4 || updated.activeSessionCount != 2 {
 		t.Fatalf("unexpected updated capacity snapshot: %#v", updated)
 	}
 }
@@ -98,38 +73,19 @@ func TestReconnectReplacesTerminalCapacityBeforeFirstHeartbeat(t *testing.T) {
 		15,
 	)
 	svc.nowFn = func() time.Time { return now }
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	firstStream, _, err := connectWorkerWithHello(client, &registryv1.ConnectHello{
-		NodeId:                  "node-1",
-		WorkerSecret:            "secret-1",
-		Capabilities:            []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec, MaxInflight: 4}},
-		TerminalSessionCapacity: terminalCapacity(4, 1),
-	})
-	if err != nil {
-		t.Fatalf("first connect: %v", err)
-	}
-	defer firstStream.CloseSend()
+	connectTerminalWorker(t, client, "node-1", "secret-1", terminalCapacity(4, 1))
 
 	now = now.Add(time.Second)
-	secondStream, _, err := connectWorkerWithHello(client, &registryv1.ConnectHello{
-		NodeId:                  "node-1",
-		WorkerSecret:            "secret-1",
-		Capabilities:            []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec, MaxInflight: 4}},
-		TerminalSessionCapacity: terminalCapacity(4, 4),
-	})
-	if err != nil {
-		t.Fatalf("reconnect: %v", err)
-	}
-	defer secondStream.CloseSend()
+	connectTerminalWorker(t, client, "node-1", "secret-1", terminalCapacity(4, 4))
 
 	session := svc.getSession("node-1")
 	if session == nil {
 		t.Fatal("expected replacement session")
 	}
 	snapshot := session.terminalSessionCapacitySnapshot()
-	if !snapshot.known || snapshot.maxActiveSessions != 4 || snapshot.activeSessionCount != 4 || !snapshot.observedAt.Equal(now) {
+	if !snapshot.known || snapshot.maxActiveSessions != 4 || snapshot.activeSessionCount != 4 {
 		t.Fatalf("replacement Hello did not initialize capacity: %#v", snapshot)
 	}
 }
@@ -178,7 +134,7 @@ func TestHandleHeartbeatRejectsNegativeActiveSessionCount(t *testing.T) {
 			ActiveSessionCount: 3,
 		},
 	}
-	if err := store.Upsert(hello, now); err != nil {
+	if err := registrytest.UpsertWorker(t, store, hello, now); err != nil {
 		t.Fatalf("upsert worker: %v", err)
 	}
 	session := newActiveSessionAt("node-1", "session-1", hello, now)
@@ -199,7 +155,7 @@ func TestHandleHeartbeatRejectsNegativeActiveSessionCount(t *testing.T) {
 func TestLegacyHeartbeatUpdatesActiveCountWithoutClaimingCapacityKnown(t *testing.T) {
 	now := time.Unix(1_700_200_300, 0)
 	session := newActiveSessionAt("legacy", "session-legacy", &registryv1.ConnectHello{}, now)
-	session.setActiveSessionCount(7, now.Add(time.Second))
+	session.setActiveSessionCount(7)
 	snapshot := session.terminalSessionCapacitySnapshot()
 	if snapshot.known || snapshot.activeSessionCount != 7 {
 		t.Fatalf("legacy heartbeat changed capacity presence semantics: %#v", snapshot)

@@ -161,62 +161,17 @@ SELECT
     created_at_unix_ms,
     expires_at_unix_ms
 FROM proxy_routes
-WHERE expires_at_unix_ms > ?
+WHERE (?1 = '' OR owner_id = ?1) AND expires_at_unix_ms > ?2
 ORDER BY created_at_unix_ms DESC, route_key ASC
 `
 
-func (q *Queries) ListActiveProxyRoutes(ctx context.Context, expiresAtUnixMs int64) ([]ProxyRoute, error) {
-	rows, err := q.db.QueryContext(ctx, listActiveProxyRoutes, expiresAtUnixMs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ProxyRoute
-	for rows.Next() {
-		var i ProxyRoute
-		if err := rows.Scan(
-			&i.RouteKey,
-			&i.OwnerID,
-			&i.SessionID,
-			&i.NodeID,
-			&i.Port,
-			&i.CreatedAtUnixMs,
-			&i.ExpiresAtUnixMs,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listActiveProxyRoutesByOwner = `-- name: ListActiveProxyRoutesByOwner :many
-SELECT
-    route_key,
-    owner_id,
-    session_id,
-    node_id,
-    port,
-    created_at_unix_ms,
-    expires_at_unix_ms
-FROM proxy_routes
-WHERE owner_id = ? AND expires_at_unix_ms > ?
-ORDER BY created_at_unix_ms DESC, route_key ASC
-`
-
-type ListActiveProxyRoutesByOwnerParams struct {
+type ListActiveProxyRoutesParams struct {
 	OwnerID         string `json:"owner_id"`
 	ExpiresAtUnixMs int64  `json:"expires_at_unix_ms"`
 }
 
-func (q *Queries) ListActiveProxyRoutesByOwner(ctx context.Context, arg ListActiveProxyRoutesByOwnerParams) ([]ProxyRoute, error) {
-	rows, err := q.db.QueryContext(ctx, listActiveProxyRoutesByOwner, arg.OwnerID, arg.ExpiresAtUnixMs)
+func (q *Queries) ListActiveProxyRoutes(ctx context.Context, arg ListActiveProxyRoutesParams) ([]ProxyRoute, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveProxyRoutes, arg.OwnerID, arg.ExpiresAtUnixMs)
 	if err != nil {
 		return nil, err
 	}

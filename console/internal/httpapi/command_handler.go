@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -17,14 +16,6 @@ const (
 	defaultEchoTimeoutMS               = 5000
 	minEchoTimeoutMS                   = 1
 	maxEchoTimeoutMS                   = 60000
-	defaultTerminalTimeoutMS           = defaultTaskTimeoutMS
-	minTerminalTimeoutMS               = 1
-	maxTerminalTimeoutMS               = maxTaskTimeoutMS
-	defaultComputerUseTimeoutMS        = defaultTaskTimeoutMS
-	minComputerUseTimeoutMS            = 1
-	maxComputerUseTimeoutMS            = maxTaskTimeoutMS
-	terminalExecCapability             = "terminalExec"
-	computerUseCapability              = "computerUse"
 	terminalExecSessionNotFoundCode    = "session_not_found"
 	terminalExecSessionBusyCode        = "session_busy"
 	terminalExecSessionCapacityCode    = "session_capacity_exceeded"
@@ -123,7 +114,7 @@ func (h *WorkerHandler) EchoCommand(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "message is required"})
 		return
 	}
-	timeout, errMsg := parseTimeoutMS(req.TimeoutMS, defaultEchoTimeoutMS, minEchoTimeoutMS, maxEchoTimeoutMS)
+	timeout, errMsg := parseBoundedMS(req.TimeoutMS, "timeout_ms", defaultEchoTimeoutMS, minEchoTimeoutMS, maxEchoTimeoutMS)
 	if errMsg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
@@ -131,19 +122,8 @@ func (h *WorkerHandler) EchoCommand(c *gin.Context) {
 
 	result, err := h.dispatcher.DispatchEcho(c.Request.Context(), req.Message, timeout)
 	if err != nil {
-		var commandErr *grpcserver.CommandExecutionError
-		switch {
-		case errors.Is(err, grpcserver.ErrNoWorkerCapacity):
-			c.JSON(http.StatusTooManyRequests, gin.H{"error": "no online worker capacity for requested capability"})
-		case errors.Is(err, grpcserver.ErrNoEchoWorker):
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "no online worker supports echo"})
-		case errors.Is(err, grpcserver.ErrEchoTimeout), errors.Is(err, context.DeadlineExceeded):
-			c.JSON(http.StatusGatewayTimeout, gin.H{"error": "echo command timed out"})
-		case errors.As(err, &commandErr):
-			c.JSON(http.StatusBadGateway, gin.H{"error": commandErr.Error()})
-		default:
-			c.JSON(http.StatusBadGateway, gin.H{"error": "failed to execute echo command"})
-		}
+		statusCode, msg := classifyEchoError(err)
+		c.JSON(statusCode, gin.H{"error": msg})
 		return
 	}
 
@@ -205,11 +185,7 @@ func execSyncCommand[Res any](
 }
 
 func (h *WorkerHandler) TerminalCommand(c *gin.Context) {
-	if h.dispatcher == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "task dispatcher is unavailable"})
-		return
-	}
-	ownerID, ok := requireRequestOwnerID(c)
+	ownerID, ok := h.requireTaskOwner(c)
 	if !ok {
 		return
 	}
@@ -223,22 +199,18 @@ func (h *WorkerHandler) TerminalCommand(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "command is required"})
 		return
 	}
-	timeout, errMsg := parseTimeoutMS(req.TimeoutMS, defaultTerminalTimeoutMS, minTerminalTimeoutMS, maxTerminalTimeoutMS)
+	timeout, errMsg := parseBoundedMS(req.TimeoutMS, "timeout_ms", defaultTaskTimeoutMS, 1, maxTaskTimeoutMS)
 	if errMsg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
 	}
 
 	req.SessionID = strings.TrimSpace(req.SessionID)
-	execSyncCommand[terminalCommandResponse](h, c, ownerID, terminalExecCapability, req.TerminalExecPayload, timeout, req.RequestID, "terminal command failed", true)
+	execSyncCommand[terminalCommandResponse](h, c, ownerID, terminalExecCapabilityName, req.TerminalExecPayload, timeout, req.RequestID, "terminal command failed", true)
 }
 
 func (h *WorkerHandler) ComputerUseCommand(c *gin.Context) {
-	if h.dispatcher == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "task dispatcher is unavailable"})
-		return
-	}
-	ownerID, ok := requireRequestOwnerID(c)
+	ownerID, ok := h.requireTaskOwner(c)
 	if !ok {
 		return
 	}
@@ -260,13 +232,13 @@ func (h *WorkerHandler) ComputerUseCommand(c *gin.Context) {
 			return
 		}
 	}
-	timeout, errMsg := parseTimeoutMS(req.TimeoutMS, defaultComputerUseTimeoutMS, minComputerUseTimeoutMS, maxComputerUseTimeoutMS)
+	timeout, errMsg := parseBoundedMS(req.TimeoutMS, "timeout_ms", defaultTaskTimeoutMS, 1, maxTaskTimeoutMS)
 	if errMsg != "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
 	}
 
-	execSyncCommand[computerUseCommandResponse](h, c, ownerID, computerUseCapability, computerUsePayload{Command: req.Command, WorkerID: workerID}, timeout, req.RequestID, "computerUse command failed", false)
+	execSyncCommand[computerUseCommandResponse](h, c, ownerID, computerUseCapabilityName, computerUsePayload{Command: req.Command, WorkerID: workerID}, timeout, req.RequestID, "computerUse command failed", false)
 }
 
 func mapSyncCommandFailure(task grpcserver.TaskSnapshot, defaultMessage string, includeTerminalCodes bool) (int, string) {

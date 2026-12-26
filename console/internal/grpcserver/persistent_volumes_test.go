@@ -35,7 +35,7 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	if caps := hello.GetCapabilities(); len(caps) != 2 || normalizeCapability(caps[1].Name) != volumeproto.CapabilityNormalized || caps[1].MaxInflight != 8 {
 		t.Fatalf("configured capabilities = %v", caps)
 	}
-	if err := store.Upsert(hello, time.Now()); err != nil {
+	if err := registrytest.UpsertWorker(t, store, hello, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	worker := newActiveSessionAt(hello.NodeId, "worker-session", hello, time.Now())
@@ -180,7 +180,7 @@ func addVolumeWorker(t *testing.T, svc *RegistryService, nodeID string, online b
 			{Name: volumeproto.CapabilityNormalized, MaxInflight: 8},
 		},
 	}
-	if err := svc.store.Upsert(hello, time.Now()); err != nil {
+	if err := registrytest.UpsertWorker(t, svc.store, hello, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	worker := newActiveSessionAt(nodeID, nodeID+"-session", hello, time.Now())
@@ -397,8 +397,7 @@ func TestConnectSendsPersistentVolumeConfigOnlyToAuthenticatedSupportedWorker(t 
 		SecretAccessKey: "volume-test-secret", Size: "64M", Prefix: "sandbox/prod",
 	}
 	svc.SetPersistentVolumeConfig(settings)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
 	connect := func(t *testing.T, secret string, supports bool) (*registryv1.ConnectAck, error) {
 		t.Helper()
@@ -454,7 +453,7 @@ func TestVolumeMountChecksPreviousWriter(t *testing.T) {
 			svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 			old := addVolumeWorker(t, svc, "old", true)
 			hello, _ := svc.configureWorkerVolumes(&registryv1.ConnectHello{NodeId: "new", SupportsManagedVolumes: true, Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec, MaxInflight: 1}}})
-			if err := store.Upsert(hello, time.Now()); err != nil {
+			if err := registrytest.UpsertWorker(t, store, hello, time.Now()); err != nil {
 				t.Fatal(err)
 			}
 			next := newActiveSessionAt("new", "new-session", hello, time.Now())

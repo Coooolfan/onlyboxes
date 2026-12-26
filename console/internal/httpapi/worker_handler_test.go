@@ -13,61 +13,15 @@ import (
 
 	"github.com/gin-gonic/gin"
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/console/internal/grpcserver"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
-type fakeWorkerProvisioning struct {
-	secrets      map[string]string
-	createNodeID string
-	createSecret string
-	createErr    error
-	lastOwnerID  string
-	lastType     string
-}
-
-func (p *fakeWorkerProvisioning) GetWorkerSecret(nodeID string) (string, bool) {
-	if p == nil || p.secrets == nil {
-		return "", false
-	}
-	secret, ok := p.secrets[nodeID]
-	return secret, ok
-}
-
-func (p *fakeWorkerProvisioning) CreateProvisionedWorkerForOwner(ownerID string, workerType string, _ time.Time, _ time.Duration) (string, string, error) {
-	if p == nil {
-		return "", "", errors.New("provisioning unavailable")
-	}
-	p.lastOwnerID = ownerID
-	p.lastType = workerType
-	if p.createErr != nil {
-		return "", "", p.createErr
-	}
-	if p.createNodeID == "" || p.createSecret == "" {
-		return "", "", errors.New("missing create payload")
-	}
-	if p.secrets == nil {
-		p.secrets = make(map[string]string)
-	}
-	p.secrets[p.createNodeID] = p.createSecret
-	return p.createNodeID, p.createSecret, nil
-}
-
-func (p *fakeWorkerProvisioning) DeleteProvisionedWorker(nodeID string) (bool, error) {
-	if p == nil || p.secrets == nil {
-		return false, nil
-	}
-	if _, ok := p.secrets[nodeID]; !ok {
-		return false, nil
-	}
-	delete(p.secrets, nodeID)
-	return true, nil
-}
-
 func TestListWorkersEmpty(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(store, 15*time.Second, nil)
 	handler.nowFn = func() time.Time {
 		return time.Unix(1_700_000_000, 0)
 	}
@@ -83,7 +37,7 @@ func TestListWorkersEmpty(t *testing.T) {
 		t.Fatalf("expected 200, got %d", res.Code)
 	}
 
-	var payload listWorkersResponse
+	var payload pagedResponse[workerItem]
 	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("failed to decode response: %v", err)
 	}
@@ -99,11 +53,11 @@ func TestListWorkersPaginationAndFilter(t *testing.T) {
 	store := registrytest.NewStore(t)
 	base := time.Unix(1_700_000_100, 0)
 
-	store.Upsert(&registryv1.ConnectHello{NodeId: "node-2", NodeName: "node-2"}, base)
-	store.Upsert(&registryv1.ConnectHello{NodeId: "node-1", NodeName: "node-1"}, base.Add(10*time.Second))
-	store.Upsert(&registryv1.ConnectHello{NodeId: "node-3", NodeName: "node-3"}, base.Add(12*time.Second))
+	_ = registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "node-2", NodeName: "node-2"}, base)
+	_ = registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "node-1", NodeName: "node-1"}, base.Add(10*time.Second))
+	_ = registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "node-3", NodeName: "node-3"}, base.Add(12*time.Second))
 
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(store, 15*time.Second, nil)
 	handler.nowFn = func() time.Time {
 		return base.Add(20 * time.Second)
 	}
@@ -117,7 +71,7 @@ func TestListWorkersPaginationAndFilter(t *testing.T) {
 	if resPage.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resPage.Code)
 	}
-	var pagePayload listWorkersResponse
+	var pagePayload pagedResponse[workerItem]
 	if err := json.Unmarshal(resPage.Body.Bytes(), &pagePayload); err != nil {
 		t.Fatalf("failed to decode response: %v", err)
 	}
@@ -135,7 +89,7 @@ func TestListWorkersPaginationAndFilter(t *testing.T) {
 	if resOffline.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resOffline.Code)
 	}
-	var offlinePayload listWorkersResponse
+	var offlinePayload pagedResponse[workerItem]
 	if err := json.Unmarshal(resOffline.Body.Bytes(), &offlinePayload); err != nil {
 		t.Fatalf("failed to decode response: %v", err)
 	}
@@ -149,7 +103,7 @@ func TestListWorkersPaginationAndFilter(t *testing.T) {
 
 func TestListWorkersRequiresAuthentication(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(store, 15*time.Second, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/workers", nil)
@@ -162,12 +116,10 @@ func TestListWorkersRequiresAuthentication(t *testing.T) {
 }
 
 func TestCreateWorkerSuccess(t *testing.T) {
-	provisioning := &fakeWorkerProvisioning{
-		secrets:      map[string]string{},
-		createNodeID: "node-new-1",
-		createSecret: "secret-new-1",
-	}
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, provisioning, nil)
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
+	svc := grpcserver.NewRegistryService(store, 5, 15)
+	handler := NewWorkerHandler(store, 15*time.Second, svc)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
 
@@ -186,25 +138,30 @@ func TestCreateWorkerSuccess(t *testing.T) {
 	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("failed to decode response: %v", err)
 	}
-	if payload.NodeID != "node-new-1" {
-		t.Fatalf("expected node_id node-new-1, got %q", payload.NodeID)
+	if strings.TrimSpace(payload.NodeID) == "" {
+		t.Fatalf("expected non-empty node_id")
 	}
 	if payload.Type != registry.WorkerTypeNormal {
 		t.Fatalf("expected type %q, got %q", registry.WorkerTypeNormal, payload.Type)
 	}
-	if payload.WorkerSecret != "secret-new-1" {
-		t.Fatalf("expected worker_secret secret-new-1, got %q", payload.WorkerSecret)
+	if strings.TrimSpace(payload.WorkerSecret) == "" {
+		t.Fatalf("expected non-empty worker_secret")
 	}
-	if provisioning.lastType != registry.WorkerTypeNormal {
-		t.Fatalf("expected provisioning type %q, got %q", registry.WorkerTypeNormal, provisioning.lastType)
+	worker, found := store.GetByNodeID(payload.NodeID, time.Now(), 15*time.Second)
+	if !found {
+		t.Fatalf("expected created worker %q to exist in store", payload.NodeID)
 	}
-	if strings.TrimSpace(provisioning.lastOwnerID) == "" {
-		t.Fatalf("expected non-empty owner id for created worker")
+	if worker.WorkerType != registry.WorkerTypeNormal {
+		t.Fatalf("expected stored worker type %q, got %q", registry.WorkerTypeNormal, worker.WorkerType)
+	}
+	if worker.OwnerID != testDashboardAccountID {
+		t.Fatalf("expected owner id %q, got %q", testDashboardAccountID, worker.OwnerID)
 	}
 }
 
 func TestCreateWorkerRequiresAuthentication(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, &fakeWorkerProvisioning{}, nil)
+	store := registrytest.NewStore(t)
+	handler := NewWorkerHandler(store, 15*time.Second, grpcserver.NewRegistryService(store, 5, 15))
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/workers", strings.NewReader(`{"type":"worker-sys"}`))
@@ -218,8 +175,8 @@ func TestCreateWorkerRequiresAuthentication(t *testing.T) {
 }
 
 func TestCreateWorkerRejectsMissingType(t *testing.T) {
-	provisioning := &fakeWorkerProvisioning{createNodeID: "node-new-1", createSecret: "secret-new-1"}
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, provisioning, nil)
+	store := registrytest.NewStore(t)
+	handler := NewWorkerHandler(store, 15*time.Second, grpcserver.NewRegistryService(store, 5, 15))
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
 
@@ -237,8 +194,8 @@ func TestCreateWorkerRejectsMissingType(t *testing.T) {
 func TestCreateWorkerRejectsNormalTypeForNonAdmin(t *testing.T) {
 	consoleAuth := newTestConsoleAuth(t)
 	seedTestAccount(t, consoleAuth.queries, "acc-member-1", "member-test", "member-password", false)
-	provisioning := &fakeWorkerProvisioning{createNodeID: "node-new-1", createSecret: "secret-new-1"}
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, provisioning, nil)
+	store := registrytest.NewStore(t)
+	handler := NewWorkerHandler(store, 15*time.Second, grpcserver.NewRegistryService(store, 5, 15))
 	router := mustNewRouter(t, handler, consoleAuth, newTestMCPAuth(t), nil)
 	cookie := loginSessionCookieFor(t, router, "member-test", "member-password")
 
@@ -263,19 +220,19 @@ func TestListWorkersScopesToOwnWorkerSysForNonAdmin(t *testing.T) {
 		{NodeID: "node-own-normal", OwnerID: "acc-member-1", WorkerType: registry.WorkerTypeNormal},
 		{NodeID: "node-other-sys", OwnerID: "acc-other-1", WorkerType: registry.WorkerTypeSys},
 	}, now, 15*time.Second)
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-sys"}, now); err != nil {
+	if err := registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "node-own-sys"}, now); err != nil {
 		t.Fatalf("seed own sys worker: %v", err)
 	}
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-normal"}, now); err != nil {
+	if err := registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "node-own-normal"}, now); err != nil {
 		t.Fatalf("seed own normal worker: %v", err)
 	}
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-other-sys"}, now); err != nil {
+	if err := registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "node-other-sys"}, now); err != nil {
 		t.Fatalf("seed other sys worker: %v", err)
 	}
 
 	consoleAuth := newTestConsoleAuth(t)
 	seedTestAccount(t, consoleAuth.queries, "acc-member-1", "member-test", "member-password", false)
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(store, 15*time.Second, nil)
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, consoleAuth, newTestMCPAuth(t), nil)
 	cookie := loginSessionCookieFor(t, router, "member-test", "member-password")
@@ -288,7 +245,7 @@ func TestListWorkersScopesToOwnWorkerSysForNonAdmin(t *testing.T) {
 	if res.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d body=%s", res.Code, res.Body.String())
 	}
-	payload := listWorkersResponse{}
+	payload := pagedResponse[workerItem]{}
 	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
@@ -308,22 +265,16 @@ func TestDeleteWorkerScopesToOwnWorkerSysForNonAdmin(t *testing.T) {
 		{NodeID: "node-own-sys", OwnerID: "acc-member-1", WorkerType: registry.WorkerTypeSys},
 		{NodeID: "node-own-normal", OwnerID: "acc-member-1", WorkerType: registry.WorkerTypeNormal},
 	}, now, 15*time.Second)
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-sys"}, now); err != nil {
+	if err := registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "node-own-sys"}, now); err != nil {
 		t.Fatalf("seed own sys worker: %v", err)
 	}
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-own-normal"}, now); err != nil {
+	if err := registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "node-own-normal"}, now); err != nil {
 		t.Fatalf("seed own normal worker: %v", err)
 	}
 
 	consoleAuth := newTestConsoleAuth(t)
 	seedTestAccount(t, consoleAuth.queries, "acc-member-1", "member-test", "member-password", false)
-	provisioning := &fakeWorkerProvisioning{
-		secrets: map[string]string{
-			"node-own-sys":    "secret-own-sys",
-			"node-own-normal": "secret-own-normal",
-		},
-	}
-	handler := NewWorkerHandler(store, 15*time.Second, nil, provisioning, nil)
+	handler := NewWorkerHandler(store, 15*time.Second, grpcserver.NewRegistryService(store, 5, 15))
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, consoleAuth, newTestMCPAuth(t), nil)
 	cookie := loginSessionCookieFor(t, router, "member-test", "member-password")
@@ -346,10 +297,9 @@ func TestDeleteWorkerScopesToOwnWorkerSysForNonAdmin(t *testing.T) {
 }
 
 func TestDeleteWorkerSuccess(t *testing.T) {
-	provisioning := &fakeWorkerProvisioning{
-		secrets: map[string]string{"node-delete-1": "secret-delete-1"},
-	}
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, provisioning, nil)
+	store := registrytest.NewStore(t)
+	registrytest.SeedWorkerWithSecret(t, store, "node-delete-1", "secret-delete-1")
+	handler := NewWorkerHandler(store, 15*time.Second, grpcserver.NewRegistryService(store, 5, 15))
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
 
@@ -361,16 +311,15 @@ func TestDeleteWorkerSuccess(t *testing.T) {
 	if res.Code != http.StatusNoContent {
 		t.Fatalf("expected 204, got %d body=%s", res.Code, res.Body.String())
 	}
-	if _, ok := provisioning.GetWorkerSecret("node-delete-1"); ok {
-		t.Fatalf("expected worker to be removed from provisioning secrets")
+	if _, found := store.GetByNodeID("node-delete-1", time.Now(), 15*time.Second); found {
+		t.Fatalf("expected worker to be removed from registry store")
 	}
 }
 
 func TestDeleteWorkerNotFound(t *testing.T) {
-	provisioning := &fakeWorkerProvisioning{
-		secrets: map[string]string{"node-delete-1": "secret-delete-1"},
-	}
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, provisioning, nil)
+	store := registrytest.NewStore(t)
+	registrytest.SeedWorkerWithSecret(t, store, "node-delete-1", "secret-delete-1")
+	handler := NewWorkerHandler(store, 15*time.Second, grpcserver.NewRegistryService(store, 5, 15))
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
 
@@ -385,10 +334,9 @@ func TestDeleteWorkerNotFound(t *testing.T) {
 }
 
 func TestDeleteWorkerRequiresAuthentication(t *testing.T) {
-	provisioning := &fakeWorkerProvisioning{
-		secrets: map[string]string{"node-delete-1": "secret-delete-1"},
-	}
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, provisioning, nil)
+	store := registrytest.NewStore(t)
+	registrytest.SeedWorkerWithSecret(t, store, "node-delete-1", "secret-delete-1")
+	handler := NewWorkerHandler(store, 15*time.Second, grpcserver.NewRegistryService(store, 5, 15))
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodDelete, "/api/v1/workers/node-delete-1", nil)
@@ -401,13 +349,9 @@ func TestDeleteWorkerRequiresAuthentication(t *testing.T) {
 }
 
 func TestGetWorkerStartupCommandReturnsGone(t *testing.T) {
-	handler := NewWorkerHandler(
-		registrytest.NewStore(t),
-		15*time.Second,
-		nil,
-		&fakeWorkerProvisioning{secrets: map[string]string{"node-copy-1": "secret-copy-1"}},
-		nil,
-	)
+	store := registrytest.NewStore(t)
+	registrytest.SeedWorkerWithSecret(t, store, "node-copy-1", "secret-copy-1")
+	handler := NewWorkerHandler(store, 15*time.Second, grpcserver.NewRegistryService(store, 5, 15))
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
 
@@ -423,13 +367,9 @@ func TestGetWorkerStartupCommandReturnsGone(t *testing.T) {
 }
 
 func TestGetWorkerStartupCommandRequiresAuthentication(t *testing.T) {
-	handler := NewWorkerHandler(
-		registrytest.NewStore(t),
-		15*time.Second,
-		nil,
-		&fakeWorkerProvisioning{secrets: map[string]string{"node-copy-1": "secret-copy-1"}},
-		nil,
-	)
+	store := registrytest.NewStore(t)
+	registrytest.SeedWorkerWithSecret(t, store, "node-copy-1", "secret-copy-1")
+	handler := NewWorkerHandler(store, 15*time.Second, grpcserver.NewRegistryService(store, 5, 15))
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/workers/node-copy-1/startup-command", nil)
@@ -442,13 +382,9 @@ func TestGetWorkerStartupCommandRequiresAuthentication(t *testing.T) {
 }
 
 func TestGetWorkerStartupCommandForMissingWorkerStillReturnsGone(t *testing.T) {
-	handler := NewWorkerHandler(
-		registrytest.NewStore(t),
-		15*time.Second,
-		nil,
-		&fakeWorkerProvisioning{secrets: map[string]string{"node-copy-1": "secret-copy-1"}},
-		nil,
-	)
+	store := registrytest.NewStore(t)
+	registrytest.SeedWorkerWithSecret(t, store, "node-copy-1", "secret-copy-1")
+	handler := NewWorkerHandler(store, 15*time.Second, grpcserver.NewRegistryService(store, 5, 15))
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
 
@@ -463,14 +399,14 @@ func TestGetWorkerStartupCommandForMissingWorkerStillReturnsGone(t *testing.T) {
 }
 
 func TestListTrustedTokensSuccess(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	mcpAuth := newBareTestMCPAuth(t)
 	tokenA := "token-a"
 	tokenB := "token-b"
-	if _, _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-a", &tokenA); err != nil {
+	if _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-a", &tokenA); err != nil {
 		t.Fatalf("seed token-a failed: %v", err)
 	}
-	if _, _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-b", &tokenB); err != nil {
+	if _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-b", &tokenB); err != nil {
 		t.Fatalf("seed token-b failed: %v", err)
 	}
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), mcpAuth, nil)
@@ -485,7 +421,7 @@ func TestListTrustedTokensSuccess(t *testing.T) {
 		t.Fatalf("expected 200, got %d body=%s", res.Code, res.Body.String())
 	}
 
-	var payload trustedTokenListResponse
+	var payload testCredentialListResponse[trustedTokenItem]
 	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("failed to decode response: %v", err)
 	}
@@ -511,7 +447,7 @@ func TestListTrustedTokensSuccess(t *testing.T) {
 }
 
 func TestListTrustedTokensRequiresAuthentication(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newBareTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/tokens", nil)
@@ -525,7 +461,7 @@ func TestListTrustedTokensRequiresAuthentication(t *testing.T) {
 
 func TestTrustedTokenEndpointsRejectDashboardJIT(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	token := makeTestDashboardJITToken(t, "issuer-dashboard", "subject-dashboard")
 
@@ -582,7 +518,7 @@ func TestTrustedTokenEndpointsRejectDashboardJIT(t *testing.T) {
 }
 
 func TestNewRouterReturnsErrorWhenConsoleAuthIsNil(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router, err := NewRouter(handler, nil, newTestMCPAuth(t), nil, nil, nil)
 	if !errors.Is(err, ErrConsoleAuthRequired) {
 		t.Fatalf("expected ErrConsoleAuthRequired, got %v", err)
@@ -593,7 +529,7 @@ func TestNewRouterReturnsErrorWhenConsoleAuthIsNil(t *testing.T) {
 }
 
 func TestNewRouterReturnsErrorWhenMCPAuthIsNil(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router, err := NewRouter(handler, newTestConsoleAuth(t), nil, nil, nil, nil)
 	if !errors.Is(err, ErrMCPAuthRequired) {
 		t.Fatalf("expected ErrMCPAuthRequired, got %v", err)
@@ -604,7 +540,7 @@ func TestNewRouterReturnsErrorWhenMCPAuthIsNil(t *testing.T) {
 }
 
 func TestCreateTrustedTokenGetValueReturnsGone(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newBareTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
 
@@ -632,7 +568,7 @@ func TestCreateTrustedTokenGetValueReturnsGone(t *testing.T) {
 }
 
 func TestDeleteTrustedTokenSuccess(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newBareTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
 
@@ -669,15 +605,11 @@ func TestDeleteTrustedTokenSuccess(t *testing.T) {
 func TestWorkerHandlersFailClosedWithoutValidSession(t *testing.T) {
 	store := registrytest.NewStore(t)
 	now := time.Unix(1_700_000_300, 0)
-	if err := store.Upsert(&registryv1.ConnectHello{NodeId: "node-secret-tenant"}, now); err != nil {
+	if err := registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "node-secret-tenant"}, now); err != nil {
 		t.Fatalf("seed worker: %v", err)
 	}
-	provisioning := &fakeWorkerProvisioning{
-		secrets:      map[string]string{"node-secret-tenant": "sec"},
-		createNodeID: "node-should-not-create",
-		createSecret: "sec-should-not-create",
-	}
-	handler := NewWorkerHandler(store, 15*time.Second, nil, provisioning, nil)
+	registrytest.SeedWorkerWithSecret(t, store, "node-secret-tenant", "sec")
+	handler := NewWorkerHandler(store, 15*time.Second, grpcserver.NewRegistryService(store, 5, 15))
 	handler.nowFn = func() time.Time { return now }
 
 	gin.SetMode(gin.TestMode)
@@ -766,10 +698,10 @@ func TestRequireAuthFailsClosedOnInvalidSessionAccount(t *testing.T) {
 
 func TestPaginationOverflowRejectedWithoutPanic(t *testing.T) {
 	store := registrytest.NewStore(t)
-	store.Upsert(&registryv1.ConnectHello{NodeId: "node-1", NodeName: "node-1"}, time.Now())
+	_ = registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "node-1", NodeName: "node-1"}, time.Now())
 
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(store, 15*time.Second, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 
@@ -790,9 +722,9 @@ func TestPaginationOverflowRejectedWithoutPanic(t *testing.T) {
 	if start != 5 || end != 5 {
 		t.Fatalf("expected pageBounds overflow to clamp to (5,5), got (%d,%d)", start, end)
 	}
-	workers, total := store.ListScoped(registry.StatusAll, math.MaxInt, 2, time.Now(), 15*time.Second, "", "")
+	workers, total := store.List(registry.StatusAll, math.MaxInt, 2, time.Now(), 15*time.Second, "", "")
 	if total != 1 || len(workers) != 0 {
-		t.Fatalf("expected Store.ListScoped overflow to return empty page with total=1, got total=%d len=%d", total, len(workers))
+		t.Fatalf("expected Store.List overflow to return empty page with total=1, got total=%d len=%d", total, len(workers))
 	}
 }
 

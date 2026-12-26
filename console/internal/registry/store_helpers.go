@@ -1,9 +1,7 @@
 package registry
 
 import (
-	"database/sql"
 	"maps"
-	"slices"
 	"strings"
 	"time"
 
@@ -50,33 +48,11 @@ func cloneProtoCapabilities(capabilities []*registryv1.CapabilityDeclaration) []
 	return cloned
 }
 
-func cloneCapabilities(capabilities []CapabilityDeclaration) []CapabilityDeclaration {
-	if len(capabilities) == 0 {
-		return []CapabilityDeclaration{}
-	}
-	return slices.Clone(capabilities)
-}
-
-func cloneMap(input map[string]string) map[string]string {
-	if len(input) == 0 {
-		return map[string]string{}
-	}
-	return maps.Clone(input)
-}
-
 func stripReservedWorkerLabels(input map[string]string) map[string]string {
-	labels := cloneMap(input)
+	labels := maps.Clone(input)
 	delete(labels, LabelOwnerIDKey)
 	delete(labels, LabelWorkerTypeKey)
 	return labels
-}
-
-func nullableOwnerID(ownerID string) sql.NullString {
-	trimmed := strings.TrimSpace(ownerID)
-	if trimmed == "" {
-		return sql.NullString{}
-	}
-	return sql.NullString{String: trimmed, Valid: true}
 }
 
 func NormalizeWorkerType(workerType string) string {
@@ -91,10 +67,7 @@ func NormalizeWorkerType(workerType string) string {
 }
 
 func shortNodeID(nodeID string) string {
-	if len(nodeID) <= 8 {
-		return nodeID
-	}
-	return nodeID[:8]
+	return nodeID[:min(len(nodeID), 8)]
 }
 
 func normalizeLower(value string) string {

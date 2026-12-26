@@ -7,13 +7,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/onlyboxes/onlyboxes/console/internal/buildinfo"
-	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
@@ -198,8 +196,8 @@ func TestInitializeAdminAccountCreatesInitialAPIKeyOnFirstRun(t *testing.T) {
 		t.Fatalf("expected masked key distinct from plaintext, got %#v", keys[0])
 	}
 
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
-	consoleAuth, err := NewConsoleAuth(db.Queries, false)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
+	consoleAuth, err := NewConsoleAuth(db, false)
 	if err != nil {
 		t.Fatalf("new console auth: %v", err)
 	}
@@ -323,7 +321,7 @@ func TestInitializeAdminAccountReturnsConflictOnUsernameKeyCollision(t *testing.
 }
 
 func TestConsoleAuthLoginLogoutLifecycle(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	auth := newTestConsoleAuth(t)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 
@@ -363,7 +361,7 @@ func TestConsoleAuthLoginLogoutLifecycle(t *testing.T) {
 }
 
 func TestLegacyConsoleRouteAliases(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	auth := newTestConsoleAuthWithRegistration(t, true)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 
@@ -431,7 +429,7 @@ func TestLegacyConsoleRouteAliases(t *testing.T) {
 }
 
 func TestConsoleAuthSessionEndpoint(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	auth := newTestConsoleAuthWithRegistration(t, true)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
@@ -466,7 +464,7 @@ func TestConsoleAuthSessionEndpoint(t *testing.T) {
 }
 
 func TestConsoleAuthSessionExpires(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	auth := newTestConsoleAuth(t)
 	now := time.Unix(1_700_000_000, 0)
 	auth.nowFn = func() time.Time {
@@ -488,7 +486,7 @@ func TestConsoleAuthSessionExpires(t *testing.T) {
 }
 
 func TestConsoleAuthRegisterAndAdminGuard(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	auth := newTestConsoleAuthWithRegistration(t, true)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	adminCookie := loginSessionCookie(t, router)
@@ -524,7 +522,7 @@ func TestConsoleAuthRegisterAndAdminGuard(t *testing.T) {
 }
 
 func TestConsoleAuthRegisterDuplicateUsernameConflict(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	auth := newTestConsoleAuthWithRegistration(t, true)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	adminCookie := loginSessionCookie(t, router)
@@ -552,7 +550,7 @@ func TestConsoleAuthRegisterDuplicateUsernameConflict(t *testing.T) {
 }
 
 func TestConsoleAuthRegisterDisabled(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	auth := newTestConsoleAuthWithRegistration(t, false)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	adminCookie := loginSessionCookie(t, router)
@@ -568,7 +566,7 @@ func TestConsoleAuthRegisterDisabled(t *testing.T) {
 }
 
 func TestConsoleAuthChangePasswordLifecycle(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	auth := newTestConsoleAuth(t)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	originalCookie := loginSessionCookie(t, router)
@@ -623,7 +621,7 @@ func TestConsoleAuthChangePasswordLifecycle(t *testing.T) {
 }
 
 func TestConsoleAuthChangePasswordValidationAndCurrentPassword(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	auth := newTestConsoleAuth(t)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
@@ -654,7 +652,7 @@ func TestConsoleAuthChangePasswordValidationAndCurrentPassword(t *testing.T) {
 }
 
 func TestConsoleAuthListAccountsAdminOnlyAndPagination(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	auth := newTestConsoleAuthWithRegistration(t, true)
 	router := mustNewRouter(t, handler, auth, newTestMCPAuth(t), nil)
 	adminCookie := loginSessionCookie(t, router)
@@ -678,7 +676,7 @@ func TestConsoleAuthListAccountsAdminOnlyAndPagination(t *testing.T) {
 		t.Fatalf("expected 200 for account list, got %d body=%s", listRec.Code, listRec.Body.String())
 	}
 
-	var payload accountListResponse
+	var payload pagedResponse[accountListItem]
 	if err := json.Unmarshal(listRec.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode account list payload: %v", err)
 	}
@@ -715,8 +713,8 @@ func TestConsoleAuthDeleteAccountGuardsAndCascade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new registry store: %v", err)
 	}
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil)
-	auth, err := NewConsoleAuth(db.Queries, true)
+	handler := NewWorkerHandler(store, 15*time.Second, nil)
+	auth, err := NewConsoleAuth(db, true)
 	if err != nil {
 		t.Fatalf("new console auth: %v", err)
 	}
@@ -748,7 +746,7 @@ func TestConsoleAuthDeleteAccountGuardsAndCascade(t *testing.T) {
 	}
 
 	memberToken := "member-token-delete-case"
-	if _, _, err := mcpAuth.createToken(ctx, memberID, "member-token", &memberToken); err != nil {
+	if _, err := mcpAuth.createToken(ctx, memberID, "member-token", &memberToken); err != nil {
 		t.Fatalf("seed member token failed: %v", err)
 	}
 	memberCookie := loginSessionCookieFor(t, router, "member-to-delete", "member-pass")
@@ -764,8 +762,8 @@ func TestConsoleAuthDeleteAccountGuardsAndCascade(t *testing.T) {
 	if deleteSelfRec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for deleting self, got %d body=%s", deleteSelfRec.Code, deleteSelfRec.Body.String())
 	}
-	if _, found, err := store.GetActiveProxyRoute(ctx, adminRouteKey, now.UnixMilli()); err != nil || !found {
-		t.Fatalf("rejected self-deletion revoked account proxy route: found=%v err=%v", found, err)
+	if !hasActiveProxyRoute(t, store, adminRouteKey, now) {
+		t.Fatalf("rejected self-deletion revoked account proxy route")
 	}
 
 	deleteAdminReq := httptest.NewRequest(http.MethodDelete, "/api/v1/accounts/acc-admin-second", nil)
@@ -783,8 +781,8 @@ func TestConsoleAuthDeleteAccountGuardsAndCascade(t *testing.T) {
 	if deleteMissingRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for deleting missing account, got %d body=%s", deleteMissingRec.Code, deleteMissingRec.Body.String())
 	}
-	if _, found, err := store.GetActiveProxyRoute(ctx, memberRouteKey, now.UnixMilli()); err != nil || !found {
-		t.Fatalf("rejected account deletion changed unrelated proxy route: found=%v err=%v", found, err)
+	if !hasActiveProxyRoute(t, store, memberRouteKey, now) {
+		t.Fatalf("rejected account deletion changed unrelated proxy route")
 	}
 
 	deleteMemberReq := httptest.NewRequest(http.MethodDelete, "/api/v1/accounts/"+memberID, nil)
@@ -794,11 +792,11 @@ func TestConsoleAuthDeleteAccountGuardsAndCascade(t *testing.T) {
 	if deleteMemberRec.Code != http.StatusNoContent {
 		t.Fatalf("expected 204 for deleting member account, got %d body=%s", deleteMemberRec.Code, deleteMemberRec.Body.String())
 	}
-	if _, found, err := store.GetActiveProxyRoute(ctx, memberRouteKey, now.UnixMilli()); err != nil || found {
-		t.Fatalf("deleted member proxy route remained in db: found=%v err=%v", found, err)
+	if hasActiveProxyRoute(t, store, memberRouteKey, now) {
+		t.Fatalf("deleted member proxy route remained in db")
 	}
-	if _, found, err := store.GetActiveProxyRoute(ctx, adminRouteKey, now.UnixMilli()); err != nil || !found {
-		t.Fatalf("deleting member revoked another account's proxy route: found=%v err=%v", found, err)
+	if !hasActiveProxyRoute(t, store, adminRouteKey, now) {
+		t.Fatalf("deleting member revoked another account's proxy route")
 	}
 
 	memberSessionReq := httptest.NewRequest(http.MethodGet, "/api/v1/tokens", nil)
@@ -827,10 +825,7 @@ func TestConsoleAuthDeleteAccountGuardsAndCascade(t *testing.T) {
 	if len(remainingTokens) != 0 {
 		t.Fatalf("expected member tokens to be deleted by cascade, got %d", len(remainingTokens))
 	}
-	persistedRoutes, err := store.ListActiveProxyRoutes(ctx, "", 0)
-	if err != nil {
-		t.Fatalf("load proxy routes after account delete: %v", err)
-	}
+	persistedRoutes := listAllActiveProxyRoutes(t, store)
 	if len(persistedRoutes) != 1 || persistedRoutes[0].RouteKey != adminRouteKey {
 		t.Fatalf("unexpected proxy routes after account delete: %#v", persistedRoutes)
 	}
@@ -865,18 +860,8 @@ func seedProxyRouteForAccount(
 	t.Helper()
 	registrytest.SeedWorker(t, store, "worker-1")
 	sessionID := "session-" + ownerID
-	if err := store.UpsertConfirmedTerminalSessionRoute(context.Background(), registry.TerminalSessionRoute{
-		OwnerID:            ownerID,
-		SessionID:          sessionID,
-		NodeID:             "worker-1",
-		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
-		LastUsedUnixMs:     now.UnixMilli(),
-		CreatedAtUnixMs:    now.UnixMilli(),
-		UpdatedAtUnixMs:    now.UnixMilli(),
-	}); err != nil {
-		t.Fatalf("insert terminal session route: %v", err)
-	}
-	inserted, err := store.InsertProxyRoute(context.Background(), registry.ProxyRoute{
+	seedTerminalSessionForProxyTest(t, store, ownerID, sessionID, "worker-1", now)
+	inserted, err := store.InsertProxyRoute(context.Background(), sqlc.ProxyRoute{
 		RouteKey:        routeKey,
 		OwnerID:         ownerID,
 		SessionID:       sessionID,
@@ -891,41 +876,4 @@ func seedProxyRouteForAccount(
 	if !inserted {
 		t.Fatalf("proxy route %q was not inserted", routeKey)
 	}
-}
-
-func loginSessionCookieFor(t *testing.T, router http.Handler, username string, password string) *http.Cookie {
-	t.Helper()
-	body, err := json.Marshal(loginRequest{Username: username, Password: password})
-	if err != nil {
-		t.Fatalf("marshal login payload: %v", err)
-	}
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected login success for %q, got %d body=%s", username, rec.Code, rec.Body.String())
-	}
-	for _, cookie := range rec.Result().Cookies() {
-		if cookie.Name == dashboardSessionCookieName {
-			return cookie
-		}
-	}
-	t.Fatalf("expected %s cookie in login response", dashboardSessionCookieName)
-	return nil
-}
-
-func openTestAuthDB(t *testing.T) *persistence.DB {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "dashboard-auth.db")
-	db, err := persistence.Open(context.Background(), persistence.Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	return db
 }

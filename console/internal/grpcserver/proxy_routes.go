@@ -210,7 +210,7 @@ func (s *RegistryService) authorizeDirectProxyRoute(ctx context.Context, session
 	commandCtx, cancel := context.WithTimeout(ctx, proxyDirectResolveTimeout)
 	defer cancel()
 
-	picked, err := s.pickSessionForNodeAndCapability(session.nodeID, taskCapabilityTerminalProxy)
+	picked, err := s.pickSessionForNodeAndCapability(session.nodeID, taskCapabilityTerminalProxy, sessionPickOptions{})
 	if err != nil {
 		return ProxyAuthorization{}, ErrProxyWorkerUnavailable
 	}

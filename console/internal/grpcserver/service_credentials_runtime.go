@@ -1,6 +1,7 @@
 package grpcserver
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -11,37 +12,13 @@ import (
 
 	"github.com/onlyboxes/onlyboxes/api/uuidv4"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 var ErrInvalidWorkerType = errors.New("invalid worker type")
-
-func (s *RegistryService) SetHasher(hasher *persistence.Hasher) {
-	if s == nil {
-		return
-	}
-	s.hasherMu.Lock()
-	defer s.hasherMu.Unlock()
-	s.hasher = hasher
-}
-
-func (s *RegistryService) credentialHasher() *persistence.Hasher {
-	if s == nil {
-		return nil
-	}
-	s.hasherMu.RLock()
-	hasher := s.hasher
-	s.hasherMu.RUnlock()
-	if hasher != nil {
-		return hasher
-	}
-	if s.store != nil && s.store.Persistence() != nil {
-		return s.store.Persistence().Hasher
-	}
-	return nil
-}
 
 func (s *RegistryService) CreateProvisionedWorkerForOwner(
 	ownerID string,
@@ -57,11 +34,12 @@ func (s *RegistryService) CreateProvisionedWorkerForOwner(
 	if normalizedWorkerType == "" {
 		return "", "", ErrInvalidWorkerType
 	}
-	hasher := s.credentialHasher()
-	if hasher == nil {
+	db := s.persistenceDB()
+	if db == nil || db.Hasher == nil {
 		return "", "", errors.New("credential hasher is required")
 	}
 
+	nowMS := now.UnixMilli()
 	for attempt := 0; attempt < maxProvisioningCreateAttempts; attempt++ {
 		workerID, err := uuidv4.New()
 		if err != nil {
@@ -83,8 +61,15 @@ func (s *RegistryService) CreateProvisionedWorkerForOwner(
 			continue
 		}
 
-		credentialHash := hasher.Hash(workerSecret)
-		if !s.store.PutCredentialHashIfAbsent(workerID, credentialHash, persistence.HashAlgorithmHMACSHA256, now) {
+		credentialHash := db.Hasher.Hash(workerSecret)
+		credInserted, err := db.Queries.InsertWorkerCredentialIfAbsent(context.Background(), sqlc.InsertWorkerCredentialIfAbsentParams{
+			NodeID:          workerID,
+			SecretHash:      credentialHash,
+			HashAlgo:        persistence.HashAlgorithmHMACSHA256,
+			CreatedAtUnixMs: nowMS,
+			UpdatedAtUnixMs: nowMS,
+		})
+		if err != nil || credInserted != 1 {
 			s.store.Delete(workerID)
 			continue
 		}
@@ -103,7 +88,11 @@ func (s *RegistryService) DeleteProvisionedWorker(nodeID string) (bool, error) {
 		return false, err
 	}
 
-	deletedCredentialInDB := s.store.DeleteCredential(trimmedNodeID)
+	deletedCredentialInDB := false
+	if db := s.persistenceDB(); db != nil {
+		rows, err := db.Queries.DeleteWorkerCredentialByNode(context.Background(), trimmedNodeID)
+		deletedCredentialInDB = err == nil && rows == 1
+	}
 	deletedNode := s.store.Delete(trimmedNodeID)
 	if !deletedCredentialInDB && !deletedNode {
 		return false, nil
@@ -154,7 +143,7 @@ func (s *RegistryService) EvictAccountRuntime(accountID string) {
 
 	var orphanedNodes []string
 	for nodeID := range candidateNodes {
-		exists, err := s.store.NodeExists(nodeID)
+		exists, err := s.store.NodeExists(context.Background(), nodeID)
 		if err != nil {
 			slog.Warn(
 				"failed to check worker node existence during account eviction",
@@ -173,14 +162,6 @@ func (s *RegistryService) EvictAccountRuntime(accountID string) {
 		s.clearTerminalRouteReservationsByNode(nodeID)
 		s.disconnectWorker(nodeID, "owner account deleted")
 	}
-}
-
-func (s *RegistryService) lookupCredentialHash(nodeID string) (string, bool) {
-	trimmedNodeID := strings.TrimSpace(nodeID)
-	if trimmedNodeID == "" || s == nil || s.store == nil {
-		return "", false
-	}
-	return s.store.GetCredentialHash(trimmedNodeID)
 }
 
 func (s *RegistryService) disconnectWorker(nodeID string, reason string) {

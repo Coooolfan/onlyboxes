@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"log/slog"
+	"maps"
 	"regexp"
 	"slices"
 )
@@ -15,11 +16,6 @@ const (
 	terminalResourceCapabilityName = "terminalResource"
 	computerUseCapabilityName      = "computerUse"
 	readImageCapabilityName        = "readImage"
-	exportFileToolName             = "exportFile"
-	defaultMCPEchoTimeoutMS        = defaultEchoTimeoutMS
-	minMCPTaskTimeoutMS            = 1
-	defaultMCPTaskTimeoutMS        = defaultTaskTimeoutMS
-	maxMCPTaskTimeoutMS            = maxTaskTimeoutMS
 	minMCPTerminalLeaseSec         = 1
 	maxMCPTerminalLeaseSec         = 86400
 	mcpEchoToolTitle               = "Echo Message"
@@ -33,8 +29,6 @@ const (
 	ExportReturnSchemaSignedURL = "SIGNED_URL"
 	ExportReturnSchemaObjectKey = "OBJECTKEY"
 )
-
-var mcpServerVersion = consoleVersion()
 
 type (
 	mcpEchoToolInput          = echoCommandRequest
@@ -112,7 +106,7 @@ var mcpEchoInputSchema = map[string]any{
 			"description": "Optional end-to-end dispatch timeout in milliseconds.",
 			"minimum":     minEchoTimeoutMS,
 			"maximum":     maxEchoTimeoutMS,
-			"default":     defaultMCPEchoTimeoutMS,
+			"default":     defaultEchoTimeoutMS,
 		},
 	},
 }
@@ -132,9 +126,9 @@ var mcpEchoOutputSchema = map[string]any{
 var mcpTaskTimeoutMSProperty = map[string]any{
 	"type":        "integer",
 	"description": "Optional synchronous execution timeout in milliseconds for this tool call.",
-	"minimum":     minMCPTaskTimeoutMS,
-	"maximum":     maxMCPTaskTimeoutMS,
-	"default":     defaultMCPTaskTimeoutMS,
+	"minimum":     1,
+	"maximum":     maxTaskTimeoutMS,
+	"default":     defaultTaskTimeoutMS,
 }
 
 var mcpPythonExecInputSchema = map[string]any{
@@ -334,37 +328,6 @@ var mcpExportFileOutputSchemaFileName = map[string]any{
 	"description": "Original basename derived from file_path.",
 }
 
-// deepCopySchema returns a deep copy of a schema fragment represented as
-// map[string]any, []string, or []any. It is used to derive per-request
-// overrides without mutating the package-level schema vars.
-func deepCopySchema(src map[string]any) map[string]any {
-	if src == nil {
-		return nil
-	}
-	out := make(map[string]any, len(src))
-	for k, v := range src {
-		out[k] = deepCopyValue(v)
-	}
-	return out
-}
-
-func deepCopyValue(v any) any {
-	switch t := v.(type) {
-	case map[string]any:
-		return deepCopySchema(t)
-	case []string:
-		return slices.Clone(t)
-	case []any:
-		cp := make([]any, len(t))
-		for i, item := range t {
-			cp[i] = deepCopyValue(item)
-		}
-		return cp
-	default:
-		return v
-	}
-}
-
 func applyToolStringOverride(field, defaultValue string, override *string, logger *slog.Logger, toolName string) string {
 	if override == nil {
 		return defaultValue
@@ -390,7 +353,7 @@ func applyToolNameOverride(defaultValue string, override *string, logger *slog.L
 	return value
 }
 
-// applyInputSchemaOverride returns a deep-copied input schema with per-param
+// applyInputSchemaOverride returns a copied input schema with per-param
 // descriptions overridden. For params whose override is an empty string, the
 // property is removed from `properties` and `required`, and `additionalProperties`
 // is flipped to true so that clients may still transmit the field without being
@@ -405,7 +368,6 @@ func applyInputSchemaOverride(base map[string]any, paramOverrides map[string]*st
 	if len(paramOverrides) == 0 {
 		return base
 	}
-	// Pre-scan to see if anything matters; avoids an unnecessary deep copy.
 	properties, _ := base["properties"].(map[string]any)
 	anyHit := false
 	for name := range paramOverrides {
@@ -418,9 +380,11 @@ func applyInputSchemaOverride(base map[string]any, paramOverrides map[string]*st
 		return base
 	}
 
-	out := deepCopySchema(base)
-	outProps, _ := out["properties"].(map[string]any)
-	outRequired, _ := out["required"].([]string)
+	out := maps.Clone(base)
+	outProps := maps.Clone(properties)
+	out["properties"] = outProps
+	rawRequired, _ := out["required"].([]string)
+	outRequired := slices.Clone(rawRequired)
 	hiddenAny := false
 
 	for name, val := range paramOverrides {
@@ -428,7 +392,6 @@ func applyInputSchemaOverride(base map[string]any, paramOverrides map[string]*st
 			continue
 		}
 		if _, exists := outProps[name]; !exists {
-			// Catalog/schema mismatch; skip silently.
 			continue
 		}
 		if *val == "" {
@@ -444,15 +407,15 @@ func applyInputSchemaOverride(base map[string]any, paramOverrides map[string]*st
 			hiddenAny = true
 			continue
 		}
-		// Override description in place.
 		propMap, ok := outProps[name].(map[string]any)
 		if !ok {
 			continue
 		}
-		propMap["description"] = *val
+		clonedProp := maps.Clone(propMap)
+		clonedProp["description"] = *val
+		outProps[name] = clonedProp
 	}
 
-	// Write back required (may have shrunk).
 	if _, has := out["required"]; has {
 		if len(outRequired) == 0 {
 			delete(out, "required")

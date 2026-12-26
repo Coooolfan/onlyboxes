@@ -31,7 +31,7 @@ func TestSubmitTaskComputerUseWithoutWorkerReturnsOwnedWorkerList(t *testing.T) 
 		NodeId: "node-online", NodeName: "desktop",
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: computerUseCapabilityDeclared, MaxInflight: 2}},
 	}
-	if err := store.Upsert(onlineHello, now); err != nil {
+	if err := registrytest.UpsertWorker(t, store, onlineHello, now); err != nil {
 		t.Fatalf("mark online worker: %v", err)
 	}
 

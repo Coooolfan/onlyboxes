@@ -13,41 +13,17 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
-type fakeEchoDispatcher struct {
-	dispatch   func(ctx context.Context, message string, timeout time.Duration) (string, error)
-	submitTask func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error)
-}
-
-func (f *fakeEchoDispatcher) DispatchEcho(ctx context.Context, message string, timeout time.Duration) (string, error) {
-	return f.dispatch(ctx, message, timeout)
-}
-
-func (f *fakeEchoDispatcher) SubmitTask(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
-	if f.submitTask != nil {
-		return f.submitTask(ctx, req)
-	}
-	return grpcserver.SubmitTaskResult{}, grpcserver.ErrNoCapabilityWorker
-}
-
-func (f *fakeEchoDispatcher) GetTask(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
-	return grpcserver.TaskSnapshot{}, false
-}
-
-func (f *fakeEchoDispatcher) CancelTask(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
-	return grpcserver.TaskSnapshot{}, grpcserver.ErrTaskNotFound
-}
-
 func TestEchoCommandSuccess(t *testing.T) {
 	store := registrytest.NewStore(t)
-	dispatcher := &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
+	dispatcher := &fakeDispatcher{
+		dispatchEcho: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			if timeout != 5*time.Second {
 				t.Fatalf("expected default timeout 5s, got %s", timeout)
 			}
 			return message, nil
 		},
 	}
-	handler := NewWorkerHandler(store, 15*time.Second, dispatcher, nil, nil)
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, dispatcher)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/echo", strings.NewReader(`{"message":"hello"}`))
@@ -67,11 +43,7 @@ func TestEchoCommandSuccess(t *testing.T) {
 
 func TestEchoCommandRejectsInvalidInput(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-			return message, nil
-		},
-	}, nil, nil)
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/echo", strings.NewReader(`{"message":"   ","timeout_ms":0}`))
@@ -88,12 +60,8 @@ func TestEchoCommandRejectsInvalidInput(t *testing.T) {
 
 func TestEchoCommandRequiresMCPToken(t *testing.T) {
 	store := registrytest.NewStore(t)
-	dispatcher := &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-			return message, nil
-		},
-	}
-	handler := NewWorkerHandler(store, 15*time.Second, dispatcher, nil, nil)
+	dispatcher := &fakeDispatcher{}
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, dispatcher)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/echo", strings.NewReader(`{"message":"hello"}`))
@@ -108,11 +76,11 @@ func TestEchoCommandRequiresMCPToken(t *testing.T) {
 
 func TestEchoCommandMapsNoWorkerError(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{
+		dispatchEcho: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			return "", grpcserver.ErrNoEchoWorker
 		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/echo", strings.NewReader(`{"message":"hello","timeout_ms":1000}`))
@@ -129,11 +97,11 @@ func TestEchoCommandMapsNoWorkerError(t *testing.T) {
 
 func TestEchoCommandMapsCapacityError(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{
+		dispatchEcho: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			return "", grpcserver.ErrNoWorkerCapacity
 		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/echo", strings.NewReader(`{"message":"hello","timeout_ms":1000}`))
@@ -150,11 +118,11 @@ func TestEchoCommandMapsCapacityError(t *testing.T) {
 
 func TestEchoCommandMapsTimeoutError(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{
+		dispatchEcho: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			return "", grpcserver.ErrEchoTimeout
 		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/echo", strings.NewReader(`{"message":"hello","timeout_ms":1000}`))
@@ -171,14 +139,14 @@ func TestEchoCommandMapsTimeoutError(t *testing.T) {
 
 func TestEchoCommandMapsExecutionError(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{
+		dispatchEcho: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			return "", &grpcserver.CommandExecutionError{
 				Code:    "unsupported_capability",
 				Message: "echo is disabled",
 			}
 		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/echo", strings.NewReader(`{"message":"hello","timeout_ms":1000}`))
@@ -195,13 +163,10 @@ func TestEchoCommandMapsExecutionError(t *testing.T) {
 
 func TestTerminalCommandSuccess(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-			return message, nil
-		},
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
-			if req.Capability != terminalExecCapability {
-				t.Fatalf("expected capability=%q, got %q", terminalExecCapability, req.Capability)
+			if req.Capability != terminalExecCapabilityName {
+				t.Fatalf("expected capability=%q, got %q", terminalExecCapabilityName, req.Capability)
 			}
 			if req.OwnerID != testDashboardAccountID {
 				t.Fatalf("expected owner_id from token, got %q", req.OwnerID)
@@ -226,14 +191,14 @@ func TestTerminalCommandSuccess(t *testing.T) {
 			return grpcserver.SubmitTaskResult{
 				Task: grpcserver.TaskSnapshot{
 					TaskID:     "task-1",
-					Capability: terminalExecCapability,
+					Capability: terminalExecCapabilityName,
 					Status:     grpcserver.TaskStatusSucceeded,
 					ResultJSON: resultJSON,
 				},
 				Completed: true,
 			}, nil
 		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/terminal", strings.NewReader(`{"command":"pwd","create_if_missing":true}`))
@@ -270,15 +235,12 @@ func TestTerminalCommandStatusMappings(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			store := registrytest.NewStore(t)
-			handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-				dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-					return message, nil
-				},
+			handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{
 				submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 					return grpcserver.SubmitTaskResult{
 						Task: grpcserver.TaskSnapshot{
 							TaskID:       "task-1",
-							Capability:   terminalExecCapability,
+							Capability:   terminalExecCapabilityName,
 							Status:       grpcserver.TaskStatusFailed,
 							ErrorCode:    tc.errorCode,
 							ErrorMessage: "terminal command failed",
@@ -286,7 +248,7 @@ func TestTerminalCommandStatusMappings(t *testing.T) {
 						Completed: true,
 					}, nil
 				},
-			}, nil, nil)
+			})
 			router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/terminal", strings.NewReader(`{"command":"pwd"}`))
@@ -305,11 +267,7 @@ func TestTerminalCommandStatusMappings(t *testing.T) {
 
 func TestTerminalCommandRejectsInvalidInput(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-			return message, nil
-		},
-	}, nil, nil)
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/terminal", strings.NewReader(`{"command":"   ","timeout_ms":0}`))
@@ -326,13 +284,10 @@ func TestTerminalCommandRejectsInvalidInput(t *testing.T) {
 
 func TestComputerUseCommandSuccess(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-			return message, nil
-		},
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
-			if req.Capability != computerUseCapability {
-				t.Fatalf("expected capability=%q, got %q", computerUseCapability, req.Capability)
+			if req.Capability != computerUseCapabilityName {
+				t.Fatalf("expected capability=%q, got %q", computerUseCapabilityName, req.Capability)
 			}
 			if req.OwnerID != testDashboardAccountID {
 				t.Fatalf("expected owner_id from token, got %q", req.OwnerID)
@@ -357,14 +312,14 @@ func TestComputerUseCommandSuccess(t *testing.T) {
 			return grpcserver.SubmitTaskResult{
 				Task: grpcserver.TaskSnapshot{
 					TaskID:     "task-cu-1",
-					Capability: computerUseCapability,
+					Capability: computerUseCapabilityName,
 					Status:     grpcserver.TaskStatusSucceeded,
 					ResultJSON: resultJSON,
 				},
 				Completed: true,
 			}, nil
 		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/computer-use", strings.NewReader(`{"command":"pwd","worker_id":"worker-1"}`))
@@ -384,18 +339,17 @@ func TestComputerUseCommandSuccess(t *testing.T) {
 
 func TestComputerUseCommandWithoutWorkerIDReturnsWorkerList(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) { return message, nil },
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if strings.Contains(string(req.InputJSON), "worker_id") {
 				t.Fatalf("list request must not synthesize worker_id: %s", req.InputJSON)
 			}
 			return grpcserver.SubmitTaskResult{Task: grpcserver.TaskSnapshot{
-				TaskID: "task-cu-list", Capability: computerUseCapability, Status: grpcserver.TaskStatusSucceeded,
+				TaskID: "task-cu-list", Capability: computerUseCapabilityName, Status: grpcserver.TaskStatusSucceeded,
 				ResultJSON: []byte(`{"worker_list":[{"worker_id":"worker-1","node_name":"laptop","status":"offline","capabilities":[]}]}`),
 			}, Completed: true}, nil
 		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/computer-use", strings.NewReader(`{"command":"must not execute"}`))
@@ -414,10 +368,7 @@ func TestComputerUseCommandWithoutWorkerIDReturnsWorkerList(t *testing.T) {
 
 func TestComputerUseCommandIgnoresLeaseTTLField(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-			return message, nil
-		},
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if strings.Contains(string(req.InputJSON), "lease_ttl_sec") {
 				t.Fatalf("expected lease_ttl_sec to be ignored in computerUse payload, got %s", string(req.InputJSON))
@@ -432,14 +383,14 @@ func TestComputerUseCommandIgnoresLeaseTTLField(t *testing.T) {
 			return grpcserver.SubmitTaskResult{
 				Task: grpcserver.TaskSnapshot{
 					TaskID:     "task-cu-2",
-					Capability: computerUseCapability,
+					Capability: computerUseCapabilityName,
 					Status:     grpcserver.TaskStatusSucceeded,
 					ResultJSON: resultJSON,
 				},
 				Completed: true,
 			}, nil
 		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/computer-use", strings.NewReader(`{"command":"pwd","worker_id":"worker-1","lease_ttl_sec":60}`))
@@ -470,15 +421,12 @@ func TestComputerUseCommandStatusMappings(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			store := registrytest.NewStore(t)
-			handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-				dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-					return message, nil
-				},
+			handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{
 				submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 					return grpcserver.SubmitTaskResult{
 						Task: grpcserver.TaskSnapshot{
 							TaskID:       "task-cu-1",
-							Capability:   computerUseCapability,
+							Capability:   computerUseCapabilityName,
 							Status:       grpcserver.TaskStatusFailed,
 							ErrorCode:    tc.errorCode,
 							ErrorMessage: "computerUse command failed",
@@ -486,7 +434,7 @@ func TestComputerUseCommandStatusMappings(t *testing.T) {
 						Completed: true,
 					}, nil
 				},
-			}, nil, nil)
+			})
 			router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/computer-use", strings.NewReader(`{"command":"pwd","worker_id":"worker-1"}`))
@@ -505,11 +453,7 @@ func TestComputerUseCommandStatusMappings(t *testing.T) {
 
 func TestComputerUseCommandRejectsInvalidInput(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-			return message, nil
-		},
-	}, nil, nil)
+	handler := newWorkerHandlerWithDispatcher(store, 15*time.Second, &fakeDispatcher{})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/computer-use", strings.NewReader(`{"command":"   ","worker_id":"worker-1","timeout_ms":0}`))

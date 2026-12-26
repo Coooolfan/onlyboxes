@@ -17,39 +17,18 @@ type InflightStatsProvider interface {
 }
 
 type workerStatsResponse struct {
-	Total         int       `json:"total"`
-	Online        int       `json:"online"`
-	Offline       int       `json:"offline"`
-	Stale         int       `json:"stale"`
+	registry.WorkerStats
 	StaleAfterSec int       `json:"stale_after_sec"`
 	GeneratedAt   time.Time `json:"generated_at"`
 }
 
-type capabilityInflightJSON struct {
-	Name        string `json:"name"`
-	Inflight    int    `json:"inflight"`
-	MaxInflight int    `json:"max_inflight"`
-}
-
-type terminalSessionCapacityJSON struct {
-	Known             bool `json:"known"`
-	MaxActiveSessions int  `json:"max_active_sessions"`
-}
-
-type workerInflightJSON struct {
-	NodeID                  string                      `json:"node_id"`
-	ActiveSessionCount      int                         `json:"active_session_count"`
-	TerminalSessionCapacity terminalSessionCapacityJSON `json:"terminal_session_capacity"`
-	Capabilities            []capabilityInflightJSON    `json:"capabilities"`
-}
-
 type workerInflightResponse struct {
-	Workers     []workerInflightJSON `json:"workers"`
-	GeneratedAt time.Time            `json:"generated_at"`
+	Workers     []grpcserver.WorkerInflightSnapshot `json:"workers"`
+	GeneratedAt time.Time                           `json:"generated_at"`
 }
 
 func (h *WorkerHandler) WorkerStats(c *gin.Context) {
-	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
+	account, ok := requireSessionAccount(c)
 	if !ok {
 		return
 	}
@@ -61,37 +40,27 @@ func (h *WorkerHandler) WorkerStats(c *gin.Context) {
 	}
 
 	now := h.nowFn()
-	var stats registry.WorkerStats
-	if isAdmin {
-		stats = h.store.Stats(now, h.offlineTTL, time.Duration(staleAfterSec)*time.Second)
-	} else {
-		stats = h.store.StatsScoped(
-			now,
-			h.offlineTTL,
-			time.Duration(staleAfterSec)*time.Second,
-			ownerID,
-			registry.WorkerTypeSys,
-		)
+	ownerID, workerType := "", ""
+	if !account.IsAdmin {
+		ownerID, workerType = account.AccountID, registry.WorkerTypeSys
 	}
+	stats := h.store.Stats(now, h.offlineTTL, time.Duration(staleAfterSec)*time.Second, ownerID, workerType)
 	c.JSON(http.StatusOK, workerStatsResponse{
-		Total:         stats.Total,
-		Online:        stats.Online,
-		Offline:       stats.Offline,
-		Stale:         stats.Stale,
+		WorkerStats:   stats,
 		StaleAfterSec: staleAfterSec,
 		GeneratedAt:   now,
 	})
 }
 
 func (h *WorkerHandler) WorkerInflight(c *gin.Context) {
-	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
+	account, ok := requireSessionAccount(c)
 	if !ok {
 		return
 	}
 
 	if h.inflightStats == nil {
 		c.JSON(http.StatusOK, workerInflightResponse{
-			Workers:     []workerInflightJSON{},
+			Workers:     []grpcserver.WorkerInflightSnapshot{},
 			GeneratedAt: h.nowFn(),
 		})
 		return
@@ -99,36 +68,23 @@ func (h *WorkerHandler) WorkerInflight(c *gin.Context) {
 
 	snapshots := h.inflightStats.InflightStats()
 	allowedNodeIDs := map[string]struct{}{}
-	if !isAdmin {
-		for _, nodeID := range h.store.ListNodeIDsByOwnerAndType(ownerID, registry.WorkerTypeSys) {
+	if !account.IsAdmin {
+		for _, nodeID := range h.store.ListNodeIDsByOwnerAndType(account.AccountID, registry.WorkerTypeSys) {
 			allowedNodeIDs[strings.TrimSpace(nodeID)] = struct{}{}
 		}
 	}
 
-	workers := make([]workerInflightJSON, 0, len(snapshots))
+	workers := make([]grpcserver.WorkerInflightSnapshot, 0, len(snapshots))
 	for _, snap := range snapshots {
-		if !isAdmin {
+		if !account.IsAdmin {
 			if _, ok := allowedNodeIDs[strings.TrimSpace(snap.NodeID)]; !ok {
 				continue
 			}
 		}
-		entries := make([]capabilityInflightJSON, len(snap.Capabilities))
-		for j, entry := range snap.Capabilities {
-			entries[j] = capabilityInflightJSON{
-				Name:        entry.Name,
-				Inflight:    entry.Inflight,
-				MaxInflight: entry.MaxInflight,
-			}
+		if snap.Capabilities == nil {
+			snap.Capabilities = []grpcserver.CapabilityInflightEntry{}
 		}
-		workers = append(workers, workerInflightJSON{
-			NodeID:             snap.NodeID,
-			ActiveSessionCount: snap.ActiveSessionCount,
-			TerminalSessionCapacity: terminalSessionCapacityJSON{
-				Known:             snap.TerminalSessionCapacity.Known,
-				MaxActiveSessions: snap.TerminalSessionCapacity.MaxActiveSessions,
-			},
-			Capabilities: entries,
-		})
+		workers = append(workers, snap)
 	}
 	c.JSON(http.StatusOK, workerInflightResponse{
 		Workers:     workers,

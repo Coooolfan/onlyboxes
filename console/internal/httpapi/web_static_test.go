@@ -16,7 +16,7 @@ import (
 func newWebStaticTestRouter(t *testing.T) http.Handler {
 	t.Helper()
 
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	return mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 }
 
@@ -120,7 +120,7 @@ func TestEmbeddedWebFallbackDoesNotInterceptUppercaseMCP(t *testing.T) {
 }
 
 func TestRouterKeepsRedirectFixedPathDisabled(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	if router.RedirectFixedPath {

@@ -7,7 +7,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
-	"github.com/onlyboxes/onlyboxes/console/internal/registry"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -21,7 +21,7 @@ func TestRenewTerminalSessionLeaseDispatchesToBoundWorkerAndPersists(t *testing.
 	service := NewRegistryService(store, 5, 15)
 	service.nowFn = func() time.Time { return now }
 	scopedSessionID := scopeTerminalSessionID("owner-a", "session-a")
-	if err := store.UpsertConfirmedTerminalSessionRoute(context.Background(), registry.TerminalSessionRoute{
+	seedTerminalSessionRoute(t, store, sqlc.UpsertTerminalSessionRouteParams{
 		OwnerID:            "owner-a",
 		SessionID:          "session-a",
 		NodeID:             "worker-1",
@@ -29,9 +29,7 @@ func TestRenewTerminalSessionLeaseDispatchesToBoundWorkerAndPersists(t *testing.
 		LastUsedUnixMs:     now.Add(-time.Minute).UnixMilli(),
 		CreatedAtUnixMs:    now.Add(-time.Minute).UnixMilli(),
 		UpdatedAtUnixMs:    now.Add(-time.Minute).UnixMilli(),
-	}); err != nil {
-		t.Fatalf("seed terminal session route: %v", err)
-	}
+	})
 	session := newActiveSessionAt("worker-1", "connection-1", &registryv1.ConnectHello{
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalLeaseRenew, MaxInflight: 2}},
 	}, now)
@@ -75,7 +73,9 @@ func TestRenewTerminalSessionLeaseDispatchesToBoundWorkerAndPersists(t *testing.
 	if result.view.LeaseExpiresUnixMs != wantExpiry || result.view.WorkerID != "worker-1" {
 		t.Fatalf("unexpected renewed view: %#v", result.view)
 	}
-	persisted, err := store.LoadActiveTerminalSessionRoutes(context.Background(), now.UnixMilli())
+	persisted, err := store.Persistence().Queries.ListActiveTerminalSessionRoutes(context.Background(), sqlc.ListActiveTerminalSessionRoutesParams{
+		LeaseExpiresUnixMs: now.UnixMilli(),
+	})
 	if err != nil {
 		t.Fatalf("load persisted routes: %v", err)
 	}

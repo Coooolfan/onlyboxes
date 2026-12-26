@@ -6,54 +6,38 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-func insertTestAccountForEviction(t *testing.T, store *registry.Store, accountID string) {
-	t.Helper()
-	nowMS := time.Now().UnixMilli()
-	if _, err := store.Persistence().SQL.ExecContext(context.Background(), `
-		INSERT INTO accounts (
-			account_id, username, username_key, password_hash, hash_algo,
-			is_admin, created_at_unix_ms, updated_at_unix_ms
-		) VALUES (?, ?, ?, 'hash', 'test', 0, ?, ?)
-	`, accountID, accountID, accountID, nowMS, nowMS); err != nil {
-		t.Fatalf("insert account %s: %v", accountID, err)
-	}
-}
-
 func TestOfflineDeletedAccountWorkerCannotReconnect(t *testing.T) {
 	store := registrytest.NewStore(t)
-	insertTestAccountForEviction(t, store, "acc-owner")
+	registrytest.SeedAccount(t, store, "acc-owner")
 
 	svc := NewRegistryService(store, 5, 15)
-	svc.SetHasher(store.Persistence().Hasher)
 	now := time.Now()
 
 	nodeID, secret, err := svc.CreateProvisionedWorkerForOwner("acc-owner", registry.WorkerTypeSys, now, 15*time.Second)
 	if err != nil {
 		t.Fatalf("create provisioned worker: %v", err)
 	}
-	if _, ok := store.GetCredentialHash(nodeID); !ok {
+	if !hasWorkerCredential(store, nodeID) {
 		t.Fatal("expected worker credential to exist before account deletion")
 	}
 
-	// Delete the owner account while the worker is offline.
 	if _, err := store.Persistence().Queries.DeleteNonAdminAccountByID(context.Background(), "acc-owner"); err != nil {
 		t.Fatalf("delete account: %v", err)
 	}
 	svc.EvictAccountRuntime("acc-owner")
 
-	if _, ok := store.GetCredentialHash(nodeID); ok {
+	if hasWorkerCredential(store, nodeID) {
 		t.Fatal("expected offline worker credential to be rejected after owner account deletion")
 	}
 
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
-
+	client := newBufClient(t, svc)
 	stream, err := client.Connect(context.Background())
 	if err != nil {
 		t.Fatalf("open stream: %v", err)
@@ -86,8 +70,8 @@ func TestOfflineDeletedAccountWorkerCannotReconnect(t *testing.T) {
 
 func TestEvictAccountRuntimeRemovesCrossTenantRoutesOnDeletedWorker(t *testing.T) {
 	store := registrytest.NewStore(t)
-	insertTestAccountForEviction(t, store, "acc-worker-owner")
-	insertTestAccountForEviction(t, store, "acc-tenant")
+	registrytest.SeedAccount(t, store, "acc-worker-owner")
+	registrytest.SeedAccount(t, store, "acc-tenant")
 
 	svc := NewRegistryService(store, 5, 15)
 	now := time.Now()
@@ -96,7 +80,7 @@ func TestEvictAccountRuntimeRemovesCrossTenantRoutesOnDeletedWorker(t *testing.T
 		t.Fatalf("create worker: %v", err)
 	}
 
-	if err := store.UpsertConfirmedTerminalSessionRoute(context.Background(), registry.TerminalSessionRoute{
+	seedTerminalSessionRoute(t, store, sqlc.UpsertTerminalSessionRouteParams{
 		OwnerID:            "acc-tenant",
 		SessionID:          "sess-cross",
 		NodeID:             nodeID,
@@ -104,9 +88,7 @@ func TestEvictAccountRuntimeRemovesCrossTenantRoutesOnDeletedWorker(t *testing.T
 		LastUsedUnixMs:     now.UnixMilli(),
 		CreatedAtUnixMs:    now.UnixMilli(),
 		UpdatedAtUnixMs:    now.UnixMilli(),
-	}); err != nil {
-		t.Fatalf("persist cross-tenant route: %v", err)
-	}
+	})
 
 	if _, err := store.Persistence().Queries.DeleteNonAdminAccountByID(context.Background(), "acc-worker-owner"); err != nil {
 		t.Fatalf("delete owner account: %v", err)
@@ -129,7 +111,6 @@ func TestExecuteTaskClosesRuntimeWhenTaskRowCascadeDeleted(t *testing.T) {
 	}
 	svc.setTaskRuntime("deleted-task-id", record)
 
-	// Row does not exist in DB (simulating ON DELETE CASCADE right before dispatch).
 	svc.executeTask(ctx, "deleted-task-id", "acc-deleted", "echo", []byte(`{}`), 0, "")
 
 	select {
@@ -172,10 +153,9 @@ func TestConnectDoesNotResurrectWorkerDeletedConcurrently(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			store := registrytest.NewStore(t)
-			insertTestAccountForEviction(t, store, "acc-owner")
+			registrytest.SeedAccount(t, store, "acc-owner")
 
 			svc := NewRegistryService(store, 5, 15)
-			svc.SetHasher(store.Persistence().Hasher)
 			now := time.Now()
 
 			nodeID, secret, err := svc.CreateProvisionedWorkerForOwner("acc-owner", registry.WorkerTypeSys, now, 15*time.Second)
@@ -183,16 +163,12 @@ func TestConnectDoesNotResurrectWorkerDeletedConcurrently(t *testing.T) {
 				t.Fatalf("create provisioned worker: %v", err)
 			}
 
-			// Simulate deletion occurring after Connect authenticated the credential
-			// and before Connect persists the registration via Store.Upsert.
 			svc.newSessionIDFn = func() (string, error) {
 				tc.deleteRow(t, svc, store, nodeID)
 				return "session-after-delete", nil
 			}
 
-			client, cleanup := newBufClient(t, svc)
-			defer cleanup()
-
+			client := newBufClient(t, svc)
 			stream, err := client.Connect(context.Background())
 			if err != nil {
 				t.Fatalf("open stream: %v", err)
@@ -230,11 +206,10 @@ func TestConnectDoesNotResurrectWorkerDeletedConcurrently(t *testing.T) {
 
 func TestEvictAccountRuntimeCancelsInflightTaskOnSharedNormalWorker(t *testing.T) {
 	store := registrytest.NewStore(t)
-	insertTestAccountForEviction(t, store, "acc-admin")
-	insertTestAccountForEviction(t, store, "acc-tenant")
+	registrytest.SeedAccount(t, store, "acc-admin")
+	registrytest.SeedAccount(t, store, "acc-tenant")
 
 	svc := NewRegistryService(store, 5, 15)
-	svc.SetHasher(store.Persistence().Hasher)
 	now := time.Now()
 
 	nodeID, secret, err := svc.CreateProvisionedWorkerForOwner("acc-admin", registry.WorkerTypeNormal, now, 15*time.Second)
@@ -242,10 +217,8 @@ func TestEvictAccountRuntimeCancelsInflightTaskOnSharedNormalWorker(t *testing.T
 		t.Fatalf("create normal worker: %v", err)
 	}
 
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
-
-	stream, _, err := connectWorker(client, nodeID, secret, "", []string{"echo"})
+	client := newBufClient(t, svc)
+	stream, _, err := connectWorker(client, nodeID, secret, []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect normal worker: %v", err)
 	}
@@ -291,7 +264,6 @@ func TestEvictAccountRuntimeCancelsInflightTaskOnSharedNormalWorker(t *testing.T
 		t.Fatal("timed out waiting for worker to receive task command")
 	}
 
-	// Delete the tenant account and evict its runtime state.
 	if _, err := store.Persistence().Queries.DeleteNonAdminAccountByID(context.Background(), "acc-tenant"); err != nil {
 		t.Fatalf("delete tenant account: %v", err)
 	}
@@ -326,8 +298,8 @@ func TestEvictAccountRuntimeCancelsInflightTaskOnSharedNormalWorker(t *testing.T
 
 func TestEvictAccountRuntimeDoesNotEvictWorkersOnDBError(t *testing.T) {
 	store := registrytest.NewStore(t)
-	insertTestAccountForEviction(t, store, "acc-other")
-	insertTestAccountForEviction(t, store, "acc-deleted")
+	registrytest.SeedAccount(t, store, "acc-other")
+	registrytest.SeedAccount(t, store, "acc-deleted")
 
 	svc := NewRegistryService(store, 5, 15)
 	now := time.Now()
@@ -349,11 +321,9 @@ func TestEvictAccountRuntimeDoesNotEvictWorkersOnDBError(t *testing.T) {
 		NodeID:          nodeID,
 		ReservationID:   1,
 		ProvisionalUses: 1,
-		LastUsedUnixMs:  now.UnixMilli(),
 	}
 	svc.terminalRoutesMu.Unlock()
 
-	// Close the underlying SQL handle to simulate a DB failure during lookup.
 	if err := store.Persistence().Close(); err != nil {
 		t.Fatalf("close db: %v", err)
 	}

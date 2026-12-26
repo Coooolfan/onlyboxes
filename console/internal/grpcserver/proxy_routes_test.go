@@ -88,8 +88,7 @@ func TestRejectedProxyReconnectDoesNotChangeTerminalRouteRecoveryState(t *testin
 	existingSession.markRecoveryComplete()
 	service.swapSession(existingSession)
 
-	client, cleanup := newBufClient(t, service)
-	defer cleanup()
+	client := newBufClient(t, service)
 	stream, err := client.Connect(context.Background())
 	if err != nil {
 		t.Fatalf("connect failed: %v", err)

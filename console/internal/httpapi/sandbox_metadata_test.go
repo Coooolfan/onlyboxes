@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -22,11 +21,7 @@ func TestSandboxMetadataAllowsJITToken(t *testing.T) {
 		{Name: "terminalExec", MaxInflight: 4},
 		{Name: "terminalResource", MaxInflight: 2},
 	})
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-			return message, nil
-		},
-	}, nil, nil)
+	handler := NewWorkerHandler(store, 15*time.Second, nil)
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), auth, nil)
 
@@ -46,13 +41,13 @@ func TestSandboxMetadataAllowsJITToken(t *testing.T) {
 	if body.Provider != sandboxProviderName {
 		t.Fatalf("expected provider %q, got %q", sandboxProviderName, body.Provider)
 	}
-	if !metadataCapabilityAvailable(body.Capabilities, "terminalExec") {
+	if !findMetadataCapability(body.Capabilities, "terminalExec").Available {
 		t.Fatalf("expected terminalExec capability to be available: %#v", body.Capabilities)
 	}
-	if !metadataCapabilityAvailable(body.Capabilities, "terminalResource") {
+	if !findMetadataCapability(body.Capabilities, "terminalResource").Available {
 		t.Fatalf("expected terminalResource capability to be available: %#v", body.Capabilities)
 	}
-	if metadataCapabilityAvailable(body.Capabilities, "computerUse") {
+	if findMetadataCapability(body.Capabilities, "computerUse").Available {
 		t.Fatalf("did not expect computerUse to be available without caller-owned worker-sys")
 	}
 }
@@ -76,11 +71,7 @@ func TestSandboxMetadataScopesWorkerSysCapabilitiesByJITAccount(t *testing.T) {
 	seedWorkerForSandboxMetadata(t, store, "node-sys-other", now, "acc-other", registry.WorkerTypeSys, []registry.CapabilityDeclaration{
 		{Name: "computerUse", MaxInflight: 1},
 	})
-	handler := NewWorkerHandler(store, 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-			return message, nil
-		},
-	}, nil, nil)
+	handler := NewWorkerHandler(store, 15*time.Second, nil)
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), auth, nil)
 
@@ -97,13 +88,14 @@ func TestSandboxMetadataScopesWorkerSysCapabilitiesByJITAccount(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if !metadataCapabilityAvailable(body.Capabilities, "computerUse") {
+	computerUseCap := findMetadataCapability(body.Capabilities, "computerUse")
+	if !computerUseCap.Available {
 		t.Fatalf("expected caller-owned computerUse to be available: %#v", body.Capabilities)
 	}
-	if got := metadataCapabilityOnlineNodes(body.Capabilities, "computerUse"); got != 1 {
-		t.Fatalf("expected one scoped computerUse node, got %d", got)
+	if computerUseCap.OnlineNodes != 1 {
+		t.Fatalf("expected one scoped computerUse node, got %d", computerUseCap.OnlineNodes)
 	}
-	if !metadataCapabilityAvailable(body.Capabilities, "readImage") {
+	if !findMetadataCapability(body.Capabilities, "readImage").Available {
 		t.Fatalf("expected caller-owned readImage to be available: %#v", body.Capabilities)
 	}
 }
@@ -117,11 +109,7 @@ func TestSandboxMetadataComputesCapabilityMaxInflightFromRequestSnapshot(t *test
 	seedWorkerForSandboxMetadata(t, store, "node-terminal", now, "", registry.WorkerTypeNormal, []registry.CapabilityDeclaration{
 		{Name: "terminalExec", MaxInflight: 4},
 	})
-	handler := NewWorkerHandler(store, offlineTTL, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-			return message, nil
-		},
-	}, nil, nil)
+	handler := NewWorkerHandler(store, offlineTTL, nil)
 	nowCalls := 0
 	handler.nowFn = func() time.Time {
 		nowCalls++
@@ -145,20 +133,17 @@ func TestSandboxMetadataComputesCapabilityMaxInflightFromRequestSnapshot(t *test
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if got := metadataCapabilityOnlineNodes(body.Capabilities, "terminalExec"); got != 1 {
-		t.Fatalf("expected one terminalExec node, got %d", got)
+	terminalCap := findMetadataCapability(body.Capabilities, "terminalExec")
+	if terminalCap.OnlineNodes != 1 {
+		t.Fatalf("expected one terminalExec node, got %d", terminalCap.OnlineNodes)
 	}
-	if got := metadataCapabilityMaxInflight(body.Capabilities, "terminalExec"); got != 4 {
-		t.Fatalf("expected terminalExec max inflight from request snapshot, got %d", got)
+	if terminalCap.MaxInflight != 4 {
+		t.Fatalf("expected terminalExec max inflight from request snapshot, got %d", terminalCap.MaxInflight)
 	}
 }
 
 func TestSandboxMetadataRequiresExecutionToken(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, &fakeEchoDispatcher{
-		dispatch: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
-			return message, nil
-		},
-	}, nil, nil)
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/sandbox/metadata", nil)
@@ -190,7 +175,7 @@ func seedWorkerForSandboxMetadata(t *testing.T, store *registry.Store, nodeID st
 		})
 	}
 
-	if err := store.Upsert(&registryv1.ConnectHello{
+	if err := registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{
 		NodeId:       nodeID,
 		NodeName:     nodeID,
 		ExecutorKind: "test",
@@ -201,29 +186,11 @@ func seedWorkerForSandboxMetadata(t *testing.T, store *registry.Store, nodeID st
 	}
 }
 
-func metadataCapabilityAvailable(capabilities []sandboxMetadataCapability, name string) bool {
+func findMetadataCapability(capabilities []sandboxMetadataCapability, name string) sandboxMetadataCapability {
 	for _, capability := range capabilities {
 		if capability.Name == name {
-			return capability.Available
+			return capability
 		}
 	}
-	return false
-}
-
-func metadataCapabilityOnlineNodes(capabilities []sandboxMetadataCapability, name string) int {
-	for _, capability := range capabilities {
-		if capability.Name == name {
-			return capability.OnlineNodes
-		}
-	}
-	return 0
-}
-
-func metadataCapabilityMaxInflight(capabilities []sandboxMetadataCapability, name string) int {
-	for _, capability := range capabilities {
-		if capability.Name == name {
-			return capability.MaxInflight
-		}
-	}
-	return 0
+	return sandboxMetadataCapability{}
 }

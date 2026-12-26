@@ -12,18 +12,10 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 )
 
-func (s *Store) Upsert(req *registryv1.ConnectHello, now time.Time) error {
-	return s.upsert(req, now, false, "")
-}
-
 // UpsertIfCredentialExists atomically verifies inside the write transaction
 // that the worker credential and worker_nodes row still exist before updating
 // the registration, preventing a concurrent deletion from being resurrected.
 func (s *Store) UpsertIfCredentialExists(req *registryv1.ConnectHello, expectedSecretHash string, now time.Time) error {
-	return s.upsert(req, now, true, strings.TrimSpace(expectedSecretHash))
-}
-
-func (s *Store) upsert(req *registryv1.ConnectHello, now time.Time, requireCredential bool, expectedSecretHash string) error {
 	if s == nil || s.db == nil || s.queries == nil {
 		return errors.New("registry store is unavailable")
 	}
@@ -36,55 +28,47 @@ func (s *Store) upsert(req *registryv1.ConnectHello, now time.Time, requireCrede
 	if nodeID == "" {
 		return errors.New("node_id is required")
 	}
+	expectedSecretHash = strings.TrimSpace(expectedSecretHash)
 	nodeName := strings.TrimSpace(req.GetNodeName())
 	labels := stripReservedWorkerLabels(req.GetLabels())
 	capabilities := cloneProtoCapabilities(req.GetCapabilities())
 	nowMS := now.UnixMilli()
 
 	return s.db.WithTx(ctx, func(q *sqlc.Queries) error {
-		if requireCredential {
-			cred, err := q.GetWorkerCredentialByNode(ctx, nodeID)
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrWorkerCredentialMissing
-			}
-			if err != nil {
-				return err
-			}
-			secretHash := strings.TrimSpace(cred.SecretHash)
-			if secretHash == "" || (expectedSecretHash != "" && secretHash != expectedSecretHash) {
-				return ErrWorkerCredentialMissing
-			}
+		cred, err := q.GetWorkerCredentialByNode(ctx, nodeID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrWorkerCredentialMissing
+		}
+		if err != nil {
+			return err
+		}
+		secretHash := strings.TrimSpace(cred.SecretHash)
+		if secretHash == "" || (expectedSecretHash != "" && secretHash != expectedSecretHash) {
+			return ErrWorkerCredentialMissing
 		}
 
 		existingNode, err := q.GetWorkerNodeByID(ctx, nodeID)
-		hasExisting := err == nil
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if requireCredential && !hasExisting {
+		if errors.Is(err, sql.ErrNoRows) {
 			return ErrWorkerCredentialMissing
 		}
+		if err != nil {
+			return err
+		}
 		resolvedNodeName := nodeName
-		if resolvedNodeName == "" && hasExisting {
+		if resolvedNodeName == "" {
 			resolvedNodeName = existingNode.NodeName
 		}
 
 		provisioned := int64(0)
-		var ownerID sql.NullString
-		workerType := ""
-		if hasExisting {
-			ownerID = existingNode.OwnerID
-			workerType = existingNode.WorkerType
-			if existingNode.Provisioned != 0 {
-				provisioned = 1
-			}
+		if existingNode.Provisioned != 0 {
+			provisioned = 1
 		}
 
 		if err := q.UpsertWorkerNode(ctx, sqlc.UpsertWorkerNodeParams{
 			NodeID:             nodeID,
 			Provisioned:        provisioned,
-			OwnerID:            ownerID,
-			WorkerType:         workerType,
+			OwnerID:            existingNode.OwnerID,
+			WorkerType:         existingNode.WorkerType,
 			NodeName:           resolvedNodeName,
 			ExecutorKind:       req.GetExecutorKind(),
 			Version:            req.GetVersion(),
@@ -137,7 +121,8 @@ func (s *Store) SeedProvisionedWorker(worker ProvisionedWorker, now time.Time, o
 	registeredMS := now.UnixMilli()
 	lastSeenMS := lastSeenAt.UnixMilli()
 	nodeName := fmt.Sprintf("worker-%s", shortNodeID(nodeID))
-	ownerID := nullableOwnerID(worker.OwnerID)
+	trimmedOwnerID := strings.TrimSpace(worker.OwnerID)
+	ownerID := sql.NullString{String: trimmedOwnerID, Valid: trimmedOwnerID != ""}
 	workerType := NormalizeWorkerType(worker.WorkerType)
 
 	inserted, err := s.queries.InsertProvisionedWorkerNodeIfAbsent(context.Background(), sqlc.InsertProvisionedWorkerNodeIfAbsentParams{

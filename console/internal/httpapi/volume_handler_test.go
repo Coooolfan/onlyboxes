@@ -20,7 +20,7 @@ func TestVolumeAPIUsesExecutionTokenAndAccountScope(t *testing.T) {
 	seedTestAccount(t, auth.DB.Queries, "acc-other", "other", "other-password", false)
 	tokenA, tokenB := "te:test-volume-a", "te:test-volume-b"
 	for owner, token := range map[string]string{testDashboardAccountID: tokenA, "acc-other": tokenB} {
-		if _, _, err := auth.MCPAuth.createToken(context.Background(), owner, "volume-test", &token); err != nil {
+		if _, err := auth.MCPAuth.createToken(context.Background(), owner, "volume-test", &token); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -29,8 +29,7 @@ func TestVolumeAPIUsesExecutionTokenAndAccountScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := grpcserver.NewRegistryService(store, 5, 15)
-	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc)
-	handler.SetRegistryService(svc)
+	handler := NewWorkerHandler(store, 15*time.Second, svc)
 	router := mustNewRouter(t, handler, auth.ConsoleAuth, auth.MCPAuth, auth.APIKeyAuth)
 
 	request := func(method, path, token, body string, want int) *httptest.ResponseRecorder {

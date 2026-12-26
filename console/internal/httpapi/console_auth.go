@@ -1,9 +1,12 @@
 package httpapi
 
 import (
+	"cmp"
 	"errors"
+	"strings"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/console/internal/buildinfo"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 )
@@ -67,13 +70,6 @@ type SessionAccount struct {
 	IsAdmin   bool   `json:"is_admin"`
 }
 
-type accountSessionState struct {
-	Account   SessionAccount
-	ExpiresAt time.Time
-}
-
-type accountContextKey struct{}
-
 type ConsoleAuth struct {
 	queries              *sqlc.Queries
 	db                   *persistence.DB
@@ -115,13 +111,6 @@ type accountListItem struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-type accountListResponse struct {
-	Items    []accountListItem `json:"items"`
-	Total    int               `json:"total"`
-	Page     int               `json:"page"`
-	PageSize int               `json:"page_size"`
-}
-
 type createAccountInput struct {
 	Username string
 	Password string
@@ -137,32 +126,27 @@ type createdAccount struct {
 	UpdatedAt time.Time
 }
 
-type accountInsertConflict int
+func consoleVersion() string {
+	return cmp.Or(strings.TrimSpace(buildinfo.Version), "dev")
+}
 
-const (
-	accountInsertConflictUnknown accountInsertConflict = iota
-	accountInsertConflictAccountID
-	accountInsertConflictUsernameKey
-)
+func nowFrom(fn func() time.Time) time.Time {
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
 
-func NewConsoleAuth(queries *sqlc.Queries, registrationEnabled bool) (*ConsoleAuth, error) {
-	if queries == nil {
+func NewConsoleAuth(db *persistence.DB, registrationEnabled bool) (*ConsoleAuth, error) {
+	if db == nil || db.Queries == nil {
 		return nil, ErrConsoleQueriesRequired
 	}
 	return &ConsoleAuth{
-		queries:             queries,
+		queries:             db.Queries,
+		db:                  db,
 		registrationEnabled: registrationEnabled,
 		nowFn:               time.Now,
 	}, nil
-}
-
-// SetPersistenceDB wires a *persistence.DB into ConsoleAuth so it can ensure
-// JIT-derived accounts when authenticating dashboard JIT tokens.
-func (a *ConsoleAuth) SetPersistenceDB(db *persistence.DB) {
-	if a == nil {
-		return
-	}
-	a.db = db
 }
 
 func (a *ConsoleAuth) SetAccountDeletedHook(fn func(string)) {
@@ -181,9 +165,19 @@ func (a *ConsoleAuth) SetDashboardJITSigningKey(key string) {
 	if a == nil {
 		return
 	}
-	verifier := newDashboardJITTokenVerifier(key)
+	verifier := newJITTokenVerifier(key, dashboardJitTokenPrefix, dashboardJitScope)
 	if verifier != nil {
 		verifier.nowFn = a.nowFn
 	}
 	a.dashboardJITVerifier = verifier
+}
+
+func (a *ConsoleAuth) sessionResponse(account SessionAccount) accountSessionResponse {
+	return accountSessionResponse{
+		Authenticated:       true,
+		Account:             account,
+		RegistrationEnabled: a.registrationEnabled,
+		ConsoleVersion:      consoleVersion(),
+		ConsoleRepoURL:      buildinfo.RepoURL,
+	}
 }

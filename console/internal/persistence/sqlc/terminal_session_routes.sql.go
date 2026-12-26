@@ -22,24 +22,6 @@ func (q *Queries) DeleteExpiredTerminalSessionRoutes(ctx context.Context, leaseE
 	return result.RowsAffected()
 }
 
-const deleteTerminalSessionRouteByOwnerAndSession = `-- name: DeleteTerminalSessionRouteByOwnerAndSession :execrows
-DELETE FROM terminal_session_routes
-WHERE owner_id = ? AND session_id = ?
-`
-
-type DeleteTerminalSessionRouteByOwnerAndSessionParams struct {
-	OwnerID   string `json:"owner_id"`
-	SessionID string `json:"session_id"`
-}
-
-func (q *Queries) DeleteTerminalSessionRouteByOwnerAndSession(ctx context.Context, arg DeleteTerminalSessionRouteByOwnerAndSessionParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, deleteTerminalSessionRouteByOwnerAndSession, arg.OwnerID, arg.SessionID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
 const deleteTerminalSessionRouteBySessionAndNode = `-- name: DeleteTerminalSessionRouteBySessionAndNode :execrows
 DELETE FROM terminal_session_routes
 WHERE owner_id = ? AND session_id = ? AND node_id = ?
@@ -116,12 +98,17 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM terminal_session_routes
-WHERE lease_expires_unix_ms > ?
-ORDER BY node_id ASC, owner_id ASC, session_id ASC
+WHERE (?1 = '' OR owner_id = ?1) AND lease_expires_unix_ms > ?2
+ORDER BY created_at_unix_ms DESC, owner_id ASC, session_id ASC
 `
 
-func (q *Queries) ListActiveTerminalSessionRoutes(ctx context.Context, leaseExpiresUnixMs int64) ([]TerminalSessionRoute, error) {
-	rows, err := q.db.QueryContext(ctx, listActiveTerminalSessionRoutes, leaseExpiresUnixMs)
+type ListActiveTerminalSessionRoutesParams struct {
+	OwnerID            string `json:"owner_id"`
+	LeaseExpiresUnixMs int64  `json:"lease_expires_unix_ms"`
+}
+
+func (q *Queries) ListActiveTerminalSessionRoutes(ctx context.Context, arg ListActiveTerminalSessionRoutesParams) ([]TerminalSessionRoute, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveTerminalSessionRoutes, arg.OwnerID, arg.LeaseExpiresUnixMs)
 	if err != nil {
 		return nil, err
 	}
@@ -172,56 +159,6 @@ type ListActiveTerminalSessionRoutesByNodeParams struct {
 
 func (q *Queries) ListActiveTerminalSessionRoutesByNode(ctx context.Context, arg ListActiveTerminalSessionRoutesByNodeParams) ([]TerminalSessionRoute, error) {
 	rows, err := q.db.QueryContext(ctx, listActiveTerminalSessionRoutesByNode, arg.NodeID, arg.LeaseExpiresUnixMs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []TerminalSessionRoute
-	for rows.Next() {
-		var i TerminalSessionRoute
-		if err := rows.Scan(
-			&i.OwnerID,
-			&i.SessionID,
-			&i.NodeID,
-			&i.LeaseExpiresUnixMs,
-			&i.LastUsedUnixMs,
-			&i.CreatedAtUnixMs,
-			&i.UpdatedAtUnixMs,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listActiveTerminalSessionRoutesByOwner = `-- name: ListActiveTerminalSessionRoutesByOwner :many
-SELECT
-    owner_id,
-    session_id,
-    node_id,
-    lease_expires_unix_ms,
-    last_used_unix_ms,
-    created_at_unix_ms,
-    updated_at_unix_ms
-FROM terminal_session_routes
-WHERE owner_id = ? AND lease_expires_unix_ms > ?
-ORDER BY created_at_unix_ms DESC, session_id ASC
-`
-
-type ListActiveTerminalSessionRoutesByOwnerParams struct {
-	OwnerID            string `json:"owner_id"`
-	LeaseExpiresUnixMs int64  `json:"lease_expires_unix_ms"`
-}
-
-func (q *Queries) ListActiveTerminalSessionRoutesByOwner(ctx context.Context, arg ListActiveTerminalSessionRoutesByOwnerParams) ([]TerminalSessionRoute, error) {
-	rows, err := q.db.QueryContext(ctx, listActiveTerminalSessionRoutesByOwner, arg.OwnerID, arg.LeaseExpiresUnixMs)
 	if err != nil {
 		return nil, err
 	}

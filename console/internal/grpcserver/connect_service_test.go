@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,48 +14,13 @@ import (
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"google.golang.org/grpc/test/bufconn"
 )
-
-func newBufClient(t *testing.T, svc registryv1.WorkerRegistryServiceServer) (registryv1.WorkerRegistryServiceClient, func()) {
-	t.Helper()
-
-	listener := bufconn.Listen(1024 * 1024)
-	server := grpc.NewServer()
-	registryv1.RegisterWorkerRegistryServiceServer(server, svc)
-	go func() {
-		_ = server.Serve(listener)
-	}()
-
-	dialer := func(context.Context, string) (net.Conn, error) {
-		return listener.Dial()
-	}
-
-	conn, err := grpc.NewClient(
-		"passthrough:///bufnet",
-		grpc.WithContextDialer(dialer),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-	if err != nil {
-		t.Fatalf("failed to dial bufnet: %v", err)
-	}
-
-	cleanup := func() {
-		_ = conn.Close()
-		server.Stop()
-		_ = listener.Close()
-	}
-	return registryv1.NewWorkerRegistryServiceClient(conn), cleanup
-}
 
 func TestConnectRejectsFirstFrameWithoutHello(t *testing.T) {
 	svc := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
 	stream, err := client.Connect(context.Background())
 	if err != nil {
@@ -83,8 +47,7 @@ func TestConnectRejectsFirstFrameWithoutHello(t *testing.T) {
 
 func TestConnectRejectsUnknownWorkerID(t *testing.T) {
 	svc := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
 	hello := &registryv1.ConnectHello{
 		NodeId:       "unknown-node",
@@ -119,14 +82,13 @@ func TestCreateProvisionedWorkerAllowsDynamicConnect(t *testing.T) {
 	if strings.TrimSpace(workerID) == "" || strings.TrimSpace(workerSecret) == "" {
 		t.Fatalf("expected non-empty worker_id and worker_secret")
 	}
-	if _, ok := store.GetCredentialHash(workerID); !ok {
+	if !hasWorkerCredential(store, workerID) {
 		t.Fatalf("expected secret lookup for worker %s", workerID)
 	}
 
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, _, err := connectWorker(client, workerID, workerSecret, "nonce-dynamic", []string{"echo"})
+	stream, _, err := connectWorker(client, workerID, workerSecret, []string{"echo"})
 	if err != nil {
 		t.Fatalf("dynamic worker connect failed: %v", err)
 	}
@@ -208,10 +170,9 @@ func TestDeleteProvisionedWorkerDisconnectsSessionAndRevokesCredential(t *testin
 		t.Fatalf("create provisioned worker failed: %v", err)
 	}
 
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, _, err := connectWorker(client, workerID, workerSecret, "nonce-delete-1", []string{"echo"})
+	stream, _, err := connectWorker(client, workerID, workerSecret, []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
@@ -219,7 +180,7 @@ func TestDeleteProvisionedWorkerDisconnectsSessionAndRevokesCredential(t *testin
 	if removed, err := svc.DeleteProvisionedWorker(workerID); err != nil || !removed {
 		t.Fatalf("expected delete to return true, removed=%t err=%v", removed, err)
 	}
-	if _, ok := store.GetCredentialHash(workerID); ok {
+	if hasWorkerCredential(store, workerID) {
 		t.Fatalf("expected credential to be revoked")
 	}
 
@@ -237,7 +198,7 @@ func TestDeleteProvisionedWorkerDisconnectsSessionAndRevokesCredential(t *testin
 		t.Fatalf("expected PermissionDenied after delete, got %v", err)
 	}
 
-	_, _, err = connectWorker(client, workerID, workerSecret, "nonce-delete-2", []string{"echo"})
+	_, _, err = connectWorker(client, workerID, workerSecret, []string{"echo"})
 	if status.Code(err) != codes.Unauthenticated {
 		t.Fatalf("expected Unauthenticated on reconnect after delete, got %v", err)
 	}
@@ -245,8 +206,7 @@ func TestDeleteProvisionedWorkerDisconnectsSessionAndRevokesCredential(t *testin
 
 func TestConnectRejectsInvalidWorkerSecret(t *testing.T) {
 	svc := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
 	hello := &registryv1.ConnectHello{
 		NodeId:       "node-1",
@@ -271,10 +231,9 @@ func TestConnectRejectsInvalidWorkerSecret(t *testing.T) {
 
 func TestConnectAcceptsHelloWithoutLegacyAuthFields(t *testing.T) {
 	svc := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, sessionID, err := connectWorker(client, "node-1", "secret-1", "nonce-legacy", []string{"echo"})
+	stream, sessionID, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
@@ -300,10 +259,9 @@ func TestConnectRejectsWorkerSysNonAllowedCapability(t *testing.T) {
 	}
 
 	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-sys": "secret-sys"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	_, _, err := connectWorker(client, "node-sys", "secret-sys", "nonce-sys-invalid-capability", []string{computerUseCapabilityDeclared, "echo"})
+	_, _, err := connectWorker(client, "node-sys", "secret-sys", []string{computerUseCapabilityDeclared, "echo"})
 	if status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("expected PermissionDenied, got %v", err)
 	}
@@ -350,10 +308,9 @@ func TestConnectWorkerSysAllowsSubsetOfAllowedCapabilities(t *testing.T) {
 			}
 
 			svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-sys": "secret-sys"}, 5, 15)
-			client, cleanup := newBufClient(t, svc)
-			defer cleanup()
+			client := newBufClient(t, svc)
 
-			stream, _, err := connectWorker(client, "node-sys", "secret-sys", "nonce-sys-subset", tt.capabilities)
+			stream, _, err := connectWorker(client, "node-sys", "secret-sys", tt.capabilities)
 			if err != nil {
 				t.Fatalf("connect worker failed: %v", err)
 			}
@@ -388,10 +345,9 @@ func TestConnectRejectsWorkerSysWithoutAllowedCapability(t *testing.T) {
 	}
 
 	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-sys": "secret-sys"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	_, _, err := connectWorker(client, "node-sys", "secret-sys", "nonce-sys-no-capability", nil)
+	_, _, err := connectWorker(client, "node-sys", "secret-sys", nil)
 	if status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("expected PermissionDenied, got %v", err)
 	}
@@ -413,14 +369,12 @@ func TestConnectWorkerSysDefaultsAllowedCapabilityMaxInflight(t *testing.T) {
 	}
 
 	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-sys": "secret-sys"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
 	stream, _, err := connectWorker(
 		client,
 		"node-sys",
 		"secret-sys",
-		"nonce-sys-required-capabilities",
 		[]string{computerUseCapabilityDeclared, readImageCapabilityDeclared},
 	)
 	if err != nil {
@@ -453,10 +407,9 @@ func TestConnectAndHeartbeatSuccess(t *testing.T) {
 	svc.newSessionIDFn = func() (string, error) {
 		return "session-1", nil
 	}
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, sessionID, err := connectWorker(client, "node-1", "secret-1", "nonce-1", []string{"echo"})
+	stream, sessionID, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
@@ -464,24 +417,10 @@ func TestConnectAndHeartbeatSuccess(t *testing.T) {
 		t.Fatalf("expected session-1, got %s", sessionID)
 	}
 
-	if err := stream.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_Heartbeat{
-			Heartbeat: &registryv1.HeartbeatFrame{
-				NodeId:    "node-1",
-				SessionId: sessionID,
-			},
-		},
-	}); err != nil {
-		t.Fatalf("send heartbeat failed: %v", err)
-	}
-
-	heartbeatResp, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv heartbeat ack failed: %v", err)
-	}
-	if heartbeatResp.GetHeartbeatAck() == nil {
-		t.Fatalf("expected heartbeat_ack, got %#v", heartbeatResp.GetPayload())
-	}
+	sendHeartbeatAndExpectAck(t, stream, &registryv1.HeartbeatFrame{
+		NodeId:    "node-1",
+		SessionId: sessionID,
+	})
 }
 
 func TestConnectReturnsInternalWhenStoreUpsertFails(t *testing.T) {
@@ -497,8 +436,7 @@ END`,
 	); err != nil {
 		t.Fatalf("create trigger: %v", err)
 	}
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
 	stream, err := client.Connect(context.Background())
 	if err != nil {
@@ -532,7 +470,7 @@ func TestHandleHeartbeatReturnsDeadlineExceededWhenControlQueueFull(t *testing.T
 		NodeId:       "node-1",
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: "echo"}},
 	}
-	if err := svc.store.Upsert(hello, now); err != nil {
+	if err := registrytest.UpsertWorker(t, svc.store, hello, now); err != nil {
 		t.Fatalf("seed store upsert failed: %v", err)
 	}
 
@@ -568,10 +506,9 @@ func TestConnectReplacesOldSession(t *testing.T) {
 		return session, nil
 	}
 
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	streamA, sessionA, err := connectWorker(client, "node-1", "secret-1", "nonce-a", []string{"echo"})
+	streamA, sessionA, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker A failed: %v", err)
 	}
@@ -579,7 +516,7 @@ func TestConnectReplacesOldSession(t *testing.T) {
 		t.Fatalf("expected session-a, got %s", sessionA)
 	}
 
-	streamB, sessionB, err := connectWorker(client, "node-1", "secret-1", "nonce-b", []string{"echo"})
+	streamB, sessionB, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker B failed: %v", err)
 	}
@@ -601,24 +538,10 @@ func TestConnectReplacesOldSession(t *testing.T) {
 		t.Fatalf("expected FailedPrecondition for old session, got %v", err)
 	}
 
-	if err := streamB.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_Heartbeat{
-			Heartbeat: &registryv1.HeartbeatFrame{
-				NodeId:    "node-1",
-				SessionId: sessionB,
-			},
-		},
-	}); err != nil {
-		t.Fatalf("send latest-session heartbeat failed: %v", err)
-	}
-
-	respHeartbeat, err := streamB.Recv()
-	if err != nil {
-		t.Fatalf("recv latest-session heartbeat ack failed: %v", err)
-	}
-	if respHeartbeat.GetHeartbeatAck() == nil {
-		t.Fatalf("expected heartbeat_ack, got %#v", respHeartbeat.GetPayload())
-	}
+	sendHeartbeatAndExpectAck(t, streamB, &registryv1.HeartbeatFrame{
+		NodeId:    "node-1",
+		SessionId: sessionB,
+	})
 }
 
 func TestConnectRejectsNewSessionWhenConflictPolicyIsReject(t *testing.T) {
@@ -631,16 +554,15 @@ func TestConnectRejectsNewSessionWhenConflictPolicyIsReject(t *testing.T) {
 		return session, nil
 	}
 
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	streamA, sessionA, err := connectWorker(client, "node-1", "secret-1", "nonce-a", []string{"echo"})
+	streamA, sessionA, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker A failed: %v", err)
 	}
 	defer streamA.CloseSend()
 
-	_, _, err = connectWorker(client, "node-1", "secret-1", "nonce-b", []string{"echo"})
+	_, _, err = connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("expected FailedPrecondition for conflicting connection, got %v", err)
 	}
@@ -648,23 +570,10 @@ func TestConnectRejectsNewSessionWhenConflictPolicyIsReject(t *testing.T) {
 		t.Fatalf("expected original session %q to remain active, got %#v", sessionA, current)
 	}
 
-	if err := streamA.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_Heartbeat{
-			Heartbeat: &registryv1.HeartbeatFrame{
-				NodeId:    "node-1",
-				SessionId: sessionA,
-			},
-		},
-	}); err != nil {
-		t.Fatalf("send original-session heartbeat failed: %v", err)
-	}
-	response, err := streamA.Recv()
-	if err != nil {
-		t.Fatalf("recv original-session heartbeat ack failed: %v", err)
-	}
-	if response.GetHeartbeatAck() == nil {
-		t.Fatalf("expected heartbeat_ack, got %#v", response.GetPayload())
-	}
+	sendHeartbeatAndExpectAck(t, streamA, &registryv1.HeartbeatFrame{
+		NodeId:    "node-1",
+		SessionId: sessionA,
+	})
 }
 
 func TestConnectRejectPolicyAllowsReconnectAfterHeartbeatExpiry(t *testing.T) {
@@ -673,40 +582,28 @@ func TestConnectRejectPolicyAllowsReconnectAfterHeartbeatExpiry(t *testing.T) {
 	start := time.Now()
 	var elapsed atomic.Int64
 	svc.nowFn = func() time.Time { return start.Add(time.Duration(elapsed.Load()) * time.Second) }
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	streamA, sessionA, err := connectWorker(client, "node-1", "secret-1", "", []string{"echo"})
+	streamA, sessionA, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	sendHeartbeat := func(stream grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse], sessionID string) {
+	sendHeartbeat := func(stream workerConnectStream, sessionID string) {
 		t.Helper()
-		if err := stream.Send(&registryv1.ConnectRequest{Payload: &registryv1.ConnectRequest_Heartbeat{
-			Heartbeat: &registryv1.HeartbeatFrame{NodeId: "node-1", SessionId: sessionID},
-		}}); err != nil {
-			t.Fatal(err)
-		}
-		response, err := stream.Recv()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if response.GetHeartbeatAck() == nil {
-			t.Fatalf("expected heartbeat ack, got %v", response)
-		}
+		sendHeartbeatAndExpectAck(t, stream, &registryv1.HeartbeatFrame{NodeId: "node-1", SessionId: sessionID})
 	}
 	elapsed.Store(14)
 	sendHeartbeat(streamA, sessionA)
 	// A recent heartbeat keeps the connection protected even after its
 	// original registration would have expired.
 	elapsed.Store(16)
-	if _, _, err := connectWorker(client, "node-1", "secret-1", "", []string{"echo"}); status.Code(err) != codes.FailedPrecondition {
+	if _, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("expected live connection to reject duplicate, got %v", err)
 	}
 
 	// Leave A's transport open without heartbeats, as after a network change.
 	elapsed.Store(30)
-	streamB, sessionB, err := connectWorker(client, "node-1", "secret-1", "", []string{"echo"})
+	streamB, sessionB, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("reconnect after heartbeat expiry failed: %v", err)
 	}
@@ -731,10 +628,9 @@ func TestConnectRejectPolicyAllowsReconnectAfterHeartbeatExpiry(t *testing.T) {
 
 func TestDispatchEchoSuccess(t *testing.T) {
 	svc := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, _, err := connectWorker(client, "node-1", "secret-1", "nonce-echo", []string{"echo"})
+	stream, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
@@ -787,20 +683,19 @@ func TestSubmitTaskComputerUseRoutesByOwnerAndCapacity(t *testing.T) {
 		5,
 		15,
 	)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	streamA, _, err := connectWorker(client, "node-owner-a", "secret-owner-a", "nonce-owner-a", []string{computerUseCapabilityDeclared, readImageCapabilityDeclared})
+	streamA, _, err := connectWorker(client, "node-owner-a", "secret-owner-a", []string{computerUseCapabilityDeclared, readImageCapabilityDeclared})
 	if err != nil {
 		t.Fatalf("connect worker owner-a failed: %v", err)
 	}
 	defer streamA.CloseSend()
-	streamB, _, err := connectWorker(client, "node-owner-b", "secret-owner-b", "nonce-owner-b", []string{computerUseCapabilityDeclared, readImageCapabilityDeclared})
+	streamB, _, err := connectWorker(client, "node-owner-b", "secret-owner-b", []string{computerUseCapabilityDeclared, readImageCapabilityDeclared})
 	if err != nil {
 		t.Fatalf("connect worker owner-b failed: %v", err)
 	}
 	defer streamB.CloseSend()
-	streamASpare, _, err := connectWorker(client, "node-owner-a-spare", "secret-owner-a-spare", "nonce-owner-a-spare", []string{computerUseCapabilityDeclared, readImageCapabilityDeclared})
+	streamASpare, _, err := connectWorker(client, "node-owner-a-spare", "secret-owner-a-spare", []string{computerUseCapabilityDeclared, readImageCapabilityDeclared})
 	if err != nil {
 		t.Fatalf("connect spare worker owner-a failed: %v", err)
 	}
@@ -879,15 +774,14 @@ func TestSubmitTaskReadImageRoutesByOwnerAndCapacity(t *testing.T) {
 		5,
 		15,
 	)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	streamA, _, err := connectWorker(client, "node-owner-a", "secret-owner-a", "nonce-owner-a-read-image", []string{computerUseCapabilityDeclared, readImageCapabilityDeclared})
+	streamA, _, err := connectWorker(client, "node-owner-a", "secret-owner-a", []string{computerUseCapabilityDeclared, readImageCapabilityDeclared})
 	if err != nil {
 		t.Fatalf("connect worker owner-a failed: %v", err)
 	}
 	defer streamA.CloseSend()
-	streamB, _, err := connectWorker(client, "node-owner-b", "secret-owner-b", "nonce-owner-b-read-image", []string{computerUseCapabilityDeclared, readImageCapabilityDeclared})
+	streamB, _, err := connectWorker(client, "node-owner-b", "secret-owner-b", []string{computerUseCapabilityDeclared, readImageCapabilityDeclared})
 	if err != nil {
 		t.Fatalf("connect worker owner-b failed: %v", err)
 	}
@@ -936,10 +830,9 @@ func TestSubmitTaskReadImageRoutesByOwnerAndCapacity(t *testing.T) {
 
 func TestDispatchEchoNoCapabilityWorker(t *testing.T) {
 	svc := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	if _, _, err := connectWorker(client, "node-1", "secret-1", "nonce-no-echo", []string{"build"}); err != nil {
+	if _, _, err := connectWorker(client, "node-1", "secret-1", []string{"build"}); err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
 
@@ -951,10 +844,9 @@ func TestDispatchEchoNoCapabilityWorker(t *testing.T) {
 
 func TestDispatchEchoNoWorkerCapacity(t *testing.T) {
 	svc := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	if _, _, err := connectWorker(client, "node-1", "secret-1", "nonce-no-capacity", []string{"echo"}); err != nil {
+	if _, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"}); err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
 	session := svc.getSession("node-1")
@@ -990,14 +882,13 @@ func TestDispatchEchoRoundRobin(t *testing.T) {
 		5,
 		15,
 	)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	streamA, _, err := connectWorker(client, "node-a", "secret-a", "nonce-a", []string{"echo"})
+	streamA, _, err := connectWorker(client, "node-a", "secret-a", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker A failed: %v", err)
 	}
-	streamB, _, err := connectWorker(client, "node-b", "secret-b", "nonce-b", []string{"echo"})
+	streamB, _, err := connectWorker(client, "node-b", "secret-b", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker B failed: %v", err)
 	}
@@ -1032,20 +923,19 @@ func TestSubmitTaskTerminalSessionReusedOnSameWorker(t *testing.T) {
 		5,
 		15,
 	)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	streamA, _, err := connectWorker(client, "node-a", "secret-a", "nonce-terminal-a", []string{"terminalexec"})
+	streamA, _, err := connectWorker(client, "node-a", "secret-a", []string{"terminalexec"})
 	if err != nil {
 		t.Fatalf("connect worker A failed: %v", err)
 	}
-	streamB, _, err := connectWorker(client, "node-b", "secret-b", "nonce-terminal-b", []string{"terminalexec"})
+	streamB, _, err := connectWorker(client, "node-b", "secret-b", []string{"terminalexec"})
 	if err != nil {
 		t.Fatalf("connect worker B failed: %v", err)
 	}
 
-	go terminalExecResponder(streamA, "worker-a")
-	go terminalExecResponder(streamB, "worker-b")
+	go terminalExecResponder(streamA, "worker-a", 0)
+	go terminalExecResponder(streamB, "worker-b", 0)
 
 	type terminalResult struct {
 		SessionID string `json:"session_id"`
@@ -1115,20 +1005,19 @@ func TestSubmitTaskTerminalConcurrentFirstReuseSticksToOneWorker(t *testing.T) {
 		5,
 		15,
 	)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	streamA, _, err := connectWorker(client, "node-a", "secret-a", "nonce-terminal-concurrent-a", []string{"terminalexec"})
+	streamA, _, err := connectWorker(client, "node-a", "secret-a", []string{"terminalexec"})
 	if err != nil {
 		t.Fatalf("connect worker A failed: %v", err)
 	}
-	streamB, _, err := connectWorker(client, "node-b", "secret-b", "nonce-terminal-concurrent-b", []string{"terminalexec"})
+	streamB, _, err := connectWorker(client, "node-b", "secret-b", []string{"terminalexec"})
 	if err != nil {
 		t.Fatalf("connect worker B failed: %v", err)
 	}
 
-	go delayedTerminalExecResponder(streamA, "worker-a", 200*time.Millisecond)
-	go delayedTerminalExecResponder(streamB, "worker-b", 200*time.Millisecond)
+	go terminalExecResponder(streamA, "worker-a", 200*time.Millisecond)
+	go terminalExecResponder(streamB, "worker-b", 200*time.Millisecond)
 
 	type terminalResult struct {
 		SessionID string `json:"session_id"`
@@ -1214,7 +1103,7 @@ func TestDispatchCommandTerminalRouteRollbackWhenEnqueueFails(t *testing.T) {
 		NodeId:       "node-1",
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec}},
 	}
-	if err := svc.store.Upsert(hello, now); err != nil {
+	if err := registrytest.UpsertWorker(t, svc.store, hello, now); err != nil {
 		t.Fatalf("seed store upsert failed: %v", err)
 	}
 	session := newActiveSession("node-1", "worker-session-1", hello)
@@ -1255,7 +1144,7 @@ func TestDispatchCommandTerminalSessionNotFoundClearsRoute(t *testing.T) {
 		NodeId:       "node-1",
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec}},
 	}
-	if err := svc.store.Upsert(hello, now); err != nil {
+	if err := registrytest.UpsertWorker(t, svc.store, hello, now); err != nil {
 		t.Fatalf("seed store upsert failed: %v", err)
 	}
 	session := newActiveSession("node-1", "worker-session-1", hello)
@@ -1322,7 +1211,7 @@ func TestDispatchCommandTerminalSessionCapacityOnlyClearsNewRoute(t *testing.T) 
 				NodeId:       "node-1",
 				Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec}},
 			}
-			if err := svc.store.Upsert(hello, now); err != nil {
+			if err := registrytest.UpsertWorker(t, svc.store, hello, now); err != nil {
 				t.Fatalf("seed store upsert failed: %v", err)
 			}
 			session := newActiveSession("node-1", "worker-session-1", hello)
@@ -1390,7 +1279,7 @@ func TestDispatchCommandTerminalSessionCapacityDoesNotClearConcurrentProvisional
 			MaxInflight: 2,
 		}},
 	}
-	if err := svc.store.Upsert(hello, now); err != nil {
+	if err := registrytest.UpsertWorker(t, svc.store, hello, now); err != nil {
 		t.Fatalf("seed store upsert failed: %v", err)
 	}
 	session := newActiveSession("node-1", "worker-session-1", hello)
@@ -1608,45 +1497,23 @@ func TestPickSessionForNodeAndCapabilityReturnsNoWorkerCapacityWhenFull(t *testi
 	}
 	defer session.releaseCapability("echo")
 
-	if _, err := svc.pickSessionForNodeAndCapability("node-1", "echo"); !errors.Is(err, ErrNoWorkerCapacity) {
+	if _, err := svc.pickSessionForNodeAndCapability("node-1", "echo", sessionPickOptions{}); !errors.Is(err, ErrNoWorkerCapacity) {
 		t.Fatalf("expected ErrNoWorkerCapacity, got %v", err)
 	}
 }
 
 func TestDispatchEchoCommandError(t *testing.T) {
 	svc := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, _, err := connectWorker(client, "node-1", "secret-1", "nonce-err", []string{"echo"})
+	stream, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
 
-	go func() {
-		for {
-			resp, recvErr := stream.Recv()
-			if recvErr != nil {
-				return
-			}
-			dispatch := resp.GetCommandDispatch()
-			if dispatch == nil {
-				continue
-			}
-			_ = stream.Send(&registryv1.ConnectRequest{
-				Payload: &registryv1.ConnectRequest_CommandResult{
-					CommandResult: &registryv1.CommandResult{
-						CommandId: dispatch.GetCommandId(),
-						Error: &registryv1.CommandError{
-							Code:    "echo_failed",
-							Message: "mock failure",
-						},
-					},
-				},
-			})
-			return
-		}
-	}()
+	go serveCommands(stream, func(*registryv1.CommandDispatch) *registryv1.CommandResult {
+		return commandErrorResult("echo_failed", "mock failure")
+	})
 
 	_, err = svc.DispatchEcho(context.Background(), "hello", 2*time.Second)
 	var commandErr *CommandExecutionError
@@ -1660,10 +1527,9 @@ func TestDispatchEchoCommandError(t *testing.T) {
 
 func TestDispatchEchoTimeout(t *testing.T) {
 	svc := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, _, err := connectWorker(client, "node-1", "secret-1", "nonce-timeout", []string{"echo"})
+	stream, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
@@ -1686,10 +1552,9 @@ func TestDispatchEchoTimeout(t *testing.T) {
 
 func TestDispatchEchoConcurrentCommandIDs(t *testing.T) {
 	svc := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, _, err := connectWorker(client, "node-1", "secret-1", "nonce-concurrency", []string{"echo"})
+	stream, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
@@ -1764,14 +1629,13 @@ func TestSubmitTaskSyncSuccess(t *testing.T) {
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "owner-a")
 	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, _, err := connectWorker(client, "node-1", "secret-1", "nonce-task-sync", []string{"echo"})
+	stream, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
-	go payloadEchoResponder(stream)
+	go echoResponder(stream)
 
 	result, err := svc.SubmitTask(context.Background(), SubmitTaskRequest{
 		Capability: "echo",
@@ -1797,14 +1661,13 @@ func TestSubmitTaskSyncSuccess(t *testing.T) {
 
 func TestSubmitTaskRejectsEmptyOwnerID(t *testing.T) {
 	svc := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, _, err := connectWorker(client, "node-1", "secret-1", "nonce-task-empty-owner", []string{"echo"})
+	stream, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
-	go payloadEchoResponder(stream)
+	go echoResponder(stream)
 
 	_, err = svc.SubmitTask(context.Background(), SubmitTaskRequest{
 		Capability: "echo",
@@ -1824,10 +1687,9 @@ func TestSubmitTaskRejectsEmptyOwnerID(t *testing.T) {
 
 func TestSubmitTaskFailsWhenCapacityIsFull(t *testing.T) {
 	svc := newTestRegistryServiceWithCredentials(t, registrytest.NewStore(t), map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	if _, _, err := connectWorker(client, "node-1", "secret-1", "nonce-capacity", []string{"echo"}); err != nil {
+	if _, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"}); err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
 	session := svc.getSession("node-1")
@@ -1863,14 +1725,13 @@ func TestSubmitTaskRequestIDDedupConcurrent(t *testing.T) {
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "owner-a")
 	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, _, err := connectWorker(client, "node-1", "secret-1", "nonce-task-request-concurrent", []string{"echo"})
+	stream, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
-	go payloadEchoResponder(stream)
+	go echoResponder(stream)
 
 	var createdTaskCount int32
 	svc.newTaskIDFn = func() (string, error) {
@@ -1938,14 +1799,13 @@ func TestSubmitTaskRequestIDConflictWhileReserved(t *testing.T) {
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "owner-a")
 	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, _, err := connectWorker(client, "node-1", "secret-1", "nonce-task-request-reserve", []string{"echo"})
+	stream, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
-	go payloadEchoResponder(stream)
+	go echoResponder(stream)
 
 	firstTaskIDReady := make(chan struct{})
 	releaseFirstTaskID := make(chan struct{})
@@ -2014,14 +1874,13 @@ func TestSubmitTaskRequestIDDedupIsolatedByOwner(t *testing.T) {
 	registrytest.SeedAccount(t, store, "owner-a")
 	registrytest.SeedAccount(t, store, "owner-b")
 	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	stream, _, err := connectWorker(client, "node-1", "secret-1", "nonce-task-request-owner", []string{"echo"})
+	stream, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
-	go payloadEchoResponder(stream)
+	go echoResponder(stream)
 
 	requestA := SubmitTaskRequest{
 		Capability: "echo",
@@ -2055,10 +1914,9 @@ func TestGetAndCancelTaskAreOwnerScoped(t *testing.T) {
 	store := registrytest.NewStore(t)
 	registrytest.SeedAccount(t, store, "owner-a")
 	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-1": "secret-1"}, 5, 15)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
-	_, _, err := connectWorker(client, "node-1", "secret-1", "nonce-task-owner-scope", []string{"echo"})
+	_, _, err := connectWorker(client, "node-1", "secret-1", []string{"echo"})
 	if err != nil {
 		t.Fatalf("connect worker failed: %v", err)
 	}
@@ -2130,7 +1988,7 @@ func TestDispatchCommandContextCanceledAfterEnqueueCleansPending(t *testing.T) {
 		NodeId:       "node-1",
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: "echo"}},
 	}
-	if err := svc.store.Upsert(hello, now); err != nil {
+	if err := registrytest.UpsertWorker(t, svc.store, hello, now); err != nil {
 		t.Fatalf("seed store upsert failed: %v", err)
 	}
 	session := newActiveSession("node-1", "session-1", hello)
@@ -2218,81 +2076,10 @@ func TestCloseTaskRuntimeRecordCancelRunsOnce(t *testing.T) {
 	}
 }
 
-func connectWorker(
-	client registryv1.WorkerRegistryServiceClient,
-	workerID string,
-	secret string,
-	nonce string,
-	capabilities []string,
-) (grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse], string, error) {
-	_ = nonce
-	hello := &registryv1.ConnectHello{
-		NodeId:       workerID,
-		WorkerSecret: secret,
-	}
-	for _, capability := range capabilities {
-		hello.Capabilities = append(hello.Capabilities, &registryv1.CapabilityDeclaration{Name: capability})
-	}
-	return connectWorkerWithHello(client, hello)
-}
-
-func connectWorkerWithHello(
-	client registryv1.WorkerRegistryServiceClient,
-	hello *registryv1.ConnectHello,
-) (grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse], string, error) {
-	stream, err := client.Connect(context.Background())
-	if err != nil {
-		return nil, "", err
-	}
-
-	if err := stream.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_Hello{Hello: hello},
-	}); err != nil {
-		return nil, "", err
-	}
-
-	resp, err := stream.Recv()
-	if err != nil {
-		return nil, "", err
-	}
-	ack := resp.GetConnectAck()
-	if ack == nil {
-		return nil, "", fmt.Errorf("expected connect_ack, got %#v", resp.GetPayload())
-	}
-	hasTerminalExec := false
-	for _, capability := range hello.GetCapabilities() {
-		if normalizeCapability(capability.GetName()) == taskCapabilityTerminalExec {
-			hasTerminalExec = true
-			break
-		}
-	}
-	if hasTerminalExec {
-		results := make([]*registryv1.TerminalSessionRecoveryResult, 0, len(ack.GetTerminalSessionRecoveryCandidates()))
-		for _, candidate := range ack.GetTerminalSessionRecoveryCandidates() {
-			results = append(results, &registryv1.TerminalSessionRecoveryResult{
-				SessionId: candidate.GetSessionId(),
-				Status:    registryv1.TerminalSessionRecoveryResult_RECOVERED,
-			})
-		}
-		if err := stream.Send(&registryv1.ConnectRequest{
-			Payload: &registryv1.ConnectRequest_TerminalSessionRecoveryReport{
-				TerminalSessionRecoveryReport: &registryv1.TerminalSessionRecoveryReport{Results: results},
-			},
-		}); err != nil {
-			return nil, "", err
-		}
-		recoveryAck, err := stream.Recv()
-		if err != nil {
-			return nil, "", err
-		}
-		if recoveryAck.GetTerminalSessionRecoveryAck() == nil {
-			return nil, "", fmt.Errorf("expected terminal_session_recovery_ack, got %#v", recoveryAck.GetPayload())
-		}
-	}
-	return stream, ack.GetSessionId(), nil
-}
-
-func echoResponder(stream grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse]) {
+func serveCommands(
+	stream workerConnectStream,
+	handle func(dispatch *registryv1.CommandDispatch) *registryv1.CommandResult,
+) {
 	for {
 		resp, err := stream.Recv()
 		if err != nil {
@@ -2302,129 +2089,89 @@ func echoResponder(stream grpc.BidiStreamingClient[registryv1.ConnectRequest, re
 		if dispatch == nil {
 			continue
 		}
+		result := handle(dispatch)
+		if result == nil {
+			continue
+		}
+		if result.CommandId == "" {
+			result.CommandId = dispatch.GetCommandId()
+		}
+		if result.CompletedUnixMs == 0 {
+			result.CompletedUnixMs = time.Now().UnixMilli()
+		}
 		_ = stream.Send(&registryv1.ConnectRequest{
 			Payload: &registryv1.ConnectRequest_CommandResult{
-				CommandResult: &registryv1.CommandResult{
-					CommandId:       dispatch.GetCommandId(),
-					PayloadJson:     dispatch.GetPayloadJson(),
-					CompletedUnixMs: time.Now().UnixMilli(),
-				},
+				CommandResult: result,
 			},
 		})
 	}
 }
 
-func countingEchoResponder(stream grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse], counter *int32) {
-	for {
-		resp, err := stream.Recv()
-		if err != nil {
-			return
-		}
-		dispatch := resp.GetCommandDispatch()
-		if dispatch == nil {
-			continue
-		}
+func commandErrorResult(code string, message string) *registryv1.CommandResult {
+	return &registryv1.CommandResult{
+		Error: &registryv1.CommandError{
+			Code:    code,
+			Message: message,
+		},
+	}
+}
+
+func echoResponder(stream workerConnectStream) {
+	serveCommands(stream, func(dispatch *registryv1.CommandDispatch) *registryv1.CommandResult {
+		return &registryv1.CommandResult{PayloadJson: dispatch.GetPayloadJson()}
+	})
+}
+
+func countingEchoResponder(stream workerConnectStream, counter *int32) {
+	serveCommands(stream, func(dispatch *registryv1.CommandDispatch) *registryv1.CommandResult {
 		atomic.AddInt32(counter, 1)
-		_ = stream.Send(&registryv1.ConnectRequest{
-			Payload: &registryv1.ConnectRequest_CommandResult{
-				CommandResult: &registryv1.CommandResult{
-					CommandId:       dispatch.GetCommandId(),
-					PayloadJson:     dispatch.GetPayloadJson(),
-					CompletedUnixMs: time.Now().UnixMilli(),
-				},
-			},
-		})
-	}
+		return &registryv1.CommandResult{PayloadJson: dispatch.GetPayloadJson()}
+	})
 }
 
-func payloadEchoResponder(stream grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse]) {
-	for {
-		resp, err := stream.Recv()
-		if err != nil {
-			return
-		}
-		dispatch := resp.GetCommandDispatch()
-		if dispatch == nil {
-			continue
-		}
-		payload := dispatch.GetPayloadJson()
-		_ = stream.Send(&registryv1.ConnectRequest{
-			Payload: &registryv1.ConnectRequest_CommandResult{
-				CommandResult: &registryv1.CommandResult{
-					CommandId:       dispatch.GetCommandId(),
-					PayloadJson:     payload,
-					CompletedUnixMs: time.Now().UnixMilli(),
-				},
-			},
-		})
-	}
-}
-
-func terminalExecResponder(stream grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse], workerMarker string) {
+func terminalExecResponder(stream workerConnectStream, workerMarker string, delay time.Duration) {
 	sessions := make(map[string]string)
-	for {
-		resp, err := stream.Recv()
-		if err != nil {
-			return
-		}
-		dispatch := resp.GetCommandDispatch()
-		if dispatch == nil || dispatch.GetCapability() != taskCapabilityTerminalExec {
-			continue
+	serveCommands(stream, func(dispatch *registryv1.CommandDispatch) *registryv1.CommandResult {
+		if dispatch.GetCapability() != taskCapabilityTerminalExec {
+			return nil
 		}
 
 		payload := TerminalExecPayload{}
 		if err := json.Unmarshal(dispatch.GetPayloadJson(), &payload); err != nil {
-			sendTerminalExecError(stream, dispatch.GetCommandId(), "invalid_payload", "invalid terminal payload")
-			continue
+			return commandErrorResult("invalid_payload", "invalid terminal payload")
 		}
 		sessionID := strings.TrimSpace(payload.SessionID)
 		if sessionID == "" {
-			sendTerminalExecError(stream, dispatch.GetCommandId(), "invalid_payload", "session_id is required")
-			continue
+			return commandErrorResult("invalid_payload", "session_id is required")
 		}
 
 		stdout, exists := sessions[sessionID]
 		created := false
 		if !exists {
 			if !payload.CreateIfMissing {
-				sendTerminalExecError(stream, dispatch.GetCommandId(), "session_not_found", "session not found")
-				continue
+				return commandErrorResult("session_not_found", "session not found")
 			}
 			stdout = "Linux " + workerMarker
 			sessions[sessionID] = stdout
 			created = true
 		}
 
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+
 		resultPayload, err := marshalTerminalExecSuccessPayload(sessionID, created, stdout)
 		if err != nil {
-			sendTerminalExecError(stream, dispatch.GetCommandId(), "invalid_payload", "failed to encode result")
-			continue
+			return commandErrorResult("invalid_payload", "failed to encode result")
 		}
-
-		_ = stream.Send(&registryv1.ConnectRequest{
-			Payload: &registryv1.ConnectRequest_CommandResult{
-				CommandResult: &registryv1.CommandResult{
-					CommandId:       dispatch.GetCommandId(),
-					PayloadJson:     resultPayload,
-					CompletedUnixMs: time.Now().UnixMilli(),
-				},
-			},
-		})
-	}
+		return &registryv1.CommandResult{PayloadJson: resultPayload}
+	})
 }
 
-func computerUseResponder(stream grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse], marker string) {
-	for {
-		resp, err := stream.Recv()
-		if err != nil {
-			return
-		}
-		dispatch := resp.GetCommandDispatch()
-		if dispatch == nil {
-			continue
-		}
+func computerUseResponder(stream workerConnectStream, marker string) {
+	serveCommands(stream, func(dispatch *registryv1.CommandDispatch) *registryv1.CommandResult {
 		if normalizeCapability(dispatch.GetCapability()) != computerUseCapabilityName {
-			continue
+			return nil
 		}
 		payloadJSON, _ := json.Marshal(map[string]any{
 			"stdout":                marker,
@@ -2434,53 +2181,33 @@ func computerUseResponder(stream grpc.BidiStreamingClient[registryv1.ConnectRequ
 			"stderr_truncated":      false,
 			"lease_expires_unix_ms": time.Now().Add(time.Minute).UnixMilli(),
 		})
-		_ = stream.Send(&registryv1.ConnectRequest{
-			Payload: &registryv1.ConnectRequest_CommandResult{
-				CommandResult: &registryv1.CommandResult{
-					CommandId:       dispatch.GetCommandId(),
-					PayloadJson:     payloadJSON,
-					CompletedUnixMs: time.Now().UnixMilli(),
-				},
-			},
-		})
-	}
+		return &registryv1.CommandResult{PayloadJson: payloadJSON}
+	})
 }
 
-func readImageResponder(stream grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse], marker string) {
-	for {
-		resp, err := stream.Recv()
-		if err != nil {
-			return
-		}
-		dispatch := resp.GetCommandDispatch()
-		if dispatch == nil {
-			continue
-		}
+func readImageResponder(stream workerConnectStream, marker string) {
+	serveCommands(stream, func(dispatch *registryv1.CommandDispatch) *registryv1.CommandResult {
 		if normalizeCapability(dispatch.GetCapability()) != readImageCapabilityName {
-			continue
+			return nil
 		}
 
 		payload := terminalResourceScopedPayload{}
 		if err := json.Unmarshal(dispatch.GetPayloadJson(), &payload); err != nil {
-			sendTerminalExecError(stream, dispatch.GetCommandId(), "invalid_payload", "invalid readImage payload")
-			continue
+			return commandErrorResult("invalid_payload", "invalid readImage payload")
 		}
 		if strings.TrimSpace(payload.SessionID) != "computerUse" {
-			sendTerminalExecError(stream, dispatch.GetCommandId(), terminalSessionNotFoundCode, "session not found")
-			continue
+			return commandErrorResult(terminalSessionNotFoundCode, "session not found")
 		}
 		filePath := strings.TrimSpace(payload.FilePath)
 		if filePath == "" {
-			sendTerminalExecError(stream, dispatch.GetCommandId(), "invalid_payload", "session_id and file_path are required")
-			continue
+			return commandErrorResult("invalid_payload", "session_id and file_path are required")
 		}
 		action := strings.TrimSpace(strings.ToLower(payload.Action))
 		if action == "" {
 			action = "validate"
 		}
 		if action != "validate" && action != "read" {
-			sendTerminalExecError(stream, dispatch.GetCommandId(), "invalid_payload", "action must be validate or read")
-			continue
+			return commandErrorResult("invalid_payload", "action must be validate or read")
 		}
 
 		result := map[string]any{
@@ -2494,77 +2221,8 @@ func readImageResponder(stream grpc.BidiStreamingClient[registryv1.ConnectReques
 			result["blob"] = []byte(marker)
 		}
 		payloadJSON, _ := json.Marshal(result)
-		_ = stream.Send(&registryv1.ConnectRequest{
-			Payload: &registryv1.ConnectRequest_CommandResult{
-				CommandResult: &registryv1.CommandResult{
-					CommandId:       dispatch.GetCommandId(),
-					PayloadJson:     payloadJSON,
-					CompletedUnixMs: time.Now().UnixMilli(),
-				},
-			},
-		})
-	}
-}
-
-func delayedTerminalExecResponder(
-	stream grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse],
-	workerMarker string,
-	delay time.Duration,
-) {
-	sessions := make(map[string]string)
-	for {
-		resp, err := stream.Recv()
-		if err != nil {
-			return
-		}
-		dispatch := resp.GetCommandDispatch()
-		if dispatch == nil || dispatch.GetCapability() != taskCapabilityTerminalExec {
-			continue
-		}
-
-		payload := TerminalExecPayload{}
-		if err := json.Unmarshal(dispatch.GetPayloadJson(), &payload); err != nil {
-			sendTerminalExecError(stream, dispatch.GetCommandId(), "invalid_payload", "invalid terminal payload")
-			continue
-		}
-		sessionID := strings.TrimSpace(payload.SessionID)
-		if sessionID == "" {
-			sendTerminalExecError(stream, dispatch.GetCommandId(), "invalid_payload", "session_id is required")
-			continue
-		}
-
-		stdout, exists := sessions[sessionID]
-		created := false
-		if !exists {
-			if !payload.CreateIfMissing {
-				sendTerminalExecError(stream, dispatch.GetCommandId(), "session_not_found", "session not found")
-				continue
-			}
-			stdout = "Linux " + workerMarker
-			sessions[sessionID] = stdout
-			created = true
-		}
-
-		if delay > 0 {
-			time.Sleep(delay)
-		}
-
-		resultPayload, err := marshalTerminalExecSuccessPayload(sessionID, created, stdout)
-		if err != nil {
-			sendTerminalExecError(stream, dispatch.GetCommandId(), "invalid_payload", "failed to encode result")
-			continue
-		}
-
-		_ = stream.Send(&registryv1.ConnectRequest{
-			Payload: &registryv1.ConnectRequest_CommandResult{
-				CommandResult: &registryv1.CommandResult{
-					CommandId:       dispatch.GetCommandId(),
-					PayloadJson:     resultPayload,
-					CompletedUnixMs: time.Now().UnixMilli(),
-				},
-			},
-		})
-	}
+		return &registryv1.CommandResult{PayloadJson: payloadJSON}
+	})
 }
 
 func marshalTerminalExecSuccessPayload(sessionID string, created bool, stdout string) ([]byte, error) {
@@ -2577,25 +2235,5 @@ func marshalTerminalExecSuccessPayload(sessionID string, created bool, stdout st
 		"stdout_truncated":      false,
 		"stderr_truncated":      false,
 		"lease_expires_unix_ms": time.Now().Add(time.Minute).UnixMilli(),
-	})
-}
-
-func sendTerminalExecError(
-	stream grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse],
-	commandID string,
-	code string,
-	message string,
-) {
-	_ = stream.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_CommandResult{
-			CommandResult: &registryv1.CommandResult{
-				CommandId: commandID,
-				Error: &registryv1.CommandError{
-					Code:    code,
-					Message: message,
-				},
-				CompletedUnixMs: time.Now().UnixMilli(),
-			},
-		},
 	})
 }

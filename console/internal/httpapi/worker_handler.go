@@ -28,7 +28,6 @@ type WorkerHandler struct {
 	store                      *registry.Store
 	offlineTTL                 time.Duration
 	dispatcher                 CommandDispatcher
-	provisioning               WorkerProvisioning
 	inflightStats              InflightStatsProvider
 	exportStore                ExportStore
 	exportPrefix               string
@@ -41,9 +40,11 @@ type WorkerHandler struct {
 	computerUseSessionIDPrefix string
 }
 
-type WorkerProvisioning interface {
-	CreateProvisionedWorkerForOwner(ownerID string, workerType string, now time.Time, offlineTTL time.Duration) (string, string, error)
-	DeleteProvisionedWorker(nodeID string) (bool, error)
+type pagedResponse[T any] struct {
+	Items    []T `json:"items"`
+	Total    int `json:"total"`
+	Page     int `json:"page"`
+	PageSize int `json:"page_size"`
 }
 
 type workerItem struct {
@@ -56,13 +57,6 @@ type workerItem struct {
 	Status       registry.WorkerStatus            `json:"status"`
 	RegisteredAt time.Time                        `json:"registered_at"`
 	LastSeenAt   time.Time                        `json:"last_seen_at"`
-}
-
-type listWorkersResponse struct {
-	Items    []workerItem `json:"items"`
-	Total    int          `json:"total"`
-	Page     int          `json:"page"`
-	PageSize int          `json:"page_size"`
 }
 
 type workerStartupCommandResponse struct {
@@ -78,19 +72,20 @@ type createWorkerRequest struct {
 func NewWorkerHandler(
 	store *registry.Store,
 	offlineTTL time.Duration,
-	dispatcher CommandDispatcher,
-	provisioning WorkerProvisioning,
-	inflightStats InflightStatsProvider,
+	registryService *grpcserver.RegistryService,
 ) *WorkerHandler {
-	return &WorkerHandler{
+	h := &WorkerHandler{
 		store:                      store,
 		offlineTTL:                 offlineTTL,
-		dispatcher:                 dispatcher,
-		provisioning:               provisioning,
-		inflightStats:              inflightStats,
+		registry:                   registryService,
 		nowFn:                      time.Now,
 		computerUseSessionIDPrefix: "CU:",
 	}
+	if registryService != nil {
+		h.dispatcher = registryService
+		h.inflightStats = registryService
+	}
+	return h
 }
 
 func (h *WorkerHandler) SetComputerUseSessionIDPrefix(prefix string) {
@@ -221,7 +216,7 @@ func NewRouter(workerHandler *WorkerHandler, consoleAuth *ConsoleAuth, mcpAuth *
 }
 
 func (h *WorkerHandler) ListWorkers(c *gin.Context) {
-	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
+	account, ok := requireSessionAccount(c)
 	if !ok {
 		return
 	}
@@ -237,21 +232,11 @@ func (h *WorkerHandler) ListWorkers(c *gin.Context) {
 		return
 	}
 
-	var workers []registry.WorkerView
-	total := 0
-	if isAdmin {
-		workers, total = h.store.List(status, page, pageSize, h.nowFn(), h.offlineTTL)
-	} else {
-		workers, total = h.store.ListScoped(
-			status,
-			page,
-			pageSize,
-			h.nowFn(),
-			h.offlineTTL,
-			ownerID,
-			registry.WorkerTypeSys,
-		)
+	ownerID, workerType := "", ""
+	if !account.IsAdmin {
+		ownerID, workerType = account.AccountID, registry.WorkerTypeSys
 	}
+	workers, total := h.store.List(status, page, pageSize, h.nowFn(), h.offlineTTL, ownerID, workerType)
 	items := make([]workerItem, 0, len(workers))
 	for _, worker := range workers {
 		labels := maps.Clone(worker.Labels)
@@ -277,7 +262,7 @@ func (h *WorkerHandler) ListWorkers(c *gin.Context) {
 		})
 	}
 
-	c.JSON(http.StatusOK, listWorkersResponse{
+	c.JSON(http.StatusOK, pagedResponse[workerItem]{
 		Items:    items,
 		Total:    total,
 		Page:     page,
@@ -286,11 +271,11 @@ func (h *WorkerHandler) ListWorkers(c *gin.Context) {
 }
 
 func (h *WorkerHandler) CreateWorker(c *gin.Context) {
-	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
+	account, ok := requireSessionAccount(c)
 	if !ok {
 		return
 	}
-	if h.provisioning == nil {
+	if h.registry == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "worker provisioning is unavailable"})
 		return
 	}
@@ -305,12 +290,12 @@ func (h *WorkerHandler) CreateWorker(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "type must be one of normal|worker-sys"})
 		return
 	}
-	if !isAdmin && workerType == registry.WorkerTypeNormal {
+	if !account.IsAdmin && workerType == registry.WorkerTypeNormal {
 		c.JSON(http.StatusForbidden, gin.H{"error": "only admin can create normal worker"})
 		return
 	}
 
-	nodeID, workerSecret, err := h.provisioning.CreateProvisionedWorkerForOwner(ownerID, workerType, h.nowFn(), h.offlineTTL)
+	nodeID, workerSecret, err := h.registry.CreateProvisionedWorkerForOwner(account.AccountID, workerType, h.nowFn(), h.offlineTTL)
 	if err != nil {
 		if errors.Is(err, grpcserver.ErrInvalidWorkerType) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "type must be one of normal|worker-sys"})
@@ -328,7 +313,7 @@ func (h *WorkerHandler) CreateWorker(c *gin.Context) {
 }
 
 func (h *WorkerHandler) DeleteWorker(c *gin.Context) {
-	ownerID, isAdmin, ok := resolveWorkerAccessScope(c)
+	account, ok := requireSessionAccount(c)
 	if !ok {
 		return
 	}
@@ -338,22 +323,18 @@ func (h *WorkerHandler) DeleteWorker(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "node_id is required"})
 		return
 	}
-	if h.provisioning == nil {
+	if h.registry == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "worker provisioning is unavailable"})
 		return
 	}
-	if !isAdmin {
+	if !account.IsAdmin {
 		worker, found := h.store.GetByNodeID(nodeID, h.nowFn(), h.offlineTTL)
-		if !found {
-			c.JSON(http.StatusNotFound, gin.H{"error": "worker not found"})
-			return
-		}
-		if worker.OwnerID != ownerID || worker.WorkerType != registry.WorkerTypeSys {
+		if !found || worker.OwnerID != account.AccountID || worker.WorkerType != registry.WorkerTypeSys {
 			c.JSON(http.StatusNotFound, gin.H{"error": "worker not found"})
 			return
 		}
 	}
-	deleted, err := h.provisioning.DeleteProvisionedWorker(nodeID)
+	deleted, err := h.registry.DeleteProvisionedWorker(nodeID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete worker"})
 		return
@@ -418,9 +399,7 @@ func pageBounds(total, page, pageSize int) (int, int) {
 	if total <= 0 || pageSize <= 0 {
 		return 0, 0
 	}
-	if page <= 0 {
-		page = 1
-	}
+	page = max(page, 1)
 	if page-1 > total/pageSize {
 		return total, total
 	}
@@ -428,17 +407,25 @@ func pageBounds(total, page, pageSize int) (int, int) {
 	if start >= total {
 		return total, total
 	}
-	end := total
-	if pageSize < total-start {
-		end = start + pageSize
-	}
-	return start, end
+	return start, start + min(pageSize, total-start)
 }
 
-func resolveWorkerAccessScope(c *gin.Context) (string, bool, bool) {
+func resolveScopedOwner(c *gin.Context, requireAdminAccountID bool, notFoundMsg string) (string, bool) {
 	account, ok := requireSessionAccount(c)
 	if !ok {
-		return "", false, false
+		return "", false
 	}
-	return account.AccountID, account.IsAdmin, true
+	requested := strings.TrimSpace(c.Query("account_id"))
+	if account.IsAdmin {
+		if requireAdminAccountID && requested == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "account_id is required"})
+			return "", false
+		}
+		return requested, true
+	}
+	if requested != "" && requested != account.AccountID {
+		c.JSON(http.StatusNotFound, gin.H{"error": notFoundMsg})
+		return "", false
+	}
+	return account.AccountID, true
 }

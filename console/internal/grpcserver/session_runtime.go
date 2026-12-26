@@ -35,7 +35,6 @@ type terminalSessionCapacitySnapshot struct {
 	known              bool
 	maxActiveSessions  int
 	activeSessionCount int
-	observedAt         time.Time
 }
 
 type activeSession struct {
@@ -72,15 +71,6 @@ type activeSession struct {
 	closedErr error
 }
 
-func newActiveSession(nodeID string, sessionID string, hello *registryv1.ConnectHello) *activeSession {
-	session := newActiveSessionAt(nodeID, sessionID, hello, time.Now())
-	// This convenience constructor is used by already-established in-process
-	// sessions in tests. Real Connect sessions use newActiveSessionAt and must
-	// complete the recovery handshake before becoming ready.
-	session.markRecoveryComplete()
-	return session
-}
-
 func newActiveSessionAt(nodeID string, sessionID string, hello *registryv1.ConnectHello, observedAt time.Time) *activeSession {
 	session := &activeSession{
 		nodeID:             nodeID,
@@ -103,7 +93,6 @@ func newActiveSessionAt(nodeID string, sessionID string, hello *registryv1.Conne
 			known:              true,
 			maxActiveSessions:  int(capacity.GetMaxActiveSessions()),
 			activeSessionCount: int(capacity.GetActiveSessionCount()),
-			observedAt:         observedAt,
 		}
 	}
 	return session
@@ -252,14 +241,13 @@ func (s *activeSession) allCapabilitiesSnapshot() []capabilitySnapshot {
 	return out
 }
 
-func (s *activeSession) setActiveSessionCount(count int32, observedAt time.Time) {
+func (s *activeSession) setActiveSessionCount(count int32) {
 	if s == nil {
 		return
 	}
 	s.terminalCapacityMu.Lock()
 	defer s.terminalCapacityMu.Unlock()
 	s.terminalCapacity.activeSessionCount = int(count)
-	s.terminalCapacity.observedAt = observedAt
 }
 
 func (s *activeSession) terminalSessionCapacitySnapshot() terminalSessionCapacitySnapshot {
@@ -361,15 +349,12 @@ func (s *activeSession) unregisterPending(commandID string) {
 		return
 	}
 
-	pending, ok := func() (*pendingCommand, bool) {
-		s.pendingMu.Lock()
-		defer s.pendingMu.Unlock()
-		pending, ok := s.pending[commandID]
-		if ok {
-			delete(s.pending, commandID)
-		}
-		return pending, ok
-	}()
+	s.pendingMu.Lock()
+	pending, ok := s.pending[commandID]
+	if ok {
+		delete(s.pending, commandID)
+	}
+	s.pendingMu.Unlock()
 	if !ok || pending == nil {
 		return
 	}
@@ -387,15 +372,12 @@ func (s *activeSession) resolvePending(result *registryv1.CommandResult) {
 		return
 	}
 
-	pending, ok := func() (*pendingCommand, bool) {
-		s.pendingMu.Lock()
-		defer s.pendingMu.Unlock()
-		pending, ok := s.pending[commandID]
-		if ok {
-			delete(s.pending, commandID)
-		}
-		return pending, ok
-	}()
+	s.pendingMu.Lock()
+	pending, ok := s.pending[commandID]
+	if ok {
+		delete(s.pending, commandID)
+	}
+	s.pendingMu.Unlock()
 	if !ok || pending == nil {
 		return
 	}
@@ -436,13 +418,10 @@ func (s *activeSession) close(err error) {
 		s.closedErr = err
 		close(s.done)
 
-		pending := func() map[string]*pendingCommand {
-			s.pendingMu.Lock()
-			defer s.pendingMu.Unlock()
-			pending := s.pending
-			s.pending = make(map[string]*pendingCommand)
-			return pending
-		}()
+		s.pendingMu.Lock()
+		pending := s.pending
+		s.pending = make(map[string]*pendingCommand)
+		s.pendingMu.Unlock()
 
 		for _, pendingEntry := range pending {
 			if pendingEntry == nil {

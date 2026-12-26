@@ -37,8 +37,13 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 		return err
 	}
 
-	secretHash, ok := s.lookupCredentialHash(hello.GetNodeId())
-	if !ok {
+	db := s.persistenceDB()
+	if db == nil {
+		return status.Error(codes.Unauthenticated, "unknown worker_id")
+	}
+	credential, credErr := db.Queries.GetWorkerCredentialByNode(stream.Context(), strings.TrimSpace(hello.GetNodeId()))
+	secretHash := strings.TrimSpace(credential.SecretHash)
+	if credErr != nil || secretHash == "" {
 		return status.Error(codes.Unauthenticated, "unknown worker_id")
 	}
 
@@ -46,7 +51,7 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 	if workerSecret == "" {
 		return status.Error(codes.Unauthenticated, "worker_secret is required")
 	}
-	hasher := s.credentialHasher()
+	hasher := db.Hasher
 	if hasher == nil {
 		return status.Error(codes.Internal, "worker credential hasher is unavailable")
 	}
@@ -223,7 +228,7 @@ func (s *RegistryService) resolveHelloByWorkerType(hello *registryv1.ConnectHell
 		}
 		resolvedCapabilities = append(resolvedCapabilities, &registryv1.CapabilityDeclaration{
 			Name:        workerSysAllowedCapabilities[name],
-			MaxInflight: int32(sysCapabilityMaxInflight(maxInflight)),
+			MaxInflight: int32(max(maxInflight, 1)),
 		})
 	}
 
@@ -240,16 +245,6 @@ func (s *RegistryService) resolveHelloByWorkerType(hello *registryv1.ConnectHell
 		WorkerSecret: hello.GetWorkerSecret(),
 		Capabilities: resolvedCapabilities,
 	}, nil
-}
-
-// sysCapabilityMaxInflight keeps the worker's declared concurrency. worker-sys
-// pins the capability set, but the per-capability limit is the worker's own
-// configuration and must not be overridden here.
-func sysCapabilityMaxInflight(declared int) int {
-	if declared <= 0 {
-		return 1
-	}
-	return declared
 }
 
 func (s *RegistryService) handleHeartbeat(ctx context.Context, session *activeSession, heartbeat *registryv1.HeartbeatFrame) error {
@@ -278,7 +273,7 @@ func (s *RegistryService) handleHeartbeat(ctx context.Context, session *activeSe
 		return status.Error(codes.Internal, "failed to update heartbeat")
 	}
 	session.lastHeartbeatUnixMs.Store(now.UnixMilli())
-	session.setActiveSessionCount(heartbeat.GetActiveSessionCount(), now)
+	session.setActiveSessionCount(heartbeat.GetActiveSessionCount())
 	logTerminalSessionCapacityInvariant(session.nodeID, session.terminalSessionCapacitySnapshot())
 
 	if err := session.enqueueControl(ctx, newHeartbeatAck(s.heartbeatIntervalSec)); err != nil {
@@ -386,13 +381,10 @@ func (s *RegistryService) swapSession(session *activeSession) *activeSession {
 	if session == nil {
 		return nil
 	}
-	replaced := func() *activeSession {
-		s.sessionsMu.Lock()
-		defer s.sessionsMu.Unlock()
-		replaced := s.sessions[session.nodeID]
-		s.sessions[session.nodeID] = session
-		return replaced
-	}()
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	replaced := s.sessions[session.nodeID]
+	s.sessions[session.nodeID] = session
 	return replaced
 }
 
@@ -400,21 +392,13 @@ func (s *RegistryService) removeSession(session *activeSession) {
 	if session == nil {
 		return
 	}
-	removed := false
-
-	func() {
-		s.sessionsMu.Lock()
-		defer s.sessionsMu.Unlock()
-		current, ok := s.sessions[session.nodeID]
-		if !ok {
-			return
-		}
-		if current.sessionID != session.sessionID {
-			return
-		}
+	s.sessionsMu.Lock()
+	current, ok := s.sessions[session.nodeID]
+	removed := ok && current.sessionID == session.sessionID
+	if removed {
 		delete(s.sessions, session.nodeID)
-		removed = true
-	}()
+	}
+	s.sessionsMu.Unlock()
 	if !removed {
 		return
 	}

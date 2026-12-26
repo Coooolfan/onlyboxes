@@ -36,8 +36,8 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM terminal_session_routes
-WHERE lease_expires_unix_ms > ?
-ORDER BY node_id ASC, owner_id ASC, session_id ASC;
+WHERE (?1 = '' OR owner_id = ?1) AND lease_expires_unix_ms > ?2
+ORDER BY created_at_unix_ms DESC, owner_id ASC, session_id ASC;
 
 -- name: GetTerminalSessionRouteByOwnerAndSession :one
 SELECT
@@ -51,19 +51,6 @@ SELECT
 FROM terminal_session_routes
 WHERE owner_id = ? AND session_id = ?
 LIMIT 1;
-
--- name: ListActiveTerminalSessionRoutesByOwner :many
-SELECT
-    owner_id,
-    session_id,
-    node_id,
-    lease_expires_unix_ms,
-    last_used_unix_ms,
-    created_at_unix_ms,
-    updated_at_unix_ms
-FROM terminal_session_routes
-WHERE owner_id = ? AND lease_expires_unix_ms > ?
-ORDER BY created_at_unix_ms DESC, session_id ASC;
 
 -- name: ListActiveTerminalSessionRoutesByNode :many
 SELECT
@@ -83,7 +70,3 @@ UPDATE terminal_session_routes
 SET last_used_unix_ms = MAX(last_used_unix_ms, ?),
     updated_at_unix_ms = MAX(updated_at_unix_ms, ?)
 WHERE owner_id = ? AND session_id = ? AND node_id = ?;
-
--- name: DeleteTerminalSessionRouteByOwnerAndSession :execrows
-DELETE FROM terminal_session_routes
-WHERE owner_id = ? AND session_id = ?;

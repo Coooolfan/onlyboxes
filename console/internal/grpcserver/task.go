@@ -165,30 +165,27 @@ func (s *RegistryService) SubmitTask(ctx context.Context, req SubmitTaskRequest)
 	requestID := strings.TrimSpace(req.RequestID)
 	requestKey := taskRequestScopeKey(ownerID, requestID)
 	requestReserved := false
+	releaseReservation := func() {
+		if !requestReserved {
+			return
+		}
+		s.tasksMu.Lock()
+		delete(s.taskRequestReservations, requestKey)
+		s.tasksMu.Unlock()
+		requestReserved = false
+	}
 	if requestID != "" {
-		reserved := func() bool {
-			s.tasksMu.Lock()
-			defer s.tasksMu.Unlock()
-			if _, exists := s.taskRequestReservations[requestKey]; exists {
-				return false
-			}
+		s.tasksMu.Lock()
+		_, exists := s.taskRequestReservations[requestKey]
+		if !exists {
 			s.taskRequestReservations[requestKey] = struct{}{}
-			return true
-		}()
-		if !reserved {
+		}
+		s.tasksMu.Unlock()
+		if exists {
 			return SubmitTaskResult{}, ErrTaskRequestInProgress
 		}
 		requestReserved = true
-		defer func() {
-			if !requestReserved {
-				return
-			}
-			func() {
-				s.tasksMu.Lock()
-				defer s.tasksMu.Unlock()
-				delete(s.taskRequestReservations, requestKey)
-			}()
-		}()
+		defer releaseReservation()
 		existing, _, found := s.getTaskByOwnerAndRequest(ownerID, requestID)
 		if found {
 			return s.resolveSubmitTaskResult(ctx, existing.TaskID, s.getTaskRuntime(existing.TaskID), mode, wait)
@@ -243,12 +240,7 @@ func (s *RegistryService) SubmitTask(ctx context.Context, req SubmitTaskRequest)
 		if err := s.finishTask(taskID, TaskStatusSucceeded, prepared.immediateResult, "", "", now); err != nil {
 			return SubmitTaskResult{}, status.Error(codes.Internal, "failed to complete task")
 		}
-		if requestReserved {
-			s.tasksMu.Lock()
-			delete(s.taskRequestReservations, requestKey)
-			s.tasksMu.Unlock()
-			requestReserved = false
-		}
+		releaseReservation()
 		completed, _, found := s.getTaskByID(taskID)
 		if !found {
 			return SubmitTaskResult{}, status.Error(codes.Internal, "failed to load completed task")
@@ -263,14 +255,7 @@ func (s *RegistryService) SubmitTask(ctx context.Context, req SubmitTaskRequest)
 		done:    make(chan struct{}),
 	}
 	s.setTaskRuntime(taskID, runtimeRecord)
-	if requestReserved {
-		func() {
-			s.tasksMu.Lock()
-			defer s.tasksMu.Unlock()
-			delete(s.taskRequestReservations, requestKey)
-		}()
-		requestReserved = false
-	}
+	releaseReservation()
 
 	go s.executeTask(taskCtx, taskID, ownerID, dispatchCapability, inputJSON, intent, prepared.targetNodeID)
 	return s.resolveSubmitTaskResult(ctx, taskID, runtimeRecord, mode, wait)
@@ -411,10 +396,6 @@ func (s *RegistryService) executeTask(
 ) {
 	defer s.completeTaskRuntime(taskID)
 
-	if err := s.markTaskDispatched(taskID); err != nil {
-		s.handleTaskTransitionError(taskID, "mark_dispatched", "failed to mark task dispatched", err)
-		return
-	}
 	var markRunningErr error
 	outcome, err := s.dispatchCommand(ctx, capability, inputJSON, 0, dispatchOptions{
 		ownerID:               ownerID,
@@ -465,27 +446,6 @@ func (s *RegistryService) executeTask(
 	}
 	s.handleTaskTransitionError(taskID, "finish_succeeded", "failed to mark task succeeded",
 		s.finishTask(taskID, TaskStatusSucceeded, scopedResultPayload, "", "", completedAt))
-}
-
-func (s *RegistryService) markTaskDispatched(taskID string) error {
-	if strings.TrimSpace(taskID) == "" {
-		return errors.New("task_id is required")
-	}
-	queries := s.taskQueries()
-	if queries == nil {
-		return errors.New("task store is unavailable")
-	}
-	rows, err := queries.MarkTaskDispatched(context.Background(), sqlc.MarkTaskDispatchedParams{
-		UpdatedAtUnixMs: s.nowFn().UnixMilli(),
-		TaskID:          taskID,
-	})
-	if err != nil {
-		return err
-	}
-	if rows == 0 {
-		return fmt.Errorf("%w: task %s transition to dispatched", ErrTaskTransitionNotApplied, taskID)
-	}
-	return nil
 }
 
 func (s *RegistryService) markTaskRunning(taskID string, commandID string) error {
@@ -587,9 +547,6 @@ func (s *RegistryService) failTaskOnPersistenceError(taskID string, stage string
 	if err := s.finishTask(taskID, TaskStatusFailed, nil, defaultTaskPersistErrCode, message, s.nowFn()); err != nil {
 		criticalErr := fmt.Errorf("task %s persistence fallback failed at %s: original=%w fallback=%v", taskID, stage, cause, err)
 		slog.Error("critical task persistence fallback failure", "task_id", taskID, "stage", stage, "error", criticalErr)
-		if s.criticalPersistenceFailureFn != nil {
-			s.criticalPersistenceFailureFn(criticalErr)
-		}
 		return criticalErr
 	}
 	return nil
@@ -653,15 +610,8 @@ func (s *RegistryService) maybePruneExpiredTasks(now time.Time) {
 		return
 	}
 	nowMS := now.UnixMilli()
-	minIntervalMS := inlineTaskPruneMinInterval.Milliseconds()
-	for {
-		last := s.lastInlineTaskPruneUnixMs.Load()
-		if last > 0 && nowMS-last < minIntervalMS {
-			return
-		}
-		if s.lastInlineTaskPruneUnixMs.CompareAndSwap(last, nowMS) {
-			break
-		}
+	if !claimPruneSlot(&s.lastInlineTaskPruneUnixMs, nowMS, inlineTaskPruneMinInterval.Milliseconds()) {
+		return
 	}
 	if queries := s.taskQueries(); queries != nil {
 		if _, err := queries.DeleteExpiredTerminalTasks(context.Background(), nowMS); err != nil {
@@ -719,15 +669,12 @@ func (s *RegistryService) getTaskRuntime(taskID string) *taskRecord {
 }
 
 func (s *RegistryService) completeTaskRuntime(taskID string) {
-	record := func() *taskRecord {
-		s.tasksMu.Lock()
-		defer s.tasksMu.Unlock()
-		record := s.tasks[taskID]
-		if record != nil {
-			delete(s.tasks, taskID)
-		}
-		return record
-	}()
+	s.tasksMu.Lock()
+	record := s.tasks[taskID]
+	if record != nil {
+		delete(s.tasks, taskID)
+	}
+	s.tasksMu.Unlock()
 	s.closeTaskRuntimeRecord(record)
 }
 

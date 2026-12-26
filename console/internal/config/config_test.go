@@ -5,43 +5,49 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 )
 
 func TestLoadDefaults(t *testing.T) {
-	t.Setenv("CONSOLE_HTTP_ADDR", "")
-	t.Setenv("CONSOLE_GRPC_ADDR", "")
-	t.Setenv("CONSOLE_OFFLINE_TTL_SEC", "")
-	t.Setenv("CONSOLE_HEARTBEAT_INTERVAL_SEC", "")
-	t.Setenv("CONSOLE_WORKER_CONNECTION_CONFLICT_POLICY", "")
-	t.Setenv("CONSOLE_DB_PATH", "")
-	t.Setenv("CONSOLE_DASHBOARD_USERNAME", "")
-	t.Setenv("CONSOLE_DASHBOARD_PASSWORD", "")
-	t.Setenv("CONSOLE_INITIAL_ADMIN_API_KEY", "")
-	t.Setenv("CONSOLE_JIT_SIGNING_KEY", "")
-	t.Setenv("CONSOLE_EXPORT_FILE_ENDPOINT", "")
-	t.Setenv("CONSOLE_EXPORT_FILE_REGION", "")
-	t.Setenv("CONSOLE_EXPORT_FILE_BUCKET_NAME", "")
-	t.Setenv("CONSOLE_EXPORT_FILE_EXPORT_PREFIX", "")
-	t.Setenv("CONSOLE_EXPORT_FILE_AK", "")
-	t.Setenv("CONSOLE_EXPORT_FILE_SK", "")
-	t.Setenv("CONSOLE_EXPORT_FILE_UPLOAD_PRESIGN_TTL_SEC", "")
-	t.Setenv("CONSOLE_EXPORT_FILE_DOWNLOAD_PRESIGN_TTL_SEC", "")
-	t.Setenv("CONSOLE_ENABLE_REGISTRATION", "")
-	t.Setenv("CONSOLE_MCP_TOKEN_QUERY_PARAM", "")
-	t.Setenv("CONSOLE_COMPUTER_USE_SESSION_ID_PREFIX", "")
-	t.Setenv("CONSOLE_PROXY_ENABLED", "")
-	t.Setenv("CONSOLE_PROXY_PUBLIC_BASE_DOMAIN", "")
-	t.Setenv("CONSOLE_PROXY_PUBLIC_SCHEME", "")
-	t.Setenv("CONSOLE_PROXY_INTERNAL_AUTH_TOKEN", "")
-	t.Setenv("CONSOLE_PROXY_ALLOWED_WORKER_CIDRS", "")
-	t.Setenv("CONSOLE_PROXY_ALLOWED_WORKER_PORTS", "")
-	t.Setenv("CONSOLE_PROXY_ROUTE_TTL_SEC", "")
-	t.Setenv("CONSOLE_PROXY_ROUTE_KEY_LENGTH", "")
-	t.Setenv("CONSOLE_PROXY_ROUTE_MAX_PER_ACCOUNT", "")
-	t.Setenv("CONSOLE_PROXY_ROUTE_MAX_PER_SESSION", "")
-	t.Setenv("CONSOLE_LOG_LEVEL", "")
-	t.Setenv("CONSOLE_LOG_FORMAT", "")
-	t.Setenv("CONSOLE_LOG_ADD_SOURCE", "")
+	for _, key := range []string{
+		"CONSOLE_HTTP_ADDR",
+		"CONSOLE_GRPC_ADDR",
+		"CONSOLE_OFFLINE_TTL_SEC",
+		"CONSOLE_HEARTBEAT_INTERVAL_SEC",
+		"CONSOLE_WORKER_CONNECTION_CONFLICT_POLICY",
+		"CONSOLE_DB_PATH",
+		"CONSOLE_DASHBOARD_USERNAME",
+		"CONSOLE_DASHBOARD_PASSWORD",
+		"CONSOLE_INITIAL_ADMIN_API_KEY",
+		"CONSOLE_JIT_SIGNING_KEY",
+		"CONSOLE_EXPORT_FILE_ENDPOINT",
+		"CONSOLE_EXPORT_FILE_REGION",
+		"CONSOLE_EXPORT_FILE_BUCKET_NAME",
+		"CONSOLE_EXPORT_FILE_EXPORT_PREFIX",
+		"CONSOLE_EXPORT_FILE_AK",
+		"CONSOLE_EXPORT_FILE_SK",
+		"CONSOLE_EXPORT_FILE_UPLOAD_PRESIGN_TTL_SEC",
+		"CONSOLE_EXPORT_FILE_DOWNLOAD_PRESIGN_TTL_SEC",
+		"CONSOLE_ENABLE_REGISTRATION",
+		"CONSOLE_MCP_TOKEN_QUERY_PARAM",
+		"CONSOLE_COMPUTER_USE_SESSION_ID_PREFIX",
+		"CONSOLE_PROXY_ENABLED",
+		"CONSOLE_PROXY_PUBLIC_BASE_DOMAIN",
+		"CONSOLE_PROXY_PUBLIC_SCHEME",
+		"CONSOLE_PROXY_INTERNAL_AUTH_TOKEN",
+		"CONSOLE_PROXY_ALLOWED_WORKER_CIDRS",
+		"CONSOLE_PROXY_ALLOWED_WORKER_PORTS",
+		"CONSOLE_PROXY_ROUTE_TTL_SEC",
+		"CONSOLE_PROXY_ROUTE_KEY_LENGTH",
+		"CONSOLE_PROXY_ROUTE_MAX_PER_ACCOUNT",
+		"CONSOLE_PROXY_ROUTE_MAX_PER_SESSION",
+		"CONSOLE_LOG_LEVEL",
+		"CONSOLE_LOG_FORMAT",
+		"CONSOLE_LOG_ADD_SOURCE",
+	} {
+		t.Setenv(key, "")
+	}
 
 	cfg := Load()
 	if cfg.HTTPAddr != defaultHTTPAddr {
@@ -56,7 +62,7 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.HeartbeatIntervalSec != int32(defaultHeartbeatIntervalSec) {
 		t.Fatalf("unexpected HeartbeatIntervalSec: %d", cfg.HeartbeatIntervalSec)
 	}
-	if cfg.WorkerConnectionPolicy != WorkerConnectionConflictPolicyReplace {
+	if cfg.WorkerConnectionPolicy != registry.WorkerConnectionConflictPolicyReplace {
 		t.Fatalf("unexpected WorkerConnectionConflictPolicy: %q", cfg.WorkerConnectionPolicy)
 	}
 	if cfg.DBPath != defaultDBPath {
@@ -298,11 +304,11 @@ func TestLoadRegistrationFlagFallback(t *testing.T) {
 func TestLoadWorkerConnectionConflictPolicy(t *testing.T) {
 	for _, tt := range []struct {
 		value string
-		want  WorkerConnectionConflictPolicy
+		want  registry.WorkerConnectionConflictPolicy
 	}{
-		{value: "REPLACE", want: WorkerConnectionConflictPolicyReplace},
-		{value: " reject ", want: WorkerConnectionConflictPolicyReject},
-		{value: "invalid", want: WorkerConnectionConflictPolicyReplace},
+		{value: "REPLACE", want: registry.WorkerConnectionConflictPolicyReplace},
+		{value: " reject ", want: registry.WorkerConnectionConflictPolicyReject},
+		{value: "invalid", want: registry.WorkerConnectionConflictPolicyReplace},
 	} {
 		t.Run(tt.value, func(t *testing.T) {
 			t.Setenv("CONSOLE_WORKER_CONNECTION_CONFLICT_POLICY", tt.value)
@@ -351,122 +357,108 @@ func TestLoadNormalizesHiddenTools(t *testing.T) {
 	}
 }
 
-func TestLoadMCPToolOverrides_NoEnv_Nil(t *testing.T) {
-	cfg := Load()
-	if cfg.MCPToolOverrides != nil {
-		t.Fatalf("expected nil MCPToolOverrides when no env set, got %#v", cfg.MCPToolOverrides)
-	}
-}
-
-func TestLoadMCPToolOverrides_Description_Override(t *testing.T) {
-	t.Setenv("CONSOLE_MCP_TOOL_ECHO_DESCRIPTION", "custom echo")
-	cfg := Load()
-	o, ok := cfg.MCPToolOverrides["echo"]
-	if !ok {
-		t.Fatalf("expected echo override, got %#v", cfg.MCPToolOverrides)
-	}
-	if o.Description == nil || *o.Description != "custom echo" {
-		t.Fatalf("expected description=custom echo, got %#v", o.Description)
-	}
-	if o.Title != nil {
-		t.Fatalf("expected nil Title, got %#v", o.Title)
-	}
-}
-
-func TestLoadMCPToolOverrides_Title_Override(t *testing.T) {
-	t.Setenv("CONSOLE_MCP_TOOL_PYTHON_EXEC_TITLE", "Py Runner")
-	cfg := Load()
-	o := cfg.MCPToolOverrides["pythonExec"]
-	if o.Title == nil || *o.Title != "Py Runner" {
-		t.Fatalf("expected Title=Py Runner, got %#v", o.Title)
-	}
-}
-
-func TestLoadMCPToolOverrides_ParamDescription_Override(t *testing.T) {
-	t.Setenv("CONSOLE_MCP_TOOL_TERMINAL_EXEC_PARAM_SESSION_ID_DESCRIPTION", "session token")
-	cfg := Load()
-	o := cfg.MCPToolOverrides["terminalExec"]
-	got, ok := o.ParamDescriptions["session_id"]
-	if !ok {
-		t.Fatalf("expected session_id param override, got %#v", o.ParamDescriptions)
-	}
-	if got == nil || *got != "session token" {
-		t.Fatalf("expected session_id=session token, got %#v", got)
-	}
-}
-
-func TestLoadMCPToolOverrides_ParamHidden_EmptyString(t *testing.T) {
-	t.Setenv("CONSOLE_MCP_TOOL_TERMINAL_EXEC_PARAM_SESSION_ID_DESCRIPTION", "")
-	cfg := Load()
-	o := cfg.MCPToolOverrides["terminalExec"]
-	got, ok := o.ParamDescriptions["session_id"]
-	if !ok {
-		t.Fatalf("expected session_id override present, got %#v", o.ParamDescriptions)
-	}
-	if got == nil {
-		t.Fatalf("expected non-nil pointer, got nil (means env not detected)")
-	}
-	if *got != "" {
-		t.Fatalf("expected empty string for hidden, got %q", *got)
-	}
-}
-
-func TestLoadMCPToolOverrides_Name_Override(t *testing.T) {
-	t.Setenv("CONSOLE_MCP_TOOL_PYTHON_EXEC_NAME", "py")
-	cfg := Load()
-	o, ok := cfg.MCPToolOverrides["pythonExec"]
-	if !ok {
-		t.Fatalf("expected pythonExec override, got %#v", cfg.MCPToolOverrides)
-	}
-	if o.Name == nil || *o.Name != "py" {
-		t.Fatalf("expected Name=py, got %#v", o.Name)
-	}
-	if o.Title != nil || o.Description != nil {
-		t.Fatalf("expected only Name to be set, got %#v", o)
-	}
-}
-
-func TestLoadMCPToolOverrides_NameEmptyString_Preserved(t *testing.T) {
-	// Empty string is preserved in config; the handler layer decides the
-	// fallback+warn behavior.
-	t.Setenv("CONSOLE_MCP_TOOL_ECHO_NAME", "")
-	cfg := Load()
-	o := cfg.MCPToolOverrides["echo"]
-	if o.Name == nil {
-		t.Fatalf("expected non-nil Name pointer (env set to empty)")
-	}
-	if *o.Name != "" {
-		t.Fatalf("expected empty string, got %q", *o.Name)
-	}
-}
-
-func TestLoadMCPToolOverrides_DescriptionEmptyString_Preserved(t *testing.T) {
-	// Empty string is preserved in config; the handler layer decides the
-	// fallback+warn for Title/Description.
-	t.Setenv("CONSOLE_MCP_TOOL_ECHO_DESCRIPTION", "")
-	cfg := Load()
-	o := cfg.MCPToolOverrides["echo"]
-	if o.Description == nil {
-		t.Fatalf("expected non-nil Description pointer (env set to empty)")
-	}
-	if *o.Description != "" {
-		t.Fatalf("expected empty string, got %q", *o.Description)
-	}
-}
-
-func TestToolNameToEnvSegment(t *testing.T) {
-	cases := map[string]string{
-		"echo":         "ECHO",
-		"pythonExec":   "PYTHON_EXEC",
-		"terminalExec": "TERMINAL_EXEC",
-		"computerUse":  "COMPUTER_USE",
-		"readImage":    "READ_IMAGE",
-		"exportFile":   "EXPORT_FILE",
-	}
-	for in, want := range cases {
-		if got := toolNameToEnvSegment(in); got != want {
-			t.Errorf("toolNameToEnvSegment(%q)=%q want %q", in, got, want)
+func TestLoadMCPToolOverrides(t *testing.T) {
+	t.Run("no env returns nil", func(t *testing.T) {
+		if got := Load().MCPToolOverrides; got != nil {
+			t.Fatalf("expected nil MCPToolOverrides when no env set, got %#v", got)
 		}
+	})
+
+	cases := []struct {
+		name   string
+		envKey string
+		envVal string
+		tool   string
+		check  func(*testing.T, MCPToolOverride)
+	}{
+		{
+			name:   "description override",
+			envKey: "CONSOLE_MCP_TOOL_ECHO_DESCRIPTION",
+			envVal: "custom echo",
+			tool:   "echo",
+			check: func(t *testing.T, o MCPToolOverride) {
+				if o.Description == nil || *o.Description != "custom echo" || o.Title != nil {
+					t.Fatalf("unexpected override: %#v", o)
+				}
+			},
+		},
+		{
+			name:   "title override",
+			envKey: "CONSOLE_MCP_TOOL_PYTHON_EXEC_TITLE",
+			envVal: "Py Runner",
+			tool:   "pythonExec",
+			check: func(t *testing.T, o MCPToolOverride) {
+				if o.Title == nil || *o.Title != "Py Runner" {
+					t.Fatalf("expected Title=Py Runner, got %#v", o.Title)
+				}
+			},
+		},
+		{
+			name:   "param description override",
+			envKey: "CONSOLE_MCP_TOOL_TERMINAL_EXEC_PARAM_SESSION_ID_DESCRIPTION",
+			envVal: "session token",
+			tool:   "terminalExec",
+			check: func(t *testing.T, o MCPToolOverride) {
+				if got := o.ParamDescriptions["session_id"]; got == nil || *got != "session token" {
+					t.Fatalf("expected session_id=session token, got %#v", o.ParamDescriptions)
+				}
+			},
+		},
+		{
+			name:   "param hidden empty string",
+			envKey: "CONSOLE_MCP_TOOL_TERMINAL_EXEC_PARAM_SESSION_ID_DESCRIPTION",
+			envVal: "",
+			tool:   "terminalExec",
+			check: func(t *testing.T, o MCPToolOverride) {
+				if got := o.ParamDescriptions["session_id"]; got == nil || *got != "" {
+					t.Fatalf("expected non-nil empty string for hidden param, got %#v", o.ParamDescriptions)
+				}
+			},
+		},
+		{
+			name:   "name override",
+			envKey: "CONSOLE_MCP_TOOL_PYTHON_EXEC_NAME",
+			envVal: "py",
+			tool:   "pythonExec",
+			check: func(t *testing.T, o MCPToolOverride) {
+				if o.Name == nil || *o.Name != "py" || o.Title != nil || o.Description != nil {
+					t.Fatalf("expected only Name=py, got %#v", o)
+				}
+			},
+		},
+		{
+			name:   "name empty string preserved",
+			envKey: "CONSOLE_MCP_TOOL_ECHO_NAME",
+			envVal: "",
+			tool:   "echo",
+			check: func(t *testing.T, o MCPToolOverride) {
+				if o.Name == nil || *o.Name != "" {
+					t.Fatalf("expected non-nil empty Name pointer, got %#v", o.Name)
+				}
+			},
+		},
+		{
+			name:   "description empty string preserved",
+			envKey: "CONSOLE_MCP_TOOL_ECHO_DESCRIPTION",
+			envVal: "",
+			tool:   "echo",
+			check: func(t *testing.T, o MCPToolOverride) {
+				if o.Description == nil || *o.Description != "" {
+					t.Fatalf("expected non-nil empty Description pointer, got %#v", o.Description)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(tc.envKey, tc.envVal)
+			o, ok := Load().MCPToolOverrides[tc.tool]
+			if !ok {
+				t.Fatalf("expected override for tool %q", tc.tool)
+			}
+			tc.check(t, o)
+		})
 	}
 }
 

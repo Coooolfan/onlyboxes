@@ -440,7 +440,7 @@ func TestUpgradeFrom0150ToSchemaCleanup(t *testing.T) {
 	}
 
 	// proxy_routes preserved valid row and dropped orphan.
-	proxyRoutes, err := upgraded.Queries.ListActiveProxyRoutes(ctx, 0)
+	proxyRoutes, err := upgraded.Queries.ListActiveProxyRoutes(ctx, sqlc.ListActiveProxyRoutesParams{ExpiresAtUnixMs: 0})
 	if err != nil || len(proxyRoutes) != 1 || proxyRoutes[0].RouteKey != "routevalid01" || proxyRoutes[0].SessionID != "sess:with:colons" || proxyRoutes[0].NodeID != "node_normal" {
 		t.Fatalf("unexpected migrated proxy routes: %#v err=%v", proxyRoutes, err)
 	}
@@ -478,7 +478,7 @@ func TestUpgradeFrom0150ToSchemaCleanup(t *testing.T) {
 	if _, err := upgraded.Queries.GetTaskByID(ctx, "task_valid"); err == nil {
 		t.Fatal("expected task_valid to cascade-delete with acc_member")
 	}
-	remainingProxyRoutes, err := upgraded.Queries.ListActiveProxyRoutes(ctx, 0)
+	remainingProxyRoutes, err := upgraded.Queries.ListActiveProxyRoutes(ctx, sqlc.ListActiveProxyRoutesParams{ExpiresAtUnixMs: 0})
 	if err != nil || len(remainingProxyRoutes) != 0 {
 		t.Fatalf("expected proxy routes to cascade-delete with acc_member, got %#v err=%v", remainingProxyRoutes, err)
 	}

@@ -53,10 +53,10 @@ type WorkerView struct {
 }
 
 type WorkerStats struct {
-	Total   int
-	Online  int
-	Offline int
-	Stale   int
+	Total   int `json:"total"`
+	Online  int `json:"online"`
+	Offline int `json:"offline"`
+	Stale   int `json:"stale"`
 }
 
 type ProvisionedWorker struct {

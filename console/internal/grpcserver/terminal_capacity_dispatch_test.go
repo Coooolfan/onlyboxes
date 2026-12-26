@@ -29,7 +29,7 @@ func addTerminalCapacityTestWorker(
 		},
 		TerminalSessionCapacity: capacity,
 	}
-	if err := svc.store.Upsert(hello, now); err != nil {
+	if err := registrytest.UpsertWorker(t, svc.store, hello, now); err != nil {
 		t.Fatalf("upsert worker %s: %v", nodeID, err)
 	}
 	session := newActiveSessionAt(nodeID, "worker-session-"+nodeID, hello, now)
@@ -38,28 +38,25 @@ func addTerminalCapacityTestWorker(
 	return session
 }
 
-func receiveCommandDispatch(t *testing.T, session *activeSession) *registryv1.CommandDispatch {
-	t.Helper()
-	select {
-	case response := <-session.commandOutbound:
-		dispatch := response.GetCommandDispatch()
-		if dispatch == nil {
-			t.Fatalf("expected command dispatch, got %#v", response.GetPayload())
-		}
-		return dispatch
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for command dispatch on %s", session.nodeID)
-		return nil
-	}
+type dispatchCallResult struct {
+	outcome commandOutcome
+	err     error
 }
 
-func assertNoCommandDispatch(t *testing.T, session *activeSession) {
-	t.Helper()
-	select {
-	case response := <-session.commandOutbound:
-		t.Fatalf("unexpected command dispatch on %s: %#v", session.nodeID, response.GetPayload())
-	case <-time.After(50 * time.Millisecond):
-	}
+func startDispatchCommand(
+	ctx context.Context,
+	svc *RegistryService,
+	capability string,
+	payload []byte,
+	timeout time.Duration,
+	opts dispatchOptions,
+) <-chan dispatchCallResult {
+	done := make(chan dispatchCallResult, 1)
+	go func() {
+		outcome, err := svc.dispatchCommand(ctx, capability, payload, timeout, opts)
+		done <- dispatchCallResult{outcome: outcome, err: err}
+	}()
+	return done
 }
 
 func terminalCapacity(maxActiveSessions int32, activeSessionCount int32) *registryv1.TerminalSessionCapacity {
@@ -233,37 +230,22 @@ func TestDispatchCommandRetriesTerminalCapacityOnAnotherWorker(t *testing.T) {
 	}
 
 	payload := []byte(`{"command":"pwd","session_id":"obx:owner-a:session-retry","create_if_missing":true}`)
-	type result struct {
-		outcome commandOutcome
-		err     error
-	}
-	done := make(chan result, 1)
 	var dispatchedMu sync.Mutex
 	dispatched := make([]string, 0, 2)
-	go func() {
-		outcome, err := svc.dispatchCommand(context.Background(), taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
-			ownerID:               "owner-a",
-			taskID:                "task-retry",
-			terminalSessionIntent: terminalSessionIntentKnownNew,
-			onDispatched: func(commandID string) error {
-				dispatchedMu.Lock()
-				defer dispatchedMu.Unlock()
-				dispatched = append(dispatched, commandID)
-				return nil
-			},
-		})
-		done <- result{outcome: outcome, err: err}
-	}()
+	done := startDispatchCommand(context.Background(), svc, taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
+		ownerID:               "owner-a",
+		taskID:                "task-retry",
+		terminalSessionIntent: terminalSessionIntentKnownNew,
+		onDispatched: func(commandID string) error {
+			dispatchedMu.Lock()
+			defer dispatchedMu.Unlock()
+			dispatched = append(dispatched, commandID)
+			return nil
+		},
+	})
 
 	dispatchA := receiveCommandDispatch(t, workerA)
-	workerA.resolvePending(&registryv1.CommandResult{
-		CommandId: dispatchA.GetCommandId(),
-		Error: &registryv1.CommandError{
-			Code:    terminalSessionCapacityExceededCode,
-			Message: "terminal session capacity exceeded",
-		},
-		CompletedUnixMs: now.UnixMilli(),
-	})
+	workerA.resolvePending(capacityExceededCommandResult(dispatchA.GetCommandId(), now))
 	dispatchB := receiveCommandDispatch(t, workerB)
 	if dispatchA.GetCommandId() == dispatchB.GetCommandId() {
 		t.Fatal("expected a fresh command ID for retry")
@@ -271,11 +253,7 @@ func TestDispatchCommandRetriesTerminalCapacityOnAnotherWorker(t *testing.T) {
 	if dispatchA.GetDeadlineUnixMs() == 0 || dispatchA.GetDeadlineUnixMs() != dispatchB.GetDeadlineUnixMs() {
 		t.Fatalf("expected attempts to share one deadline, got %d and %d", dispatchA.GetDeadlineUnixMs(), dispatchB.GetDeadlineUnixMs())
 	}
-	workerB.resolvePending(&registryv1.CommandResult{
-		CommandId:       dispatchB.GetCommandId(),
-		PayloadJson:     []byte(`{"session_id":"obx:owner-a:session-retry","stdout":"ok","lease_expires_unix_ms":4102444800000}`),
-		CompletedUnixMs: now.UnixMilli(),
-	})
+	workerB.resolvePending(terminalExecSuccessResult(dispatchB.GetCommandId(), "obx:owner-a:session-retry", now))
 
 	resultValue := <-done
 	if resultValue.err != nil || resultValue.outcome.err != nil {
@@ -309,28 +287,9 @@ func TestSubmitTaskSkipsReportedFullConnectedWorker(t *testing.T) {
 	svc.newTaskIDFn = func() (string, error) { return "task-connected-skip", nil }
 	svc.newTerminalSessionIDFn = func() (string, error) { return "session-connected-skip", nil }
 
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
-	streamA, _, err := connectWorkerWithHello(client, &registryv1.ConnectHello{
-		NodeId:                  "node-a",
-		WorkerSecret:            "secret-a",
-		Capabilities:            []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec, MaxInflight: 4}},
-		TerminalSessionCapacity: terminalCapacity(1, 1),
-	})
-	if err != nil {
-		t.Fatalf("connect full worker: %v", err)
-	}
-	defer streamA.CloseSend()
-	streamB, _, err := connectWorkerWithHello(client, &registryv1.ConnectHello{
-		NodeId:                  "node-b",
-		WorkerSecret:            "secret-b",
-		Capabilities:            []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec, MaxInflight: 4}},
-		TerminalSessionCapacity: terminalCapacity(2, 0),
-	})
-	if err != nil {
-		t.Fatalf("connect available worker: %v", err)
-	}
-	defer streamB.CloseSend()
+	client := newBufClient(t, svc)
+	streamA, _ := connectTerminalWorker(t, client, "node-a", "secret-a", terminalCapacity(1, 1))
+	streamB, _ := connectTerminalWorker(t, client, "node-b", "secret-b", terminalCapacity(2, 0))
 
 	submitted, err := svc.SubmitTask(context.Background(), SubmitTaskRequest{
 		Capability: taskCapabilityTerminalExec,
@@ -357,11 +316,7 @@ func TestSubmitTaskSkipsReportedFullConnectedWorker(t *testing.T) {
 		workerAResponse <- response
 	}()
 
-	responseB, err := streamB.Recv()
-	if err != nil || responseB.GetCommandDispatch() == nil {
-		t.Fatalf("receive available worker dispatch: response=%#v err=%v", responseB, err)
-	}
-	dispatchB := responseB.GetCommandDispatch()
+	dispatchB := recvStreamCommandDispatch(t, streamB)
 	select {
 	case response := <-workerAResponse:
 		t.Fatalf("reported-full worker received dispatch: %#v", response.GetPayload())
@@ -370,35 +325,8 @@ func TestSubmitTaskSkipsReportedFullConnectedWorker(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 
-	if err := streamB.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_CommandResult{
-			CommandResult: &registryv1.CommandResult{
-				CommandId:       dispatchB.GetCommandId(),
-				PayloadJson:     []byte(`{"session_id":"obx:owner-a:session-connected-skip","stdout":"ok","lease_expires_unix_ms":4102444800000}`),
-				CompletedUnixMs: now.UnixMilli(),
-			},
-		},
-	}); err != nil {
-		t.Fatalf("send available worker result: %v", err)
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		snapshot, found := svc.GetTask("task-connected-skip", "owner-a")
-		if !found {
-			t.Fatal("task disappeared")
-		}
-		if snapshot.Status == TaskStatusSucceeded {
-			break
-		}
-		if isTaskTerminal(snapshot.Status) {
-			t.Fatalf("capacity-aware task failed: %#v", snapshot)
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for capacity-aware task: %#v", snapshot)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	sendStreamCommandResult(t, streamB, terminalExecSuccessResult(dispatchB.GetCommandId(), "obx:owner-a:session-connected-skip", now))
+	_ = waitForTaskSucceeded(t, svc, "task-connected-skip", "owner-a")
 }
 
 func TestSubmitTaskRetriesCapacityAcrossConnectedWorkers(t *testing.T) {
@@ -425,60 +353,12 @@ func TestSubmitTaskRetriesCapacityAcrossConnectedWorkers(t *testing.T) {
 		return id, nil
 	}
 
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
-	connect := func(nodeID string, secret string) (workerStream interface {
-		Send(*registryv1.ConnectRequest) error
-		Recv() (*registryv1.ConnectResponse, error)
-		CloseSend() error
-	}, sessionID string) {
-		t.Helper()
-		stream, connectedSessionID, err := connectWorkerWithHello(client, &registryv1.ConnectHello{
-			NodeId:       nodeID,
-			WorkerSecret: secret,
-			Capabilities: []*registryv1.CapabilityDeclaration{{
-				Name:        taskCapabilityTerminalExec,
-				MaxInflight: 4,
-			}},
-			TerminalSessionCapacity: terminalCapacity(2, 0),
-		})
-		if err != nil {
-			t.Fatalf("connect %s: %v", nodeID, err)
-		}
-		return stream, connectedSessionID
-	}
-	streamA, sessionA := connect("node-a", "secret-a")
-	defer streamA.CloseSend()
-	streamB, sessionB := connect("node-b", "secret-b")
-	defer streamB.CloseSend()
+	client := newBufClient(t, svc)
+	streamA, sessionA := connectTerminalWorker(t, client, "node-a", "secret-a", terminalCapacity(2, 0))
+	streamB, sessionB := connectTerminalWorker(t, client, "node-b", "secret-b", terminalCapacity(2, 0))
 
-	for _, heartbeat := range []struct {
-		stream interface {
-			Send(*registryv1.ConnectRequest) error
-			Recv() (*registryv1.ConnectResponse, error)
-		}
-		nodeID    string
-		sessionID string
-	}{
-		{stream: streamA, nodeID: "node-a", sessionID: sessionA},
-		{stream: streamB, nodeID: "node-b", sessionID: sessionB},
-	} {
-		if err := heartbeat.stream.Send(&registryv1.ConnectRequest{
-			Payload: &registryv1.ConnectRequest_Heartbeat{
-				Heartbeat: &registryv1.HeartbeatFrame{
-					NodeId:             heartbeat.nodeID,
-					SessionId:          heartbeat.sessionID,
-					ActiveSessionCount: 0,
-				},
-			},
-		}); err != nil {
-			t.Fatalf("send heartbeat for %s: %v", heartbeat.nodeID, err)
-		}
-		response, err := heartbeat.stream.Recv()
-		if err != nil || response.GetHeartbeatAck() == nil {
-			t.Fatalf("heartbeat ack for %s: response=%#v err=%v", heartbeat.nodeID, response, err)
-		}
-	}
+	sendHeartbeatAndExpectAck(t, streamA, &registryv1.HeartbeatFrame{NodeId: "node-a", SessionId: sessionA, ActiveSessionCount: 0})
+	sendHeartbeatAndExpectAck(t, streamB, &registryv1.HeartbeatFrame{NodeId: "node-b", SessionId: sessionB, ActiveSessionCount: 0})
 
 	submitted, err := svc.SubmitTask(context.Background(), SubmitTaskRequest{
 		Capability: taskCapabilityTerminalExec,
@@ -494,34 +374,13 @@ func TestSubmitTaskRetriesCapacityAcrossConnectedWorkers(t *testing.T) {
 		t.Fatalf("unexpected task ID: %s", submitted.Task.TaskID)
 	}
 
-	responseA, err := streamA.Recv()
-	if err != nil || responseA.GetCommandDispatch() == nil {
-		t.Fatalf("receive worker A dispatch: response=%#v err=%v", responseA, err)
-	}
-	dispatchA := responseA.GetCommandDispatch()
+	dispatchA := recvStreamCommandDispatch(t, streamA)
 	if dispatchA.GetCommandId() != "connected-command-a" {
 		t.Fatalf("unexpected worker A command ID: %s", dispatchA.GetCommandId())
 	}
-	if err := streamA.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_CommandResult{
-			CommandResult: &registryv1.CommandResult{
-				CommandId: dispatchA.GetCommandId(),
-				Error: &registryv1.CommandError{
-					Code:    terminalSessionCapacityExceededCode,
-					Message: "terminal session capacity exceeded",
-				},
-				CompletedUnixMs: now.UnixMilli(),
-			},
-		},
-	}); err != nil {
-		t.Fatalf("send worker A capacity result: %v", err)
-	}
+	sendStreamCommandResult(t, streamA, capacityExceededCommandResult(dispatchA.GetCommandId(), now))
 
-	responseB, err := streamB.Recv()
-	if err != nil || responseB.GetCommandDispatch() == nil {
-		t.Fatalf("receive worker B dispatch: response=%#v err=%v", responseB, err)
-	}
-	dispatchB := responseB.GetCommandDispatch()
+	dispatchB := recvStreamCommandDispatch(t, streamB)
 	if dispatchB.GetCommandId() != "connected-command-b" {
 		t.Fatalf("unexpected worker B command ID: %s", dispatchB.GetCommandId())
 	}
@@ -532,44 +391,18 @@ func TestSubmitTaskRetriesCapacityAcrossConnectedWorkers(t *testing.T) {
 	if scopedPayload.SessionID != "obx:owner-a:external-session" || !scopedPayload.CreateIfMissing {
 		t.Fatalf("unexpected scoped terminal payload: %#v", scopedPayload)
 	}
-	if err := streamB.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_CommandResult{
-			CommandResult: &registryv1.CommandResult{
-				CommandId:       dispatchB.GetCommandId(),
-				PayloadJson:     []byte(`{"session_id":"obx:owner-a:external-session","stdout":"ok","lease_expires_unix_ms":4102444800000}`),
-				CompletedUnixMs: now.UnixMilli(),
-			},
-		},
-	}); err != nil {
-		t.Fatalf("send worker B success result: %v", err)
-	}
+	sendStreamCommandResult(t, streamB, terminalExecSuccessResult(dispatchB.GetCommandId(), "obx:owner-a:external-session", now))
 
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		snapshot, found := svc.GetTask("task-connected-retry", "owner-a")
-		if !found {
-			t.Fatal("task disappeared")
-		}
-		if snapshot.Status == TaskStatusSucceeded {
-			if snapshot.CommandID != "connected-command-b" {
-				t.Fatalf("task retained stale command ID: %s", snapshot.CommandID)
-			}
-			var resultPayload map[string]any
-			if err := json.Unmarshal(snapshot.ResultJSON, &resultPayload); err != nil {
-				t.Fatalf("decode task result: %v", err)
-			}
-			if resultPayload["session_id"] != "external-session" || resultPayload["stdout"] != "ok" {
-				t.Fatalf("unexpected task result: %#v", resultPayload)
-			}
-			break
-		}
-		if isTaskTerminal(snapshot.Status) {
-			t.Fatalf("task failed after retry: %#v", snapshot)
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for task success: %#v", snapshot)
-		}
-		time.Sleep(10 * time.Millisecond)
+	snapshot := waitForTaskSucceeded(t, svc, "task-connected-retry", "owner-a")
+	if snapshot.CommandID != "connected-command-b" {
+		t.Fatalf("task retained stale command ID: %s", snapshot.CommandID)
+	}
+	var resultPayload map[string]any
+	if err := json.Unmarshal(snapshot.ResultJSON, &resultPayload); err != nil {
+		t.Fatalf("decode task result: %v", err)
+	}
+	if resultPayload["session_id"] != "external-session" || resultPayload["stdout"] != "ok" {
+		t.Fatalf("unexpected task result: %#v", resultPayload)
 	}
 
 	route, ok := svc.terminalSessionRouteSnapshot("obx:owner-a:external-session", now)
@@ -611,21 +444,9 @@ func TestTerminalCapacityRetryWorksForAllTaskModes(t *testing.T) {
 			}()
 
 			dispatchA := receiveCommandDispatch(t, workerA)
-			workerA.resolvePending(&registryv1.CommandResult{
-				CommandId: dispatchA.GetCommandId(),
-				Error: &registryv1.CommandError{
-					Code:    terminalSessionCapacityExceededCode,
-					Message: "terminal session capacity exceeded",
-				},
-				CompletedUnixMs: now.UnixMilli(),
-			})
+			workerA.resolvePending(capacityExceededCommandResult(dispatchA.GetCommandId(), now))
 			dispatchB := receiveCommandDispatch(t, workerB)
-			workerB.resolvePending(&registryv1.CommandResult{
-				CommandId: dispatchB.GetCommandId(),
-				PayloadJson: []byte(`{"session_id":"obx:owner-a:session-mode-` +
-					string(mode) + `","stdout":"ok","lease_expires_unix_ms":4102444800000}`),
-				CompletedUnixMs: now.UnixMilli(),
-			})
+			workerB.resolvePending(terminalExecSuccessResult(dispatchB.GetCommandId(), "obx:owner-a:session-mode-"+string(mode), now))
 
 			submitted := <-submitDone
 			if submitted.err != nil {
@@ -635,25 +456,9 @@ func TestTerminalCapacityRetryWorksForAllTaskModes(t *testing.T) {
 				t.Fatalf("%s submit did not return completed success: %#v", mode, submitted.result)
 			}
 
-			deadline := time.Now().Add(2 * time.Second)
-			for {
-				snapshot, found := svc.GetTask("task-mode-"+string(mode), "owner-a")
-				if !found {
-					t.Fatal("task disappeared")
-				}
-				if snapshot.Status == TaskStatusSucceeded {
-					if snapshot.RequestID != "request-mode-"+string(mode) || snapshot.CommandID != dispatchB.GetCommandId() {
-						t.Fatalf("task identity changed across retry: %#v", snapshot)
-					}
-					break
-				}
-				if isTaskTerminal(snapshot.Status) {
-					t.Fatalf("%s task ended unsuccessfully: %#v", mode, snapshot)
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("timed out waiting for %s task: %#v", mode, snapshot)
-				}
-				time.Sleep(10 * time.Millisecond)
+			snapshot := waitForTaskSucceeded(t, svc, "task-mode-"+string(mode), "owner-a")
+			if snapshot.RequestID != "request-mode-"+string(mode) || snapshot.CommandID != dispatchB.GetCommandId() {
+				t.Fatalf("task identity changed across retry: %#v", snapshot)
 			}
 		})
 	}
@@ -668,18 +473,10 @@ func TestDispatchCommandDoesNotRetryNonCapacityOrAmbiguousFailures(t *testing.T)
 		workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(2, 0))
 		workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
 		payload := []byte(`{"command":"pwd","session_id":"session-busy","create_if_missing":true}`)
-		type result struct {
-			outcome commandOutcome
-			err     error
-		}
-		done := make(chan result, 1)
-		go func() {
-			outcome, err := svc.dispatchCommand(context.Background(), taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
-				ownerID:               "owner-a",
-				terminalSessionIntent: terminalSessionIntentKnownNew,
-			})
-			done <- result{outcome: outcome, err: err}
-		}()
+		done := startDispatchCommand(context.Background(), svc, taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
+			ownerID:               "owner-a",
+			terminalSessionIntent: terminalSessionIntentKnownNew,
+		})
 
 		dispatch := receiveCommandDispatch(t, workerA)
 		workerA.resolvePending(&registryv1.CommandResult{
@@ -703,18 +500,10 @@ func TestDispatchCommandDoesNotRetryNonCapacityOrAmbiguousFailures(t *testing.T)
 		workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(2, 0))
 		workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
 		payload := []byte(`{"command":"pwd","session_id":"session-stream","create_if_missing":true}`)
-		type result struct {
-			outcome commandOutcome
-			err     error
-		}
-		done := make(chan result, 1)
-		go func() {
-			outcome, err := svc.dispatchCommand(context.Background(), taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
-				ownerID:               "owner-a",
-				terminalSessionIntent: terminalSessionIntentKnownNew,
-			})
-			done <- result{outcome: outcome, err: err}
-		}()
+		done := startDispatchCommand(context.Background(), svc, taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
+			ownerID:               "owner-a",
+			terminalSessionIntent: terminalSessionIntentKnownNew,
+		})
 
 		_ = receiveCommandDispatch(t, workerA)
 		workerA.close(errors.New("worker stream closed"))
@@ -735,59 +524,27 @@ func TestConcurrentProvisionalCapacityOnlyLastRollbackRetries(t *testing.T) {
 	workerA := addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(2, 0))
 	workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
 	payload := []byte(`{"command":"pwd","session_id":"obx:owner-a:session-shared-retry","create_if_missing":true}`)
-	type result struct {
-		outcome commandOutcome
-		err     error
+	opts := dispatchOptions{
+		ownerID:               "owner-a",
+		terminalSessionIntent: terminalSessionIntentKnownNew,
 	}
-	firstDone := make(chan result, 1)
-	secondDone := make(chan result, 1)
 
-	go func() {
-		outcome, err := svc.dispatchCommand(context.Background(), taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
-			ownerID:               "owner-a",
-			terminalSessionIntent: terminalSessionIntentKnownNew,
-		})
-		firstDone <- result{outcome: outcome, err: err}
-	}()
+	firstDone := startDispatchCommand(context.Background(), svc, taskCapabilityTerminalExec, payload, 2*time.Second, opts)
 	firstDispatch := receiveCommandDispatch(t, workerA)
 
-	go func() {
-		outcome, err := svc.dispatchCommand(context.Background(), taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
-			ownerID:               "owner-a",
-			terminalSessionIntent: terminalSessionIntentKnownNew,
-		})
-		secondDone <- result{outcome: outcome, err: err}
-	}()
+	secondDone := startDispatchCommand(context.Background(), svc, taskCapabilityTerminalExec, payload, 2*time.Second, opts)
 	secondDispatch := receiveCommandDispatch(t, workerA)
 
-	workerA.resolvePending(&registryv1.CommandResult{
-		CommandId: firstDispatch.GetCommandId(),
-		Error: &registryv1.CommandError{
-			Code:    terminalSessionCapacityExceededCode,
-			Message: "terminal session capacity exceeded",
-		},
-		CompletedUnixMs: now.UnixMilli(),
-	})
+	workerA.resolvePending(capacityExceededCommandResult(firstDispatch.GetCommandId(), now))
 	first := <-firstDone
 	if first.err != nil || !isSessionCapacityCommandError(first.outcome.err) {
 		t.Fatalf("first shared attempt unexpectedly retried: outcome=%v err=%v", first.outcome.err, first.err)
 	}
 	assertNoCommandDispatch(t, workerB)
 
-	workerA.resolvePending(&registryv1.CommandResult{
-		CommandId: secondDispatch.GetCommandId(),
-		Error: &registryv1.CommandError{
-			Code:    terminalSessionCapacityExceededCode,
-			Message: "terminal session capacity exceeded",
-		},
-		CompletedUnixMs: now.UnixMilli(),
-	})
+	workerA.resolvePending(capacityExceededCommandResult(secondDispatch.GetCommandId(), now))
 	retryDispatch := receiveCommandDispatch(t, workerB)
-	workerB.resolvePending(&registryv1.CommandResult{
-		CommandId:       retryDispatch.GetCommandId(),
-		PayloadJson:     []byte(`{"session_id":"obx:owner-a:session-shared-retry","stdout":"ok","lease_expires_unix_ms":4102444800000}`),
-		CompletedUnixMs: now.UnixMilli(),
-	})
+	workerB.resolvePending(terminalExecSuccessResult(retryDispatch.GetCommandId(), "obx:owner-a:session-shared-retry", now))
 	second := <-secondDone
 	if second.err != nil || second.outcome.err != nil {
 		t.Fatalf("last provisional user did not retry successfully: outcome=%v err=%v", second.outcome.err, second.err)
@@ -807,30 +564,15 @@ func TestDispatchCommandPreservesCapacityErrorAfterAllWorkersReject(t *testing.T
 	workerB := addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(1, 1))
 
 	payload := []byte(`{"command":"pwd","session_id":"session-full","create_if_missing":true}`)
-	type result struct {
-		outcome commandOutcome
-		err     error
-	}
-	done := make(chan result, 1)
-	go func() {
-		outcome, err := svc.dispatchCommand(context.Background(), taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
-			ownerID:               "owner-a",
-			taskID:                "task-full",
-			terminalSessionIntent: terminalSessionIntentKnownNew,
-		})
-		done <- result{outcome: outcome, err: err}
-	}()
+	done := startDispatchCommand(context.Background(), svc, taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
+		ownerID:               "owner-a",
+		taskID:                "task-full",
+		terminalSessionIntent: terminalSessionIntentKnownNew,
+	})
 
 	for _, worker := range []*activeSession{workerA, workerB} {
 		dispatch := receiveCommandDispatch(t, worker)
-		worker.resolvePending(&registryv1.CommandResult{
-			CommandId: dispatch.GetCommandId(),
-			Error: &registryv1.CommandError{
-				Code:    terminalSessionCapacityExceededCode,
-				Message: "terminal session capacity exceeded",
-			},
-			CompletedUnixMs: now.UnixMilli(),
-		})
+		worker.resolvePending(capacityExceededCommandResult(dispatch.GetCommandId(), now))
 	}
 
 	resultValue := <-done
@@ -856,28 +598,13 @@ func TestDispatchCommandPreservesSessionCapacityWhenRemainingWorkerInflightIsFul
 	}
 
 	payload := []byte(`{"command":"pwd","session_id":"session-mixed-capacity","create_if_missing":true}`)
-	type result struct {
-		outcome commandOutcome
-		err     error
-	}
-	done := make(chan result, 1)
-	go func() {
-		outcome, err := svc.dispatchCommand(context.Background(), taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
-			ownerID:               "owner-a",
-			terminalSessionIntent: terminalSessionIntentKnownNew,
-		})
-		done <- result{outcome: outcome, err: err}
-	}()
+	done := startDispatchCommand(context.Background(), svc, taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
+		ownerID:               "owner-a",
+		terminalSessionIntent: terminalSessionIntentKnownNew,
+	})
 
 	dispatch := receiveCommandDispatch(t, workerA)
-	workerA.resolvePending(&registryv1.CommandResult{
-		CommandId: dispatch.GetCommandId(),
-		Error: &registryv1.CommandError{
-			Code:    terminalSessionCapacityExceededCode,
-			Message: "terminal session capacity exceeded",
-		},
-		CompletedUnixMs: now.UnixMilli(),
-	})
+	workerA.resolvePending(capacityExceededCommandResult(dispatch.GetCommandId(), now))
 	resultValue := <-done
 	if resultValue.err != nil || !isSessionCapacityCommandError(resultValue.outcome.err) {
 		t.Fatalf("expected concrete session capacity error, outcome=%v err=%v", resultValue.outcome.err, resultValue.err)
@@ -895,22 +622,14 @@ func TestDispatchCommandCancellationAfterEnqueueDoesNotTryAnotherWorker(t *testi
 	defer cancel()
 
 	payload := []byte(`{"command":"pwd","session_id":"session-cancel","create_if_missing":true}`)
-	type result struct {
-		outcome commandOutcome
-		err     error
-	}
-	done := make(chan result, 1)
-	go func() {
-		outcome, err := svc.dispatchCommand(ctx, taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
-			ownerID:               "owner-a",
-			terminalSessionIntent: terminalSessionIntentKnownNew,
-			onDispatched: func(string) error {
-				cancel()
-				return nil
-			},
-		})
-		done <- result{outcome: outcome, err: err}
-	}()
+	done := startDispatchCommand(ctx, svc, taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
+		ownerID:               "owner-a",
+		terminalSessionIntent: terminalSessionIntentKnownNew,
+		onDispatched: func(string) error {
+			cancel()
+			return nil
+		},
+	})
 
 	_ = receiveCommandDispatch(t, workerA)
 	resultValue := <-done
@@ -930,28 +649,13 @@ func TestDispatchCommandDoesNotRetryCapacityForConfirmedRoute(t *testing.T) {
 	svc.bindTerminalSessionRoute(scopedPinned, workerA.nodeID, now)
 
 	payload := []byte(`{"command":"pwd","session_id":"` + scopedPinned + `","create_if_missing":true}`)
-	type result struct {
-		outcome commandOutcome
-		err     error
-	}
-	done := make(chan result, 1)
-	go func() {
-		outcome, err := svc.dispatchCommand(context.Background(), taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
-			ownerID:               "owner-a",
-			terminalSessionIntent: terminalSessionIntentKnownNew,
-		})
-		done <- result{outcome: outcome, err: err}
-	}()
+	done := startDispatchCommand(context.Background(), svc, taskCapabilityTerminalExec, payload, 2*time.Second, dispatchOptions{
+		ownerID:               "owner-a",
+		terminalSessionIntent: terminalSessionIntentKnownNew,
+	})
 
 	dispatch := receiveCommandDispatch(t, workerA)
-	workerA.resolvePending(&registryv1.CommandResult{
-		CommandId: dispatch.GetCommandId(),
-		Error: &registryv1.CommandError{
-			Code:    terminalSessionCapacityExceededCode,
-			Message: "terminal session capacity exceeded",
-		},
-		CompletedUnixMs: now.UnixMilli(),
-	})
+	workerA.resolvePending(capacityExceededCommandResult(dispatch.GetCommandId(), now))
 	resultValue := <-done
 	if resultValue.err != nil || !isSessionCapacityCommandError(resultValue.outcome.err) {
 		t.Fatalf("expected pinned capacity error, outcome=%v err=%v", resultValue.outcome.err, resultValue.err)

@@ -34,7 +34,7 @@ func NewMCPHandler(
 	logger := slog.Default()
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    mcpServerName,
-		Version: mcpServerVersion,
+		Version: consoleVersion(),
 	}, &mcp.ServerOptions{
 		Capabilities: &mcp.ServerCapabilities{
 			Logging: &mcp.LoggingCapabilities{},
@@ -62,11 +62,6 @@ func NewMCPHandler(
 					"tool", capabilityID, "override", final, "owner", owner)
 				final = capabilityID
 			}
-		}
-		if owner, ok := nameToCapabilityID[final]; ok && owner != capabilityID {
-			logger.Error("MCP tool default name already taken by another tool's override; aborting MCP server registration",
-				"tool", capabilityID, "name", final, "owner", owner)
-			panic("onlyboxes: duplicate MCP tool name " + final + " for capability " + capabilityID)
 		}
 		nameToCapabilityID[final] = capabilityID
 		return final

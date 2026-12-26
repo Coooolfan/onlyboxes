@@ -11,12 +11,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/onlyboxes/onlyboxes/console/internal/grpcserver"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
+	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 )
 
 const (
@@ -30,11 +34,81 @@ const (
 
 const testDashboardAccountID = "acc-test-dashboard"
 
+type testCredentialListResponse[T any] struct {
+	Items []T `json:"items"`
+	Total int `json:"total"`
+}
+
 type testAuthBundle struct {
 	DB          *persistence.DB
 	ConsoleAuth *ConsoleAuth
 	MCPAuth     *MCPAuth
 	APIKeyAuth  *APIKeyAuth
+}
+
+type fakeDispatcher struct {
+	dispatchEcho func(ctx context.Context, message string, timeout time.Duration) (string, error)
+	submitTask   func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error)
+	getTask      func(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool)
+	cancelTask   func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error)
+}
+
+func (f *fakeDispatcher) DispatchEcho(ctx context.Context, message string, timeout time.Duration) (string, error) {
+	if f.dispatchEcho != nil {
+		return f.dispatchEcho(ctx, message, timeout)
+	}
+	return message, nil
+}
+
+func (f *fakeDispatcher) SubmitTask(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
+	if f.submitTask != nil {
+		return f.submitTask(ctx, req)
+	}
+	return grpcserver.SubmitTaskResult{}, grpcserver.ErrNoCapabilityWorker
+}
+
+func (f *fakeDispatcher) GetTask(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
+	if f.getTask != nil {
+		return f.getTask(taskID, ownerID)
+	}
+	return grpcserver.TaskSnapshot{}, false
+}
+
+func (f *fakeDispatcher) CancelTask(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
+	if f.cancelTask != nil {
+		return f.cancelTask(taskID, ownerID)
+	}
+	return grpcserver.TaskSnapshot{}, grpcserver.ErrTaskNotFound
+}
+
+func newWorkerHandlerWithDispatcher(store *registry.Store, offlineTTL time.Duration, dispatcher CommandDispatcher) *WorkerHandler {
+	h := NewWorkerHandler(store, offlineTTL, nil)
+	h.dispatcher = dispatcher
+	return h
+}
+
+var testAuthDBSeq atomic.Uint64
+
+func openTestAuthDB(t testing.TB) *persistence.DB {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	path := fmt.Sprintf("file:onlyboxes-auth-test-%d-%d?mode=memory&cache=shared", time.Now().UnixNano(), testAuthDBSeq.Add(1))
+	db, err := persistence.Open(ctx, persistence.Options{
+		Path:             path,
+		BusyTimeoutMS:    5000,
+		HashKey:          "test-hash-key",
+		TaskRetentionDay: 30,
+	})
+	if err != nil {
+		t.Fatalf("open test auth db: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+	return db
 }
 
 func newTestConsoleAuth(t *testing.T) *ConsoleAuth {
@@ -44,20 +118,9 @@ func newTestConsoleAuth(t *testing.T) *ConsoleAuth {
 func newTestConsoleAuthWithRegistration(t *testing.T, registrationEnabled bool) *ConsoleAuth {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	path := fmt.Sprintf("file:onlyboxes-consoleauth-test-%d?mode=memory&cache=shared", time.Now().UnixNano())
-	db, err := persistence.Open(ctx, persistence.Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open test console auth db: %v", err)
-	}
+	db := openTestAuthDB(t)
 	seedTestAccount(t, db.Queries, testDashboardAccountID, testDashboardUsername, testDashboardPassword, true)
-	auth, err := NewConsoleAuth(db.Queries, registrationEnabled)
+	auth, err := NewConsoleAuth(db, registrationEnabled)
 	if err != nil {
 		t.Fatalf("new console auth: %v", err)
 	}
@@ -70,10 +133,10 @@ func newTestMCPAuth(t testing.TB) *MCPAuth {
 	auth := newBareTestMCPAuth(t)
 	tokenA := testMCPToken
 	tokenB := testMCPTokenB
-	if _, _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &tokenA); err != nil {
+	if _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &tokenA); err != nil {
 		t.Fatalf("seed token-a: %v", err)
 	}
-	if _, _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-b", &tokenB); err != nil {
+	if _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-b", &tokenB); err != nil {
 		t.Fatalf("seed token-b: %v", err)
 	}
 	return auth
@@ -82,19 +145,7 @@ func newTestMCPAuth(t testing.TB) *MCPAuth {
 func newBareTestMCPAuth(t testing.TB) *MCPAuth {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	path := fmt.Sprintf("file:onlyboxes-mcpauth-test-%d?mode=memory&cache=shared", time.Now().UnixNano())
-	db, err := persistence.Open(ctx, persistence.Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open test mcp auth db: %v", err)
-	}
+	db := openTestAuthDB(t)
 	seedTestAccount(t, db.Queries, testDashboardAccountID, testDashboardUsername, testDashboardPassword, true)
 	auth, err := NewMCPAuthWithPersistence(db)
 	if err != nil {
@@ -107,26 +158,13 @@ func newBareTestMCPAuth(t testing.TB) *MCPAuth {
 func newTestAuthBundle(t testing.TB, registrationEnabled bool) *testAuthBundle {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	path := fmt.Sprintf("file:onlyboxes-authbundle-test-%d?mode=memory&cache=shared", time.Now().UnixNano())
-	db, err := persistence.Open(ctx, persistence.Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open test auth bundle db: %v", err)
-	}
+	db := openTestAuthDB(t)
 	seedTestAccount(t, db.Queries, testDashboardAccountID, testDashboardUsername, testDashboardPassword, true)
 
-	consoleAuth, err := NewConsoleAuth(db.Queries, registrationEnabled)
+	consoleAuth, err := NewConsoleAuth(db, registrationEnabled)
 	if err != nil {
 		t.Fatalf("new console auth bundle: %v", err)
 	}
-	consoleAuth.SetPersistenceDB(db)
 	consoleAuth.SetDashboardJITSigningKey(testDashboardJITKey)
 	mcpAuth, err := NewMCPAuthWithPersistence(db)
 	if err != nil {
@@ -167,15 +205,24 @@ func setMCPTokenHeader(req *http.Request) {
 	req.Header.Set(trustedTokenHeader, "Bearer "+testMCPToken)
 }
 
+var testPasswordHashCache sync.Map
+
 func seedTestAccount(t testing.TB, queries *sqlc.Queries, accountID string, username string, password string, isAdmin bool) {
 	t.Helper()
 
 	if queries == nil {
 		t.Fatalf("seed test account requires non-nil queries")
 	}
-	passwordHash, err := hashDashboardPassword(password)
-	if err != nil {
-		t.Fatalf("hash dashboard password: %v", err)
+	var passwordHash string
+	if cached, ok := testPasswordHashCache.Load(password); ok {
+		passwordHash = cached.(string)
+	} else {
+		var err error
+		passwordHash, err = hashDashboardPassword(password)
+		if err != nil {
+			t.Fatalf("hash dashboard password: %v", err)
+		}
+		testPasswordHashCache.Store(password, passwordHash)
 	}
 	nowMS := time.Now().UnixMilli()
 	if err := queries.InsertAccount(context.Background(), sqlc.InsertAccountParams{
@@ -234,10 +281,15 @@ func makeTestJITTokenWithPrefixAndKey(t testing.TB, prefix string, key string, c
 
 func loginSessionCookie(t *testing.T, router http.Handler) *http.Cookie {
 	t.Helper()
+	return loginSessionCookieFor(t, router, testDashboardUsername, testDashboardPassword)
+}
+
+func loginSessionCookieFor(t *testing.T, router http.Handler, username string, password string) *http.Cookie {
+	t.Helper()
 
 	body, err := json.Marshal(loginRequest{
-		Username: testDashboardUsername,
-		Password: testDashboardPassword,
+		Username: username,
+		Password: password,
 	})
 	if err != nil {
 		t.Fatalf("failed to marshal login request: %v", err)
@@ -249,7 +301,7 @@ func loginSessionCookie(t *testing.T, router http.Handler) *http.Cookie {
 	router.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
-		t.Fatalf("expected login success, got %d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("expected login success for %q, got %d body=%s", username, rec.Code, rec.Body.String())
 	}
 
 	resp := rec.Result()

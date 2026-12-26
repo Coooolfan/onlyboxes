@@ -9,17 +9,6 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
-func TestSysCapabilityMaxInflightFallsBackToOne(t *testing.T) {
-	for _, declared := range []int{0, -1} {
-		if got := sysCapabilityMaxInflight(declared); got != 1 {
-			t.Fatalf("declared %d: expected 1, got %d", declared, got)
-		}
-	}
-	if got := sysCapabilityMaxInflight(4); got != 4 {
-		t.Fatalf("expected declared value to be kept, got %d", got)
-	}
-}
-
 // worker-sys has a pinned capability allowlist, but the per-capability concurrency is
 // the worker's own configuration and must survive the hello rewrite.
 func TestResolveHelloByWorkerTypeKeepsSysDeclaredMaxInflight(t *testing.T) {
@@ -76,20 +65,22 @@ func TestResolveHelloByWorkerTypeDefaultsSysMaxInflight(t *testing.T) {
 
 	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-sys": "secret-sys"}, 5, 15)
 
-	resolved, err := svc.resolveHelloByWorkerType(&registryv1.ConnectHello{
-		NodeId: "node-sys",
-		Capabilities: []*registryv1.CapabilityDeclaration{
-			{Name: computerUseCapabilityDeclared},
-			{Name: readImageCapabilityDeclared},
-		},
-	})
-	if err != nil {
-		t.Fatalf("resolve hello failed: %v", err)
-	}
+	for _, declared := range []int32{0, -1} {
+		resolved, err := svc.resolveHelloByWorkerType(&registryv1.ConnectHello{
+			NodeId: "node-sys",
+			Capabilities: []*registryv1.CapabilityDeclaration{
+				{Name: computerUseCapabilityDeclared, MaxInflight: declared},
+				{Name: readImageCapabilityDeclared, MaxInflight: declared},
+			},
+		})
+		if err != nil {
+			t.Fatalf("resolve hello (declared=%d) failed: %v", declared, err)
+		}
 
-	for _, capability := range resolved.GetCapabilities() {
-		if capability.GetMaxInflight() != 1 {
-			t.Fatalf("%s: expected default 1, got %d", capability.GetName(), capability.GetMaxInflight())
+		for _, capability := range resolved.GetCapabilities() {
+			if capability.GetMaxInflight() != 1 {
+				t.Fatalf("declared=%d %s: expected default 1, got %d", declared, capability.GetName(), capability.GetMaxInflight())
+			}
 		}
 	}
 }

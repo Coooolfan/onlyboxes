@@ -13,32 +13,10 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
-type fakeTaskDispatcher struct {
-	submit func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error)
-	get    func(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool)
-	cancel func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error)
-}
-
-func (f *fakeTaskDispatcher) DispatchEcho(ctx context.Context, message string, timeout time.Duration) (string, error) {
-	return message, nil
-}
-
-func (f *fakeTaskDispatcher) SubmitTask(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
-	return f.submit(ctx, req)
-}
-
-func (f *fakeTaskDispatcher) GetTask(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
-	return f.get(taskID, ownerID)
-}
-
-func (f *fakeTaskDispatcher) CancelTask(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
-	return f.cancel(taskID, ownerID)
-}
-
 func TestSubmitTaskAccepted(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, &fakeTaskDispatcher{
-		submit: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
+	handler := newWorkerHandlerWithDispatcher(registrytest.NewStore(t), 15*time.Second, &fakeDispatcher{
+		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if req.OwnerID != testDashboardAccountID {
 				t.Fatalf("expected owner_id from token, got %q", req.OwnerID)
 			}
@@ -54,13 +32,7 @@ func TestSubmitTaskAccepted(t *testing.T) {
 				Completed: false,
 			}, nil
 		},
-		get: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
-			return grpcserver.TaskSnapshot{}, false
-		},
-		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
-			return grpcserver.TaskSnapshot{}, nil
-		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(`{"capability":"echo","input":{"message":"hello"},"mode":"async"}`))
@@ -90,8 +62,8 @@ func TestSubmitTaskAcceptedWithJITToken(t *testing.T) {
 	}
 
 	now := time.Unix(1_700_000_000, 0)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, &fakeTaskDispatcher{
-		submit: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
+	handler := newWorkerHandlerWithDispatcher(registrytest.NewStore(t), 15*time.Second, &fakeDispatcher{
+		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if req.OwnerID != expectedIdentity.AccountID {
 				t.Fatalf("expected owner_id from jit token, got %q", req.OwnerID)
 			}
@@ -107,13 +79,7 @@ func TestSubmitTaskAcceptedWithJITToken(t *testing.T) {
 				Completed: false,
 			}, nil
 		},
-		get: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
-			return grpcserver.TaskSnapshot{}, false
-		},
-		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
-			return grpcserver.TaskSnapshot{}, nil
-		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), auth, nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(`{"capability":"echo","input":{"message":"hello"},"mode":"async"}`))
@@ -137,8 +103,8 @@ func TestSubmitTaskAcceptedWithJITToken(t *testing.T) {
 
 func TestSubmitTaskCompletedSuccess(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, &fakeTaskDispatcher{
-		submit: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
+	handler := newWorkerHandlerWithDispatcher(registrytest.NewStore(t), 15*time.Second, &fakeDispatcher{
+		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			completed := now.Add(1 * time.Second)
 			return grpcserver.SubmitTaskResult{
 				Task: grpcserver.TaskSnapshot{
@@ -154,13 +120,7 @@ func TestSubmitTaskCompletedSuccess(t *testing.T) {
 				Completed: true,
 			}, nil
 		},
-		get: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
-			return grpcserver.TaskSnapshot{}, false
-		},
-		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
-			return grpcserver.TaskSnapshot{}, nil
-		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(`{"capability":"echo","input":{"message":"hello"},"mode":"sync"}`))
@@ -179,17 +139,7 @@ func TestSubmitTaskCompletedSuccess(t *testing.T) {
 }
 
 func TestSubmitTaskRequiresMCPToken(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, &fakeTaskDispatcher{
-		submit: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
-			return grpcserver.SubmitTaskResult{}, nil
-		},
-		get: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
-			return grpcserver.TaskSnapshot{}, false
-		},
-		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
-			return grpcserver.TaskSnapshot{}, nil
-		},
-	}, nil, nil)
+	handler := newWorkerHandlerWithDispatcher(registrytest.NewStore(t), 15*time.Second, &fakeDispatcher{})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(`{"capability":"echo","input":{"message":"hello"}}`))
@@ -203,17 +153,11 @@ func TestSubmitTaskRequiresMCPToken(t *testing.T) {
 }
 
 func TestSubmitTaskNoCapacity(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, &fakeTaskDispatcher{
-		submit: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
+	handler := newWorkerHandlerWithDispatcher(registrytest.NewStore(t), 15*time.Second, &fakeDispatcher{
+		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			return grpcserver.SubmitTaskResult{}, grpcserver.ErrNoWorkerCapacity
 		},
-		get: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
-			return grpcserver.TaskSnapshot{}, false
-		},
-		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
-			return grpcserver.TaskSnapshot{}, nil
-		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(`{"capability":"echo","input":{"message":"hello"}}`))
@@ -229,17 +173,11 @@ func TestSubmitTaskNoCapacity(t *testing.T) {
 }
 
 func TestSubmitTaskRequestInProgress(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, &fakeTaskDispatcher{
-		submit: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
+	handler := newWorkerHandlerWithDispatcher(registrytest.NewStore(t), 15*time.Second, &fakeDispatcher{
+		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			return grpcserver.SubmitTaskResult{}, grpcserver.ErrTaskRequestInProgress
 		},
-		get: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
-			return grpcserver.TaskSnapshot{}, false
-		},
-		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
-			return grpcserver.TaskSnapshot{}, nil
-		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", strings.NewReader(`{"capability":"echo","input":{"message":"hello"},"request_id":"req-1"}`))
@@ -259,11 +197,8 @@ func TestSubmitTaskRequestInProgress(t *testing.T) {
 
 func TestGetTask(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, &fakeTaskDispatcher{
-		submit: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
-			return grpcserver.SubmitTaskResult{}, nil
-		},
-		get: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
+	handler := newWorkerHandlerWithDispatcher(registrytest.NewStore(t), 15*time.Second, &fakeDispatcher{
+		getTask: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
 			if taskID != "task-3" {
 				return grpcserver.TaskSnapshot{}, false
 			}
@@ -279,10 +214,7 @@ func TestGetTask(t *testing.T) {
 				DeadlineAt: now.Add(30 * time.Second),
 			}, true
 		},
-		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
-			return grpcserver.TaskSnapshot{}, nil
-		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/task-3", nil)
@@ -325,14 +257,8 @@ func TestMapTaskTerminalStatusToHTTPSessionUnavailable(t *testing.T) {
 
 func TestCancelTaskTerminalConflict(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, &fakeTaskDispatcher{
-		submit: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
-			return grpcserver.SubmitTaskResult{}, nil
-		},
-		get: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
-			return grpcserver.TaskSnapshot{}, false
-		},
-		cancel: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
+	handler := newWorkerHandlerWithDispatcher(registrytest.NewStore(t), 15*time.Second, &fakeDispatcher{
+		cancelTask: func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
 			if ownerID != testDashboardAccountID {
 				t.Fatalf("expected owner_id from token, got %q", ownerID)
 			}
@@ -347,7 +273,7 @@ func TestCancelTaskTerminalConflict(t *testing.T) {
 				CompletedAt: &completed,
 			}, grpcserver.ErrTaskTerminal
 		},
-	}, nil, nil)
+	})
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks/task-5/cancel", nil)

@@ -8,52 +8,32 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const requestOwnerIDGinKey = "request_owner_id"
-
 type requestOwnerIDContextKey struct{}
 
 func setRequestOwnerID(c *gin.Context, ownerID string) {
-	if c == nil {
+	if c == nil || c.Request == nil {
 		return
 	}
 	trimmedOwnerID := strings.TrimSpace(ownerID)
 	if trimmedOwnerID == "" {
 		return
 	}
-	c.Set(requestOwnerIDGinKey, trimmedOwnerID)
-	if c.Request != nil {
-		ctx := context.WithValue(c.Request.Context(), requestOwnerIDContextKey{}, trimmedOwnerID)
-		c.Request = c.Request.WithContext(ctx)
-	}
+	ctx := context.WithValue(c.Request.Context(), requestOwnerIDContextKey{}, trimmedOwnerID)
+	c.Request = c.Request.WithContext(ctx)
 }
 
 func requestOwnerIDFromGin(c *gin.Context) string {
-	if c == nil {
+	if c == nil || c.Request == nil {
 		return ""
 	}
-	if value, ok := c.Get(requestOwnerIDGinKey); ok {
-		if ownerID, ok := value.(string); ok {
-			trimmed := strings.TrimSpace(ownerID)
-			if trimmed != "" {
-				return trimmed
-			}
-		}
-	}
-	if c.Request != nil {
-		return requestOwnerIDFromContext(c.Request.Context())
-	}
-	return ""
+	return requestOwnerIDFromContext(c.Request.Context())
 }
 
 func requestOwnerIDFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
-	value := ctx.Value(requestOwnerIDContextKey{})
-	ownerID, ok := value.(string)
-	if !ok {
-		return ""
-	}
+	ownerID, _ := ctx.Value(requestOwnerIDContextKey{}).(string)
 	return strings.TrimSpace(ownerID)
 }
 

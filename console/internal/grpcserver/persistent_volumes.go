@@ -283,11 +283,11 @@ func (s *RegistryService) volumeWorkerRemoved(ctx context.Context, nodeID string
 	if nodeID == "" || s.getSession(nodeID) != nil {
 		return false, nil
 	}
-	_, err := s.store.Persistence().Queries.GetWorkerNodeByID(ctx, nodeID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return true, nil
+	exists, err := s.store.NodeExists(ctx, nodeID)
+	if err != nil {
+		return false, err
 	}
-	return false, err
+	return !exists, nil
 }
 
 func VolumeErrorCode(err error) string {

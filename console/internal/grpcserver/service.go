@@ -56,8 +56,6 @@ type RegistryService struct {
 	registryv1.UnimplementedWorkerRegistryServiceServer
 
 	store                      *registry.Store
-	hasherMu                   sync.RWMutex
-	hasher                     *persistence.Hasher
 	heartbeatIntervalSec       int32
 	offlineTTLSec              int32
 	workerConnectionPolicy     registry.WorkerConnectionConflictPolicy
@@ -77,14 +75,13 @@ type RegistryService struct {
 	sessions   map[string]*activeSession
 	roundRobin uint64
 
-	// Confirmed terminal session routes live exclusively in SQLite via
-	// terminalRouteStore. terminalRouteReservations tracks only in-flight
-	// provisional first-dispatch reservations before confirmation.
+	// Confirmed terminal session routes live exclusively in SQLite.
+	// terminalRouteReservations tracks only in-flight provisional
+	// first-dispatch reservations before confirmation.
 	terminalRoutesMu             sync.RWMutex
 	terminalRouteReservations    map[string]terminalRouteReservation
 	terminalRouteReservationSeq  uint64
 	terminalRouteTTL             time.Duration
-	terminalRouteStore           terminalSessionRouteStore
 	lastTerminalRoutePruneUnixMs atomic.Int64
 
 	volumeLocks  [64]sync.Mutex
@@ -94,10 +91,9 @@ type RegistryService struct {
 	// Active task runtime index:
 	// - tasks stores in-flight task runtime records by task_id.
 	// - taskRequestReservations tracks (owner_id, request_id) currently being validated/created.
-	tasks                        map[string]*taskRecord
-	taskRequestReservations      map[string]struct{}
-	criticalPersistenceFailureFn func(error)
-	lastInlineTaskPruneUnixMs    atomic.Int64
+	tasks                     map[string]*taskRecord
+	taskRequestReservations   map[string]struct{}
+	lastInlineTaskPruneUnixMs atomic.Int64
 }
 
 func NewRegistryService(
@@ -105,35 +101,47 @@ func NewRegistryService(
 	heartbeatIntervalSec int32,
 	offlineTTLSec int32,
 ) *RegistryService {
-	var hasher *persistence.Hasher
-	if store != nil && store.Persistence() != nil {
-		hasher = store.Persistence().Hasher
-	}
 	svc := &RegistryService{
-		store:                        store,
-		hasher:                       hasher,
-		heartbeatIntervalSec:         heartbeatIntervalSec,
-		offlineTTLSec:                offlineTTLSec,
-		workerConnectionPolicy:       registry.WorkerConnectionConflictPolicyReplace,
-		nowFn:                        time.Now,
-		newSessionIDFn:               uuidv4.New,
-		newCommandIDFn:               uuidv4.New,
-		newTaskIDFn:                  uuidv4.New,
-		newTerminalSessionIDFn:       uuidv4.New,
-		taskRetention:                defaultTaskRetentionWindow,
-		computerUseSessionIDPrefix:   defaultComputerUseSessionIDPrefix,
-		sessions:                     make(map[string]*activeSession),
-		terminalRouteReservations:    make(map[string]terminalRouteReservation),
-		terminalRouteTTL:             defaultTerminalRouteTTL,
-		terminalRouteStore:           store,
-		tasks:                        make(map[string]*taskRecord),
-		taskRequestReservations:      make(map[string]struct{}),
-		criticalPersistenceFailureFn: func(error) {},
+		store:                      store,
+		heartbeatIntervalSec:       heartbeatIntervalSec,
+		offlineTTLSec:              offlineTTLSec,
+		workerConnectionPolicy:     registry.WorkerConnectionConflictPolicyReplace,
+		nowFn:                      time.Now,
+		newSessionIDFn:             uuidv4.New,
+		newCommandIDFn:             uuidv4.New,
+		newTaskIDFn:                uuidv4.New,
+		newTerminalSessionIDFn:     uuidv4.New,
+		taskRetention:              defaultTaskRetentionWindow,
+		computerUseSessionIDPrefix: defaultComputerUseSessionIDPrefix,
+		sessions:                   make(map[string]*activeSession),
+		terminalRouteReservations:  make(map[string]terminalRouteReservation),
+		terminalRouteTTL:           defaultTerminalRouteTTL,
+		tasks:                      make(map[string]*taskRecord),
+		taskRequestReservations:    make(map[string]struct{}),
 	}
 	if store != nil {
 		store.SetOnlineNodesProvider(svc.OnlineNodeIDs)
 	}
 	return svc
+}
+
+func claimPruneSlot(last *atomic.Int64, nowMS, minIntervalMS int64) bool {
+	for {
+		prev := last.Load()
+		if prev > 0 && nowMS-prev < minIntervalMS {
+			return false
+		}
+		if last.CompareAndSwap(prev, nowMS) {
+			return true
+		}
+	}
+}
+
+func (s *RegistryService) persistenceDB() *persistence.DB {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	return s.store.Persistence()
 }
 
 func (s *RegistryService) OnlineNodeIDs(now time.Time) map[string]struct{} {

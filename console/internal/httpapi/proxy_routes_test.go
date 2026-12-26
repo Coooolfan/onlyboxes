@@ -3,8 +3,10 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base32"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -15,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/onlyboxes/onlyboxes/api/proxytoken"
 	"github.com/onlyboxes/onlyboxes/console/internal/grpcserver"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
@@ -114,7 +117,7 @@ func TestProxyRouteListAdminScopeAndPagination(t *testing.T) {
 	seedTerminalSessionForProxyTest(t, store, "owner-b", "session-b", "worker-1", now)
 	seedTerminalSessionForProxyTest(t, store, "owner-b", "session-c", "worker-1", now)
 	seedTerminalSessionForProxyTest(t, store, "owner-a", "session-expired", "worker-1", now)
-	for _, route := range []registry.ProxyRoute{
+	for _, route := range []sqlc.ProxyRoute{
 		{
 			RouteKey: "aaaaaaaaaaaaaaaaaaaaaaaaaa", OwnerID: "owner-a", SessionID: "session-a", NodeID: "worker-1",
 			Port: 8080, CreatedAtUnixMs: now.UnixMilli(), ExpiresAtUnixMs: now.Add(time.Hour).UnixMilli(),
@@ -169,7 +172,7 @@ func TestProxyRouteListAdminScopeAndPagination(t *testing.T) {
 func TestProxyRouteListScopeAndQueryValidation(t *testing.T) {
 	now := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
 	store := newProxyRouteStoreForTest(t)
-	if inserted, err := store.InsertProxyRoute(context.Background(), registry.ProxyRoute{
+	if inserted, err := store.InsertProxyRoute(context.Background(), sqlc.ProxyRoute{
 		RouteKey: "aaaaaaaaaaaaaaaaaaaaaaaaaa", OwnerID: "owner-a", SessionID: "session-a", NodeID: "worker-1",
 		Port: 8080, CreatedAtUnixMs: now.UnixMilli(), ExpiresAtUnixMs: now.Add(time.Hour).UnixMilli(),
 	}, testProxyRouteMaxPerAccount, testProxyRouteMaxPerSession); err != nil || !inserted {
@@ -226,19 +229,20 @@ func TestProxyRouteCascadeOnTerminalSessionDelete(t *testing.T) {
 	resolver.target.ScopedSessionID = "obx:owner-a:session-b"
 	createdB := createProxyRouteForTest(t, router, "owner-a", `{"session_id":"session-b","port":8080}`)
 
-	if _, err := store.DeleteTerminalSessionRoute(context.Background(), "owner-a", "session-a", "worker-1"); err != nil {
+	if _, err := store.Persistence().Queries.DeleteTerminalSessionRouteBySessionAndNode(context.Background(), sqlc.DeleteTerminalSessionRouteBySessionAndNodeParams{
+		OwnerID:   "owner-a",
+		SessionID: "session-a",
+		NodeID:    "worker-1",
+	}); err != nil {
 		t.Fatalf("delete terminal session route: %v", err)
 	}
-	if _, found, err := store.GetActiveProxyRoute(context.Background(), createdA.RouteKey, now.UnixMilli()); err != nil || found {
-		t.Fatalf("deleted session proxy route remained active: found=%v err=%v", found, err)
+	if hasActiveProxyRoute(t, store, createdA.RouteKey, now) {
+		t.Fatalf("deleted session proxy route remained active")
 	}
-	if _, found, err := store.GetActiveProxyRoute(context.Background(), createdB.RouteKey, now.UnixMilli()); err != nil || !found {
-		t.Fatalf("another session proxy route disappeared: found=%v err=%v", found, err)
+	if !hasActiveProxyRoute(t, store, createdB.RouteKey, now) {
+		t.Fatalf("another session proxy route disappeared")
 	}
-	persisted, err := store.ListActiveProxyRoutes(context.Background(), "", 0)
-	if err != nil {
-		t.Fatalf("load persisted proxy routes: %v", err)
-	}
+	persisted := listAllActiveProxyRoutes(t, store)
 	if len(persisted) != 1 || persisted[0].RouteKey != createdB.RouteKey {
 		t.Fatalf("unexpected persisted proxy routes after revoke: %#v", persisted)
 	}
@@ -247,9 +251,13 @@ func TestProxyRouteCascadeOnTerminalSessionDelete(t *testing.T) {
 func TestProxyRouteCreateRejectsStaleResolvedSession(t *testing.T) {
 	now := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
 	store := newProxyRouteStoreForTest(t)
-	deleted, err := store.DeleteTerminalSessionRoute(context.Background(), "owner-a", "session-a", "worker-1")
-	if err != nil || !deleted {
-		t.Fatalf("delete terminal session route: deleted=%v err=%v", deleted, err)
+	deleted, err := store.Persistence().Queries.DeleteTerminalSessionRouteBySessionAndNode(context.Background(), sqlc.DeleteTerminalSessionRouteBySessionAndNodeParams{
+		OwnerID:   "owner-a",
+		SessionID: "session-a",
+		NodeID:    "worker-1",
+	})
+	if err != nil || deleted == 0 {
+		t.Fatalf("delete terminal session route: deleted=%d err=%v", deleted, err)
 	}
 	resolver := &proxyRouteResolverStub{
 		target: grpcserver.ProxySessionTarget{
@@ -266,10 +274,7 @@ func TestProxyRouteCreateRejectsStaleResolvedSession(t *testing.T) {
 	if response.Code != http.StatusNotFound {
 		t.Fatalf("stale resolved session expected 404, got %d body=%s", response.Code, response.Body.String())
 	}
-	persisted, err := store.ListActiveProxyRoutes(context.Background(), "", 0)
-	if err != nil {
-		t.Fatalf("load persisted proxy routes: %v", err)
-	}
+	persisted := listAllActiveProxyRoutes(t, store)
 	if len(persisted) != 0 {
 		t.Fatalf("stale resolved session inserted proxy routes: %#v", persisted)
 	}
@@ -280,11 +285,15 @@ func TestProxyRouteCreateRejectsSessionExpiredAfterResolve(t *testing.T) {
 	createAt := resolveAt.Add(time.Second)
 	leaseExpiresAt := resolveAt.Add(500 * time.Millisecond)
 	store := newProxyRouteStoreForTest(t)
-	deleted, err := store.DeleteTerminalSessionRoute(context.Background(), "owner-a", "session-a", "worker-1")
-	if err != nil || !deleted {
-		t.Fatalf("delete seeded terminal session route: deleted=%v err=%v", deleted, err)
+	deleted, err := store.Persistence().Queries.DeleteTerminalSessionRouteBySessionAndNode(context.Background(), sqlc.DeleteTerminalSessionRouteBySessionAndNodeParams{
+		OwnerID:   "owner-a",
+		SessionID: "session-a",
+		NodeID:    "worker-1",
+	})
+	if err != nil || deleted == 0 {
+		t.Fatalf("delete seeded terminal session route: deleted=%d err=%v", deleted, err)
 	}
-	if err := store.UpsertConfirmedTerminalSessionRoute(context.Background(), registry.TerminalSessionRoute{
+	if _, err := store.Persistence().Queries.UpsertTerminalSessionRoute(context.Background(), sqlc.UpsertTerminalSessionRouteParams{
 		OwnerID:            "owner-a",
 		SessionID:          "session-a",
 		NodeID:             "worker-1",
@@ -323,10 +332,7 @@ func TestProxyRouteCreateRejectsSessionExpiredAfterResolve(t *testing.T) {
 	if nowCalls < 2 {
 		t.Fatalf("proxy route creation sampled time %d times, want at least 2", nowCalls)
 	}
-	persisted, err := store.ListActiveProxyRoutes(context.Background(), "", 0)
-	if err != nil {
-		t.Fatalf("load persisted proxy routes: %v", err)
-	}
+	persisted := listAllActiveProxyRoutes(t, store)
 	if len(persisted) != 0 {
 		t.Fatalf("expired session inserted proxy routes: %#v", persisted)
 	}
@@ -426,10 +432,7 @@ func TestProxyRouteRestoreDeletesExpiredRows(t *testing.T) {
 	if removed != 1 {
 		t.Fatalf("pruned routes=%d, want 1", removed)
 	}
-	persisted, err := store.ListActiveProxyRoutes(context.Background(), "", 0)
-	if err != nil {
-		t.Fatalf("load persisted proxy routes: %v", err)
-	}
+	persisted := listAllActiveProxyRoutes(t, store)
 	if len(persisted) != 0 {
 		t.Fatalf("expired proxy route row was not deleted: %#v", persisted)
 	}
@@ -454,10 +457,7 @@ func TestProxyRoutePruneDeletesExpiredRows(t *testing.T) {
 	if removed != 1 {
 		t.Fatalf("pruned routes=%d, want 1", removed)
 	}
-	persisted, err := store.ListActiveProxyRoutes(context.Background(), "", 0)
-	if err != nil {
-		t.Fatalf("load persisted proxy routes: %v", err)
-	}
+	persisted := listAllActiveProxyRoutes(t, store)
 	if len(persisted) != 0 {
 		t.Fatalf("expired proxy route row was not pruned: %#v", persisted)
 	}
@@ -532,7 +532,7 @@ func TestProxyRoutePerOwnerLimit(t *testing.T) {
 	for index := 0; index < testProxyRouteMaxPerAccount; index++ {
 		sessionID := "limit-session-" + strconv.Itoa(index)
 		seedTerminalSessionForProxyTest(t, store, "owner-a", sessionID, "worker-1", now)
-		if inserted, err := store.InsertProxyRoute(context.Background(), registry.ProxyRoute{
+		if inserted, err := store.InsertProxyRoute(context.Background(), sqlc.ProxyRoute{
 			RouteKey:        "route" + strconv.Itoa(index) + "aaaaaaaa",
 			OwnerID:         "owner-a",
 			SessionID:       sessionID,
@@ -561,12 +561,12 @@ func TestProxyRoutePerSessionLimit(t *testing.T) {
 	now := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
 	store := newProxyRouteStoreForTest(t)
 	for index := 0; index < testProxyRouteMaxPerSession; index++ {
-		if inserted, err := store.InsertProxyRoute(context.Background(), registry.ProxyRoute{
+		if inserted, err := store.InsertProxyRoute(context.Background(), sqlc.ProxyRoute{
 			RouteKey:        "sroute" + strconv.Itoa(index) + "aaaaaaa",
 			OwnerID:         "owner-a",
 			SessionID:       "session-a",
 			NodeID:          "worker-1",
-			Port:            8080 + index,
+			Port:            int64(8080 + index),
 			CreatedAtUnixMs: now.UnixMilli(),
 			ExpiresAtUnixMs: now.Add(time.Hour).UnixMilli(),
 		}, 0, 0); err != nil || !inserted {
@@ -787,7 +787,7 @@ func newProxyRouteStoreForTest(t *testing.T) *registry.Store {
 
 func seedTerminalSessionForProxyTest(t *testing.T, store *registry.Store, ownerID string, sessionID string, nodeID string, base time.Time) {
 	t.Helper()
-	if err := store.UpsertConfirmedTerminalSessionRoute(context.Background(), registry.TerminalSessionRoute{
+	if _, err := store.Persistence().Queries.UpsertTerminalSessionRoute(context.Background(), sqlc.UpsertTerminalSessionRouteParams{
 		OwnerID:            ownerID,
 		SessionID:          sessionID,
 		NodeID:             nodeID,
@@ -798,6 +798,33 @@ func seedTerminalSessionForProxyTest(t *testing.T, store *registry.Store, ownerI
 	}); err != nil {
 		t.Fatalf("seed terminal session route %s/%s: %v", ownerID, sessionID, err)
 	}
+}
+
+func hasActiveProxyRoute(t *testing.T, store *registry.Store, routeKey string, now time.Time) bool {
+	t.Helper()
+	_, err := store.Persistence().Queries.GetActiveProxyRouteByKey(context.Background(), sqlc.GetActiveProxyRouteByKeyParams{
+		RouteKey:        routeKey,
+		ExpiresAtUnixMs: now.UnixMilli(),
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		t.Fatalf("get active proxy route %q: %v", routeKey, err)
+	}
+	return true
+}
+
+func listAllActiveProxyRoutes(t *testing.T, store *registry.Store) []sqlc.ProxyRoute {
+	t.Helper()
+	routes, err := store.Persistence().Queries.ListActiveProxyRoutes(context.Background(), sqlc.ListActiveProxyRoutesParams{
+		OwnerID:         "",
+		ExpiresAtUnixMs: 0,
+	})
+	if err != nil {
+		t.Fatalf("list active proxy routes: %v", err)
+	}
+	return routes
 }
 
 func newProxyRouteHandlerWithStoreForTest(t *testing.T, resolver ProxyRouteResolver, store *registry.Store, now time.Time, ttl time.Duration) *ProxyRouteHandler {
@@ -848,12 +875,12 @@ func createProxyRouteForTest(t *testing.T, router http.Handler, ownerID string, 
 	return created
 }
 
-func listProxyRoutesForTest(t *testing.T, router http.Handler, ownerID string) listProxyRoutesResponse {
+func listProxyRoutesForTest(t *testing.T, router http.Handler, ownerID string) pagedResponse[proxyRouteResponse] {
 	t.Helper()
 	return listProxyRoutesRequestForTest(t, router, "/api/v1/proxy-routes", ownerID, false)
 }
 
-func listProxyRoutesRequestForTest(t *testing.T, router http.Handler, target string, ownerID string, isAdmin bool) listProxyRoutesResponse {
+func listProxyRoutesRequestForTest(t *testing.T, router http.Handler, target string, ownerID string, isAdmin bool) pagedResponse[proxyRouteResponse] {
 	t.Helper()
 	request := httptest.NewRequest(http.MethodGet, target, nil)
 	request.Header.Set("X-Test-Owner", ownerID)
@@ -865,7 +892,7 @@ func listProxyRoutesRequestForTest(t *testing.T, router http.Handler, target str
 	if response.Code != http.StatusOK {
 		t.Fatalf("list routes expected 200, got %d body=%s", response.Code, response.Body.String())
 	}
-	listed := listProxyRoutesResponse{}
+	listed := pagedResponse[proxyRouteResponse]{}
 	if err := json.Unmarshal(response.Body.Bytes(), &listed); err != nil {
 		t.Fatalf("decode list response: %v", err)
 	}

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
@@ -39,22 +40,33 @@ func insertQueuedTaskForTest(t *testing.T, svc *RegistryService, taskID string, 
 	}
 }
 
-func TestExecuteTaskMarksPersistenceErrorWhenMarkDispatchedFails(t *testing.T) {
+func TestExecuteTaskMarksPersistenceErrorWhenMarkRunningFails(t *testing.T) {
 	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	now := time.Unix(1_700_000_000, 0)
 	svc.nowFn = func() time.Time { return now }
 
-	const taskID = "task-persist-dispatched-fail"
+	hello := &registryv1.ConnectHello{
+		NodeId:       "node-persist-fail",
+		Capabilities: []*registryv1.CapabilityDeclaration{{Name: "echo", MaxInflight: 2}},
+	}
+	if err := registrytest.UpsertWorker(t, svc.store, hello, now); err != nil {
+		t.Fatalf("upsert worker: %v", err)
+	}
+	session := newActiveSessionAt(hello.NodeId, "session-persist-fail", hello, now)
+	session.markRecoveryComplete()
+	svc.swapSession(session)
+
+	const taskID = "task-persist-running-fail"
 	const ownerID = "owner-a"
 	insertQueuedTaskForTest(t, svc, taskID, ownerID, "echo", now)
 
 	if _, err := svc.store.Persistence().SQL.ExecContext(
 		context.Background(),
-		`CREATE TRIGGER fail_mark_dispatched
+		`CREATE TRIGGER fail_mark_running
 BEFORE UPDATE OF status ON tasks
-WHEN NEW.status = 'dispatched'
+WHEN NEW.status = 'running'
 BEGIN
-  SELECT RAISE(FAIL, 'forced mark dispatched failure');
+  SELECT RAISE(FAIL, 'forced mark running failure');
 END`,
 	); err != nil {
 		t.Fatalf("create trigger: %v", err)
@@ -78,7 +90,7 @@ END`,
 	if task.ErrorCode != defaultTaskPersistErrCode {
 		t.Fatalf("expected error_code=%q, got %q", defaultTaskPersistErrCode, task.ErrorCode)
 	}
-	if !strings.Contains(task.ErrorMessage, "mark_dispatched") {
+	if !strings.Contains(task.ErrorMessage, "mark_running") {
 		t.Fatalf("expected error_message to include stage, got %q", task.ErrorMessage)
 	}
 
@@ -101,9 +113,6 @@ func TestTaskStateTransitionsReturnErrorWhenDBUnavailable(t *testing.T) {
 		t.Fatalf("close db: %v", err)
 	}
 
-	if err := svc.markTaskDispatched(taskID); err == nil {
-		t.Fatalf("expected markTaskDispatched to return error when db is closed")
-	}
 	if err := svc.markTaskRunning(taskID, "cmd-1"); err == nil {
 		t.Fatalf("expected markTaskRunning to return error when db is closed")
 	}
@@ -138,7 +147,7 @@ END`,
 	}
 }
 
-func TestFailTaskOnPersistenceErrorTriggersCriticalHookWhenFallbackAlsoFails(t *testing.T) {
+func TestFailTaskOnPersistenceErrorReturnsErrorWhenFallbackAlsoFails(t *testing.T) {
 	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	now := time.Unix(1_700_000_300, 0)
 	svc.nowFn = func() time.Time { return now }
@@ -146,15 +155,6 @@ func TestFailTaskOnPersistenceErrorTriggersCriticalHookWhenFallbackAlsoFails(t *
 	const taskID = "task-persist-fallback-fail"
 	insertQueuedTaskForTest(t, svc, taskID, "owner-a", "echo", now)
 
-	var (
-		hookCalled bool
-		hookErr    error
-	)
-	svc.criticalPersistenceFailureFn = func(err error) {
-		hookCalled = true
-		hookErr = err
-	}
-
 	if err := svc.store.Persistence().Close(); err != nil {
 		t.Fatalf("close db: %v", err)
 	}
@@ -163,37 +163,7 @@ func TestFailTaskOnPersistenceErrorTriggersCriticalHookWhenFallbackAlsoFails(t *
 	if err == nil {
 		t.Fatalf("expected failTaskOnPersistenceError to return error when fallback write fails")
 	}
-	if !hookCalled {
-		t.Fatalf("expected critical persistence failure hook to be called")
-	}
-	if hookErr == nil {
-		t.Fatalf("expected critical hook to receive error")
-	}
-	if !strings.Contains(hookErr.Error(), "persistence fallback failed") {
-		t.Fatalf("expected critical hook error context, got %v", hookErr)
-	}
-}
-
-func TestFailTaskOnPersistenceErrorDoesNotPanicWithDefaultCriticalHook(t *testing.T) {
-	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
-	now := time.Unix(1_700_000_350, 0)
-	svc.nowFn = func() time.Time { return now }
-
-	const taskID = "task-persist-fallback-no-panic"
-	insertQueuedTaskForTest(t, svc, taskID, "owner-a", "echo", now)
-
-	if err := svc.store.Persistence().Close(); err != nil {
-		t.Fatalf("close db: %v", err)
-	}
-
-	defer func() {
-		if recover() != nil {
-			t.Fatalf("expected no panic when critical persistence fallback fails")
-		}
-	}()
-
-	err := svc.failTaskOnPersistenceError(taskID, "mark_running", errors.New("original persistence error"))
-	if err == nil {
-		t.Fatalf("expected failTaskOnPersistenceError to return error when fallback write fails")
+	if !strings.Contains(err.Error(), "persistence fallback failed") {
+		t.Fatalf("expected persistence fallback error context, got %v", err)
 	}
 }

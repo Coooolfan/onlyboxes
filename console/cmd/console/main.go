@@ -92,22 +92,14 @@ func main() {
 		cfg.HeartbeatIntervalSec,
 		int32(cfg.OfflineTTL/time.Second),
 	)
-	registryService.SetHasher(db.Hasher)
 	registryService.SetPersistentVolumeConfig(volumeConfig)
 	registryService.SetWorkerConnectionConflictPolicy(cfg.WorkerConnectionPolicy)
 	registryService.SetTaskRetention(time.Duration(cfg.TaskRetentionDays) * 24 * time.Hour)
 	registryService.SetComputerUseSessionIDPrefix(cfg.ComputerUseSessionIDPrefix)
 	registryService.ConfigureProxy(cfg.ProxyEnabled, cfg.ProxyAllowedWorkerCIDRs, cfg.ProxyAllowedWorkerPorts, cfg.ProxyAllowedDirectDomains)
 	grpcSrv := grpcserver.NewServer(registryService)
-	httpHandler := httpapi.NewWorkerHandler(
-		store,
-		cfg.OfflineTTL,
-		registryService,
-		registryService,
-		registryService,
-	)
+	httpHandler := httpapi.NewWorkerHandler(store, cfg.OfflineTTL, registryService)
 	httpHandler.SetComputerUseSessionIDPrefix(cfg.ComputerUseSessionIDPrefix)
-	httpHandler.SetRegistryService(registryService)
 	var proxyRouteHandler *httpapi.ProxyRouteHandler
 	if cfg.ProxyEnabled {
 		if len(cfg.ProxyAllowedDirectDomains) == 0 {
@@ -148,11 +140,10 @@ func main() {
 			cfg.ExportReturnSchema,
 		)
 	}
-	consoleAuth, err := httpapi.NewConsoleAuth(db.Queries, cfg.EnableRegistration)
+	consoleAuth, err := httpapi.NewConsoleAuth(db, cfg.EnableRegistration)
 	if err != nil {
 		fatal("failed to initialize console auth", "error", err)
 	}
-	consoleAuth.SetPersistenceDB(db)
 	consoleAuth.SetAccountDeletedHook(registryService.EvictAccountRuntime)
 	if trimmedDashboardKey := strings.TrimSpace(cfg.DashboardJITSigningKey); trimmedDashboardKey != "" {
 		if trimmedDashboardKey == strings.TrimSpace(cfg.JITSigningKey) {
@@ -289,14 +280,9 @@ func stopGRPCWithTimeout(grpcSrv *grpc.Server, timeout time.Duration) {
 }
 
 func newLogger(cfg config.Config) *slog.Logger {
-	level := slog.LevelInfo
-	switch cfg.LogLevel {
-	case "debug":
-		level = slog.LevelDebug
-	case "warn":
-		level = slog.LevelWarn
-	case "error":
-		level = slog.LevelError
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
+		level = slog.LevelInfo
 	}
 
 	options := &slog.HandlerOptions{

@@ -17,44 +17,9 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
-type fakeMCPDispatcher struct {
-	dispatchEcho func(ctx context.Context, message string, timeout time.Duration) (string, error)
-	submitTask   func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error)
-	getTask      func(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool)
-	cancelTask   func(taskID string, ownerID string) (grpcserver.TaskSnapshot, error)
-}
-
 type fakeExportStore struct {
 	presignUpload   func(ctx context.Context, objectKey string, expiresIn time.Duration) (string, error)
 	presignDownload func(ctx context.Context, objectKey string, expiresIn time.Duration) (string, error)
-}
-
-func (f *fakeMCPDispatcher) DispatchEcho(ctx context.Context, message string, timeout time.Duration) (string, error) {
-	if f.dispatchEcho != nil {
-		return f.dispatchEcho(ctx, message, timeout)
-	}
-	return message, nil
-}
-
-func (f *fakeMCPDispatcher) SubmitTask(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
-	if f.submitTask != nil {
-		return f.submitTask(ctx, req)
-	}
-	return grpcserver.SubmitTaskResult{}, grpcserver.ErrNoCapabilityWorker
-}
-
-func (f *fakeMCPDispatcher) GetTask(taskID string, ownerID string) (grpcserver.TaskSnapshot, bool) {
-	if f.getTask != nil {
-		return f.getTask(taskID, ownerID)
-	}
-	return grpcserver.TaskSnapshot{}, false
-}
-
-func (f *fakeMCPDispatcher) CancelTask(taskID string, ownerID string) (grpcserver.TaskSnapshot, error) {
-	if f.cancelTask != nil {
-		return f.cancelTask(taskID, ownerID)
-	}
-	return grpcserver.TaskSnapshot{}, grpcserver.ErrTaskNotFound
 }
 
 func (f *fakeExportStore) PresignUpload(ctx context.Context, objectKey string, expiresIn time.Duration) (string, error) {
@@ -72,7 +37,7 @@ func (f *fakeExportStore) PresignDownload(ctx context.Context, objectKey string,
 }
 
 func TestMCPInitialize(t *testing.T) {
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{})
+	router := newMCPTestRouter(t, &fakeDispatcher{})
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0.0"}}}`)
 
 	result := mustMapField(t, payload, "result")
@@ -80,8 +45,8 @@ func TestMCPInitialize(t *testing.T) {
 	if got := asString(t, serverInfo["name"]); got != mcpServerName {
 		t.Fatalf("expected serverInfo.name=%q, got %q", mcpServerName, got)
 	}
-	if got := asString(t, serverInfo["version"]); got != mcpServerVersion {
-		t.Fatalf("expected serverInfo.version=%q, got %q", mcpServerVersion, got)
+	if got := asString(t, serverInfo["version"]); got != consoleVersion() {
+		t.Fatalf("expected serverInfo.version=%q, got %q", consoleVersion(), got)
 	}
 	if asString(t, result["protocolVersion"]) == "" {
 		t.Fatalf("expected protocolVersion in initialize result")
@@ -93,7 +58,7 @@ func TestMCPInitialize(t *testing.T) {
 }
 
 func TestMCPToolsList(t *testing.T) {
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{})
+	router := newMCPTestRouter(t, &fakeDispatcher{})
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 
 	result := mustMapField(t, payload, "result")
@@ -176,8 +141,8 @@ func TestMCPToolsList(t *testing.T) {
 	if got := asInt(t, echoTimeoutSchema["maximum"]); got != maxEchoTimeoutMS {
 		t.Fatalf("expected echo.timeout_ms.maximum=%d, got %d", maxEchoTimeoutMS, got)
 	}
-	if got := asInt(t, echoTimeoutSchema["default"]); got != defaultMCPEchoTimeoutMS {
-		t.Fatalf("expected echo.timeout_ms.default=%d, got %d", defaultMCPEchoTimeoutMS, got)
+	if got := asInt(t, echoTimeoutSchema["default"]); got != defaultEchoTimeoutMS {
+		t.Fatalf("expected echo.timeout_ms.default=%d, got %d", defaultEchoTimeoutMS, got)
 	}
 
 	echoOutputSchema := mustObject(t, echoTool["outputSchema"], "echo.outputSchema")
@@ -232,14 +197,14 @@ func TestMCPToolsList(t *testing.T) {
 	if got := asString(t, pythonTimeoutSchema["type"]); got != "integer" {
 		t.Fatalf("expected pythonExec.timeout_ms.type=integer, got %q", got)
 	}
-	if got := asInt(t, pythonTimeoutSchema["minimum"]); got != minMCPTaskTimeoutMS {
-		t.Fatalf("expected pythonExec.timeout_ms.minimum=%d, got %d", minMCPTaskTimeoutMS, got)
+	if got := asInt(t, pythonTimeoutSchema["minimum"]); got != 1 {
+		t.Fatalf("expected pythonExec.timeout_ms.minimum=%d, got %d", 1, got)
 	}
-	if got := asInt(t, pythonTimeoutSchema["maximum"]); got != maxMCPTaskTimeoutMS {
-		t.Fatalf("expected pythonExec.timeout_ms.maximum=%d, got %d", maxMCPTaskTimeoutMS, got)
+	if got := asInt(t, pythonTimeoutSchema["maximum"]); got != maxTaskTimeoutMS {
+		t.Fatalf("expected pythonExec.timeout_ms.maximum=%d, got %d", maxTaskTimeoutMS, got)
 	}
-	if got := asInt(t, pythonTimeoutSchema["default"]); got != defaultMCPTaskTimeoutMS {
-		t.Fatalf("expected pythonExec.timeout_ms.default=%d, got %d", defaultMCPTaskTimeoutMS, got)
+	if got := asInt(t, pythonTimeoutSchema["default"]); got != defaultTaskTimeoutMS {
+		t.Fatalf("expected pythonExec.timeout_ms.default=%d, got %d", defaultTaskTimeoutMS, got)
 	}
 
 	pythonOutputSchema := mustObject(t, pythonTool["outputSchema"], "pythonExec.outputSchema")
@@ -340,7 +305,7 @@ func TestMCPToolsList(t *testing.T) {
 
 func TestMCPToolsListWithHiddenTools(t *testing.T) {
 	hidden := map[string]bool{"echo": true, "computeruse": true, "readimage": true}
-	router := newMCPTestRouterWithHiddenTools(t, &fakeMCPDispatcher{}, hidden)
+	router := newMCPTestRouter(t, &fakeDispatcher{}, mcpTestRouterOptions{hiddenTools: hidden})
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 
 	result := mustMapField(t, payload, "result")
@@ -378,7 +343,7 @@ func TestMCPToolsListWithHiddenTools(t *testing.T) {
 }
 
 func TestMCPToolsListWithExportFile(t *testing.T) {
-	router := newMCPTestRouterWithObjectStore(t, &fakeMCPDispatcher{}, &fakeExportStore{}, "exports")
+	router := newMCPTestRouter(t, &fakeDispatcher{}, mcpTestRouterOptions{exportStore: &fakeExportStore{}, exportPrefix: "exports"})
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 
 	result := mustMapField(t, payload, "result")
@@ -399,7 +364,7 @@ func TestMCPToolsListWithExportFile(t *testing.T) {
 		toolByName[asString(t, tool["name"])] = tool
 	}
 
-	exportTool := toolByName[exportFileToolName]
+	exportTool := toolByName["exportFile"]
 	if got := asString(t, exportTool["title"]); got != mcpExportFileToolTitle {
 		t.Fatalf("expected exportFile title %q, got %q", mcpExportFileToolTitle, got)
 	}
@@ -424,7 +389,7 @@ func TestMCPToolsList_WithDescriptionOverride(t *testing.T) {
 			Description: &custom,
 		},
 	}
-	router := newMCPTestRouterWithOverrides(t, &fakeMCPDispatcher{}, overrides, nil)
+	router := newMCPTestRouter(t, &fakeDispatcher{}, mcpTestRouterOptions{overrides: overrides})
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	result := mustMapField(t, payload, "result")
 	toolsRaw, _ := result["tools"].([]any)
@@ -455,7 +420,7 @@ func TestMCPToolsList_EmptyDescriptionOverride_FallsBack(t *testing.T) {
 		"echo": {Description: &empty, Title: &empty},
 	}
 	logger, cap := newCaptureLogger()
-	router := newMCPTestRouterWithOverrides(t, &fakeMCPDispatcher{}, overrides, logger)
+	router := newMCPTestRouter(t, &fakeDispatcher{}, mcpTestRouterOptions{overrides: overrides, logger: logger})
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	result := mustMapField(t, payload, "result")
 	toolsRaw, _ := result["tools"].([]any)
@@ -486,7 +451,7 @@ func TestMCPToolsList_WithParamDescriptionOverride(t *testing.T) {
 	overrides := map[string]config.MCPToolOverride{
 		"echo": {ParamDescriptions: map[string]*string{"message": &customDesc}},
 	}
-	router := newMCPTestRouterWithOverrides(t, &fakeMCPDispatcher{}, overrides, nil)
+	router := newMCPTestRouter(t, &fakeDispatcher{}, mcpTestRouterOptions{overrides: overrides})
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	result := mustMapField(t, payload, "result")
 	toolsRaw, _ := result["tools"].([]any)
@@ -517,7 +482,7 @@ func TestMCPToolsList_WithParamHidden(t *testing.T) {
 	overrides := map[string]config.MCPToolOverride{
 		"terminalExec": {ParamDescriptions: map[string]*string{"session_id": &empty, "timeout_ms": &empty}},
 	}
-	router := newMCPTestRouterWithOverrides(t, &fakeMCPDispatcher{}, overrides, nil)
+	router := newMCPTestRouter(t, &fakeDispatcher{}, mcpTestRouterOptions{overrides: overrides})
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	result := mustMapField(t, payload, "result")
 	toolsRaw, _ := result["tools"].([]any)
@@ -548,12 +513,12 @@ func TestMCPToolsList_WithNameOverride(t *testing.T) {
 	overrides := map[string]config.MCPToolOverride{
 		"echo": {Name: &custom},
 	}
-	dispatcher := &fakeMCPDispatcher{
+	dispatcher := &fakeDispatcher{
 		dispatchEcho: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			return message, nil
 		},
 	}
-	router := newMCPTestRouterWithOverrides(t, dispatcher, overrides, nil)
+	router := newMCPTestRouter(t, dispatcher, mcpTestRouterOptions{overrides: overrides})
 
 	listPayload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	result := mustMapField(t, listPayload, "result")
@@ -589,7 +554,7 @@ func TestMCPToolsList_NameOverride_InvalidFallsBack(t *testing.T) {
 		"echo": {Name: &bad},
 	}
 	logger, cap := newCaptureLogger()
-	router := newMCPTestRouterWithOverrides(t, &fakeMCPDispatcher{}, overrides, logger)
+	router := newMCPTestRouter(t, &fakeDispatcher{}, mcpTestRouterOptions{overrides: overrides, logger: logger})
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	result := mustMapField(t, payload, "result")
 	toolsRaw, _ := result["tools"].([]any)
@@ -614,7 +579,7 @@ func TestMCPToolsList_NameOverride_CollisionFallsBack(t *testing.T) {
 		"echo": {Name: &collide},
 	}
 	logger, cap := newCaptureLogger()
-	router := newMCPTestRouterWithOverrides(t, &fakeMCPDispatcher{}, overrides, logger)
+	router := newMCPTestRouter(t, &fakeDispatcher{}, mcpTestRouterOptions{overrides: overrides, logger: logger})
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	result := mustMapField(t, payload, "result")
 	toolsRaw, _ := result["tools"].([]any)
@@ -642,11 +607,7 @@ func TestMCPToolsList_NameOverride_HiddenStillFiltered(t *testing.T) {
 		"echo": {Name: &custom},
 	}
 	hidden := map[string]bool{"echo": true}
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, &fakeMCPDispatcher{}, nil, nil)
-	router, err := NewRouter(handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil, hidden, overrides)
-	if err != nil {
-		t.Fatalf("new router: %v", err)
-	}
+	router := newMCPTestRouter(t, &fakeDispatcher{}, mcpTestRouterOptions{hiddenTools: hidden, overrides: overrides})
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
 	result := mustMapField(t, payload, "result")
 	toolsRaw, _ := result["tools"].([]any)
@@ -665,13 +626,13 @@ func TestMCPToolCall_HiddenParamStillAccepted(t *testing.T) {
 		"echo": {ParamDescriptions: map[string]*string{"timeout_ms": &empty}},
 	}
 	gotTimeout := time.Duration(0)
-	dispatcher := &fakeMCPDispatcher{
+	dispatcher := &fakeDispatcher{
 		dispatchEcho: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			gotTimeout = timeout
 			return message, nil
 		},
 	}
-	router := newMCPTestRouterWithOverrides(t, dispatcher, overrides, nil)
+	router := newMCPTestRouter(t, dispatcher, mcpTestRouterOptions{overrides: overrides})
 	// Still pass timeout_ms even though hidden. Schema must not reject it.
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"message":"hi","timeout_ms":12345}}}`)
 	result := mustMapField(t, payload, "result")
@@ -689,7 +650,7 @@ func TestMCPToolCall_HiddenRequiredParamWarns(t *testing.T) {
 		"pythonExec": {ParamDescriptions: map[string]*string{"code": &empty}},
 	}
 	logger, cap := newCaptureLogger()
-	_ = newMCPTestRouterWithOverrides(t, &fakeMCPDispatcher{}, overrides, logger)
+	_ = newMCPTestRouter(t, &fakeDispatcher{}, mcpTestRouterOptions{overrides: overrides, logger: logger})
 	logs := cap.String()
 	if !strings.Contains(logs, "hiding MCP tool parameter") {
 		t.Fatalf("expected warn about hidden param; logs=%q", logs)
@@ -708,7 +669,7 @@ func TestMCPToolCall_HiddenOptionalParamAlsoWarns(t *testing.T) {
 		"echo": {ParamDescriptions: map[string]*string{"timeout_ms": &empty}},
 	}
 	logger, cap := newCaptureLogger()
-	_ = newMCPTestRouterWithOverrides(t, &fakeMCPDispatcher{}, overrides, logger)
+	_ = newMCPTestRouter(t, &fakeDispatcher{}, mcpTestRouterOptions{overrides: overrides, logger: logger})
 	logs := cap.String()
 	if !strings.Contains(logs, "hiding MCP tool parameter") {
 		t.Fatalf("expected warn about hidden optional param; logs=%q", logs)
@@ -723,11 +684,11 @@ func TestMCPToolCall_HiddenOptionalParamAlsoWarns(t *testing.T) {
 
 func TestMCPToolCallHiddenToolStillWorks(t *testing.T) {
 	hidden := map[string]bool{"echo": true, "pythonexec": true}
-	router := newMCPTestRouterWithHiddenTools(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		dispatchEcho: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			return "hidden:" + message, nil
 		},
-	}, hidden)
+	}, mcpTestRouterOptions{hiddenTools: hidden})
 
 	echoPayload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"message":"hello"}}}`)
 	result := mustMapField(t, echoPayload, "result")
@@ -742,7 +703,7 @@ func TestMCPToolCallHiddenToolStillWorks(t *testing.T) {
 }
 
 func TestMCPToolCallEchoSuccess(t *testing.T) {
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		dispatchEcho: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			if timeout != 5*time.Second {
 				t.Fatalf("expected default timeout 5s, got %s", timeout)
@@ -764,7 +725,7 @@ func TestMCPToolCallEchoSuccess(t *testing.T) {
 
 func TestMCPToolCallPythonExecSuccess(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if req.Capability != pythonExecCapabilityName {
 				t.Fatalf("expected capability=%q, got %q", pythonExecCapabilityName, req.Capability)
@@ -819,7 +780,7 @@ func TestMCPToolCallPythonExecSuccess(t *testing.T) {
 
 func TestMCPToolCallTerminalExecSuccess(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if req.Capability != terminalExecCapabilityName {
 				t.Fatalf("expected capability=%q, got %q", terminalExecCapabilityName, req.Capability)
@@ -874,7 +835,7 @@ func TestMCPToolCallTerminalExecSuccess(t *testing.T) {
 
 func TestMCPToolCallComputerUseSuccess(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if req.Capability != computerUseCapabilityName {
 				t.Fatalf("expected capability=%q, got %q", computerUseCapabilityName, req.Capability)
@@ -929,7 +890,7 @@ func TestMCPToolCallComputerUseSuccess(t *testing.T) {
 }
 
 func TestMCPToolCallComputerUseWithoutWorkerIDReturnsWorkerList(t *testing.T) {
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			return grpcserver.SubmitTaskResult{Task: grpcserver.TaskSnapshot{
 				TaskID: "task-cu-list", Capability: computerUseCapabilityName, Status: grpcserver.TaskStatusSucceeded,
@@ -955,7 +916,7 @@ func TestMCPToolCallComputerUseWithoutWorkerIDReturnsWorkerList(t *testing.T) {
 
 func TestMCPToolCallReadImageSuccess(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if req.Capability != terminalResourceCapabilityName {
 				t.Fatalf("expected capability=%q, got %q", terminalResourceCapabilityName, req.Capability)
@@ -1041,11 +1002,7 @@ func TestMCPToolCallReadImageSuccess(t *testing.T) {
 
 func TestMCPToolCallExportFileSuccess(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	originalExportObjectID := newExportObjectID
-	newExportObjectID = func() string { return "fixed-id" }
-	t.Cleanup(func() {
-		newExportObjectID = originalExportObjectID
-	})
+	stubExportObjectID(t, "fixed-id")
 
 	store := &fakeExportStore{
 		presignUpload: func(ctx context.Context, objectKey string, expiresIn time.Duration) (string, error) {
@@ -1068,7 +1025,7 @@ func TestMCPToolCallExportFileSuccess(t *testing.T) {
 		},
 	}
 
-	router := newMCPTestRouterWithObjectStore(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if req.Capability != terminalResourceCapabilityName {
 				t.Fatalf("expected capability=%q, got %q", terminalResourceCapabilityName, req.Capability)
@@ -1102,7 +1059,7 @@ func TestMCPToolCallExportFileSuccess(t *testing.T) {
 				Completed: true,
 			}, nil
 		},
-	}, store, "exports")
+	}, mcpTestRouterOptions{exportStore: store, exportPrefix: "exports"})
 
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"exportFile","arguments":{"session_id":"session/1","file_path":"/workspace/report.png"}}}`)
 	result := mustMapField(t, payload, "result")
@@ -1123,11 +1080,7 @@ func TestMCPToolCallExportFileSuccess(t *testing.T) {
 
 func TestMCPToolCallExportFileUsesConfiguredPresignTTLs(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	originalExportObjectID := newExportObjectID
-	newExportObjectID = func() string { return "fixed-id" }
-	t.Cleanup(func() {
-		newExportObjectID = originalExportObjectID
-	})
+	stubExportObjectID(t, "fixed-id")
 
 	customUploadTTL := 2 * time.Minute
 	customDownloadTTL := 12 * time.Minute
@@ -1146,7 +1099,7 @@ func TestMCPToolCallExportFileUsesConfiguredPresignTTLs(t *testing.T) {
 		},
 	}
 
-	router := newMCPTestRouterWithObjectStoreAndTTLs(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			resultJSON, _ := json.Marshal(mcpTerminalResourceResult{
 				SessionID: "session-1",
@@ -1167,7 +1120,13 @@ func TestMCPToolCallExportFileUsesConfiguredPresignTTLs(t *testing.T) {
 				Completed: true,
 			}, nil
 		},
-	}, store, "exports", customUploadTTL, customDownloadTTL, ExportReturnSchemaAll)
+	}, mcpTestRouterOptions{
+		exportStore:        store,
+		exportPrefix:       "exports",
+		exportUploadTTL:    customUploadTTL,
+		exportDownloadTTL:  customDownloadTTL,
+		exportReturnSchema: ExportReturnSchemaAll,
+	})
 
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"exportFile","arguments":{"session_id":"session-1","file_path":"/workspace/report.png"}}}`)
 	result := mustMapField(t, payload, "result")
@@ -1185,11 +1144,7 @@ func TestMCPToolCallExportFileUsesConfiguredPresignTTLs(t *testing.T) {
 
 func TestMCPToolCallExportFileComputerUseSessionRoutesToReadImageCapability(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	originalExportObjectID := newExportObjectID
-	newExportObjectID = func() string { return "fixed-id" }
-	t.Cleanup(func() {
-		newExportObjectID = originalExportObjectID
-	})
+	stubExportObjectID(t, "fixed-id")
 
 	store := &fakeExportStore{
 		presignUpload: func(ctx context.Context, objectKey string, expiresIn time.Duration) (string, error) {
@@ -1200,7 +1155,7 @@ func TestMCPToolCallExportFileComputerUseSessionRoutesToReadImageCapability(t *t
 		},
 	}
 
-	router := newMCPTestRouterWithObjectStore(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if req.Capability != readImageCapabilityName {
 				t.Fatalf("expected capability=%q, got %q", readImageCapabilityName, req.Capability)
@@ -1237,7 +1192,7 @@ func TestMCPToolCallExportFileComputerUseSessionRoutesToReadImageCapability(t *t
 				Completed: true,
 			}, nil
 		},
-	}, store, "exports")
+	}, mcpTestRouterOptions{exportStore: store, exportPrefix: "exports"})
 
 	payload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"exportFile","arguments":{"session_id":"CU:worker-1","file_path":"/workspace/report.png"}}}`)
 	result := mustMapField(t, payload, "result")
@@ -1258,11 +1213,7 @@ func TestMCPToolCallExportFileComputerUseSessionRoutesToReadImageCapability(t *t
 
 func TestMCPToolCallExportFileSignedURLOnly(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	originalExportObjectID := newExportObjectID
-	newExportObjectID = func() string { return "fixed-id" }
-	t.Cleanup(func() {
-		newExportObjectID = originalExportObjectID
-	})
+	stubExportObjectID(t, "fixed-id")
 
 	store := &fakeExportStore{
 		presignUpload: func(ctx context.Context, objectKey string, expiresIn time.Duration) (string, error) {
@@ -1273,7 +1224,7 @@ func TestMCPToolCallExportFileSignedURLOnly(t *testing.T) {
 		},
 	}
 
-	router := newMCPTestRouterWithObjectStoreAndTTLs(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			resultJSON, _ := json.Marshal(mcpTerminalResourceResult{
 				SessionID: "session-1",
@@ -1294,7 +1245,11 @@ func TestMCPToolCallExportFileSignedURLOnly(t *testing.T) {
 				Completed: true,
 			}, nil
 		},
-	}, store, "exports", exportFileUploadPresignTTL, exportFileDownloadPresignTTL, ExportReturnSchemaSignedURL)
+	}, mcpTestRouterOptions{
+		exportStore:        store,
+		exportPrefix:       "exports",
+		exportReturnSchema: ExportReturnSchemaSignedURL,
+	})
 
 	// Verify output schema only declares signed_url
 	listPayload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
@@ -1302,7 +1257,7 @@ func TestMCPToolCallExportFileSignedURLOnly(t *testing.T) {
 	toolsRaw := listResult["tools"].([]any)
 	for _, toolRaw := range toolsRaw {
 		tool := toolRaw.(map[string]any)
-		if asString(t, tool["name"]) != exportFileToolName {
+		if asString(t, tool["name"]) != "exportFile" {
 			continue
 		}
 		outputSchema := mustObject(t, tool["outputSchema"], "exportFile.outputSchema")
@@ -1331,11 +1286,7 @@ func TestMCPToolCallExportFileSignedURLOnly(t *testing.T) {
 
 func TestMCPToolCallExportFileObjectKeyOnly(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	originalExportObjectID := newExportObjectID
-	newExportObjectID = func() string { return "fixed-id" }
-	t.Cleanup(func() {
-		newExportObjectID = originalExportObjectID
-	})
+	stubExportObjectID(t, "fixed-id")
 
 	presignDownloadCalled := false
 	store := &fakeExportStore{
@@ -1348,7 +1299,7 @@ func TestMCPToolCallExportFileObjectKeyOnly(t *testing.T) {
 		},
 	}
 
-	router := newMCPTestRouterWithObjectStoreAndTTLs(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			resultJSON, _ := json.Marshal(mcpTerminalResourceResult{
 				SessionID: "session-1",
@@ -1369,7 +1320,11 @@ func TestMCPToolCallExportFileObjectKeyOnly(t *testing.T) {
 				Completed: true,
 			}, nil
 		},
-	}, store, "exports", exportFileUploadPresignTTL, exportFileDownloadPresignTTL, ExportReturnSchemaObjectKey)
+	}, mcpTestRouterOptions{
+		exportStore:        store,
+		exportPrefix:       "exports",
+		exportReturnSchema: ExportReturnSchemaObjectKey,
+	})
 
 	// Verify output schema declares object_key and filename only
 	listPayload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
@@ -1377,7 +1332,7 @@ func TestMCPToolCallExportFileObjectKeyOnly(t *testing.T) {
 	toolsRaw := listResult["tools"].([]any)
 	for _, toolRaw := range toolsRaw {
 		tool := toolRaw.(map[string]any)
-		if asString(t, tool["name"]) != exportFileToolName {
+		if asString(t, tool["name"]) != "exportFile" {
 			continue
 		}
 		outputSchema := mustObject(t, tool["outputSchema"], "exportFile.outputSchema")
@@ -1410,7 +1365,7 @@ func TestMCPToolCallExportFileObjectKeyOnly(t *testing.T) {
 func TestMCPToolCallReadImageComputerUseSessionRoutesToReadImageCapability(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	actions := make([]string, 0, 2)
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if req.Capability != readImageCapabilityName {
 				t.Fatalf("expected capability=%q, got %q", readImageCapabilityName, req.Capability)
@@ -1493,7 +1448,7 @@ func TestMCPToolCallReadImageComputerUseSessionRoutesToReadImageCapability(t *te
 
 func TestMCPToolCallReadImageComputerUseSessionIsCaseSensitive(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if req.Capability != terminalResourceCapabilityName {
 				t.Fatalf("expected capability=%q for lowercase session_id, got %q", terminalResourceCapabilityName, req.Capability)
@@ -1534,7 +1489,7 @@ func TestMCPToolCallReadImageComputerUseSessionIsCaseSensitive(t *testing.T) {
 func TestMCPToolCallReadImageUnsupportedMIME(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	readCalled := false
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if req.Capability != terminalResourceCapabilityName {
 				t.Fatalf("expected capability=%q, got %q", terminalResourceCapabilityName, req.Capability)
@@ -1592,7 +1547,7 @@ func TestMCPToolCallReadImageUnsupportedMIME(t *testing.T) {
 
 func TestMCPToolCallReadImageReadReturnsUnsupportedMIME(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 			if req.Capability != terminalResourceCapabilityName {
 				t.Fatalf("expected capability=%q, got %q", terminalResourceCapabilityName, req.Capability)
@@ -1701,7 +1656,7 @@ func TestMCPToolCallReadImageReadFailuresAreToolErrors(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			router := newMCPTestRouter(t, &fakeMCPDispatcher{
+			router := newMCPTestRouter(t, &fakeDispatcher{
 				submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 					if req.Capability != terminalResourceCapabilityName {
 						t.Fatalf("expected capability=%q, got %q", terminalResourceCapabilityName, req.Capability)
@@ -1774,7 +1729,7 @@ func TestMCPToolCallReadImageValidationErrors(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			router := newMCPTestRouter(t, &fakeMCPDispatcher{
+			router := newMCPTestRouter(t, &fakeDispatcher{
 				submitTask: func(ctx context.Context, req grpcserver.SubmitTaskRequest) (grpcserver.SubmitTaskResult, error) {
 					if req.Capability != terminalResourceCapabilityName {
 						t.Fatalf("expected capability=%q, got %q", terminalResourceCapabilityName, req.Capability)
@@ -1802,7 +1757,7 @@ func TestMCPToolCallReadImageValidationErrors(t *testing.T) {
 }
 
 func TestMCPToolCallInvalidParams(t *testing.T) {
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{})
+	router := newMCPTestRouter(t, &fakeDispatcher{})
 
 	echoPayload := mcpPostJSON(t, router, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"message":"   "}}}`)
 	assertMCPInvalidParamsError(t, echoPayload)
@@ -1843,7 +1798,7 @@ func TestMCPToolCallInvalidParams(t *testing.T) {
 
 func TestMCPToolCallBackendErrorsAsToolErrors(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{
+	router := newMCPTestRouter(t, &fakeDispatcher{
 		dispatchEcho: func(ctx context.Context, message string, timeout time.Duration) (string, error) {
 			return "", grpcserver.ErrNoEchoWorker
 		},
@@ -1911,7 +1866,7 @@ func TestMCPToolCallBackendErrorsAsToolErrors(t *testing.T) {
 }
 
 func TestMCPGetReturnsMethodNotAllowed(t *testing.T) {
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{})
+	router := newMCPTestRouter(t, &fakeDispatcher{})
 	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set(trustedTokenHeader, "Bearer "+testMCPToken)
@@ -1927,7 +1882,7 @@ func TestMCPGetReturnsMethodNotAllowed(t *testing.T) {
 }
 
 func TestMCPPostRequiresToken(t *testing.T) {
-	router := newMCPTestRouter(t, &fakeMCPDispatcher{})
+	router := newMCPTestRouter(t, &fakeDispatcher{})
 	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
@@ -1939,63 +1894,47 @@ func TestMCPPostRequiresToken(t *testing.T) {
 	}
 }
 
-func newMCPTestRouter(t *testing.T, dispatcher CommandDispatcher) http.Handler {
-	t.Helper()
-
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, dispatcher, nil, nil)
-	return mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
+type mcpTestRouterOptions struct {
+	exportStore        ExportStore
+	exportPrefix       string
+	exportUploadTTL    time.Duration
+	exportDownloadTTL  time.Duration
+	exportReturnSchema string
+	hiddenTools        map[string]bool
+	overrides          map[string]config.MCPToolOverride
+	logger             *slog.Logger
 }
 
-func newMCPTestRouterWithObjectStore(t *testing.T, dispatcher CommandDispatcher, store ExportStore, exportPrefix string) http.Handler {
-	return newMCPTestRouterWithObjectStoreAndTTLs(
-		t,
-		dispatcher,
-		store,
-		exportPrefix,
-		exportFileUploadPresignTTL,
-		exportFileDownloadPresignTTL,
-		ExportReturnSchemaAll,
-	)
-}
-
-func newMCPTestRouterWithObjectStoreAndTTLs(
-	t *testing.T,
-	dispatcher CommandDispatcher,
-	store ExportStore,
-	exportPrefix string,
-	uploadTTL time.Duration,
-	downloadTTL time.Duration,
-	returnSchema string,
-) http.Handler {
+func newMCPTestRouter(t *testing.T, dispatcher CommandDispatcher, opts ...mcpTestRouterOptions) http.Handler {
 	t.Helper()
 
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, dispatcher, nil, nil)
-	handler.SetExportStore(store, exportPrefix, uploadTTL, downloadTTL, returnSchema)
-	return mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
-}
-
-func newMCPTestRouterWithHiddenTools(t *testing.T, dispatcher CommandDispatcher, hiddenTools map[string]bool) http.Handler {
-	t.Helper()
-
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, dispatcher, nil, nil)
-	return mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil, hiddenTools)
-}
-
-// newMCPTestRouterWithOverrides builds a test router wiring MCP tool
-// overrides directly to NewRouter, using the provided slog.Logger as the
-// process-wide default for the duration of the test. Passing logger=nil
-// leaves slog.Default() untouched.
-func newMCPTestRouterWithOverrides(t *testing.T, dispatcher CommandDispatcher, overrides map[string]config.MCPToolOverride, logger *slog.Logger) http.Handler {
-	t.Helper()
-
-	if logger != nil {
+	var opt mcpTestRouterOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if opt.logger != nil {
 		prev := slog.Default()
-		slog.SetDefault(logger)
+		slog.SetDefault(opt.logger)
 		t.Cleanup(func() { slog.SetDefault(prev) })
 	}
 
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, dispatcher, nil, nil)
-	router, err := NewRouter(handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil, nil, overrides)
+	handler := newWorkerHandlerWithDispatcher(registrytest.NewStore(t), 15*time.Second, dispatcher)
+	if opt.exportStore != nil {
+		uploadTTL := opt.exportUploadTTL
+		if uploadTTL == 0 {
+			uploadTTL = exportFileUploadPresignTTL
+		}
+		downloadTTL := opt.exportDownloadTTL
+		if downloadTTL == 0 {
+			downloadTTL = exportFileDownloadPresignTTL
+		}
+		returnSchema := opt.exportReturnSchema
+		if returnSchema == "" {
+			returnSchema = ExportReturnSchemaAll
+		}
+		handler.SetExportStore(opt.exportStore, opt.exportPrefix, uploadTTL, downloadTTL, returnSchema)
+	}
+	router, err := NewRouter(handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil, opt.hiddenTools, opt.overrides)
 	if err != nil {
 		t.Fatalf("new router: %v", err)
 	}

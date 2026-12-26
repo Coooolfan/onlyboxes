@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,15 +13,51 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/grpcserver"
 )
 
-func parseTimeoutMS(ptr *int, def, minVal, maxVal int) (time.Duration, string) {
-	timeoutMS := def
+type mcpTerminalResourcePayload struct {
+	SessionID string            `json:"session_id"`
+	FilePath  string            `json:"file_path"`
+	Action    string            `json:"action,omitempty"`
+	SignedURL string            `json:"signed_url,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+}
+
+type mcpTerminalResourceResult struct {
+	SessionID string `json:"session_id"`
+	FilePath  string `json:"file_path"`
+	MIMEType  string `json:"mime_type"`
+	SizeBytes int64  `json:"size_bytes"`
+	Blob      []byte `json:"blob,omitempty"`
+}
+
+func parseBoundedMS(ptr *int, name string, def, minVal, maxVal int) (time.Duration, string) {
+	value := def
 	if ptr != nil {
-		timeoutMS = *ptr
+		value = *ptr
 	}
-	if timeoutMS < minVal || timeoutMS > maxVal {
-		return 0, fmt.Sprintf("timeout_ms must be between %d and %d", minVal, maxVal)
+	if value < minVal || value > maxVal {
+		return 0, fmt.Sprintf("%s must be between %d and %d", name, minVal, maxVal)
 	}
-	return time.Duration(timeoutMS) * time.Millisecond, ""
+	return time.Duration(value) * time.Millisecond, ""
+}
+
+func parseResourceToolInput(input mcpReadImageToolInput, computerUseSessionIDPrefix string) (sessionID, filePath, resourceCapability string, timeout time.Duration, err error) {
+	sessionID = strings.TrimSpace(input.SessionID)
+	if sessionID == "" {
+		return "", "", "", 0, invalidParamsError("session_id is required")
+	}
+	filePath = strings.TrimSpace(input.FilePath)
+	if filePath == "" {
+		return "", "", "", 0, invalidParamsError("file_path is required")
+	}
+	timeout, errMsg := parseBoundedMS(input.TimeoutMS, "timeout_ms", defaultTaskTimeoutMS, 1, maxTaskTimeoutMS)
+	if errMsg != "" {
+		return "", "", "", 0, invalidParamsError(errMsg)
+	}
+	resourceCapability = terminalResourceCapabilityName
+	if isComputerUseSessionID(sessionID, computerUseSessionIDPrefix) {
+		resourceCapability = readImageCapabilityName
+	}
+	return sessionID, filePath, resourceCapability, timeout, nil
 }
 
 func runSyncMCPTask[T any](
@@ -82,7 +119,7 @@ func handleMCPEchoTool(ctx context.Context, dispatcher CommandDispatcher, input 
 	if strings.TrimSpace(input.Message) == "" {
 		return nil, mcpEchoToolOutput{}, invalidParamsError("message is required")
 	}
-	timeout, errMsg := parseTimeoutMS(input.TimeoutMS, defaultMCPEchoTimeoutMS, minEchoTimeoutMS, maxEchoTimeoutMS)
+	timeout, errMsg := parseBoundedMS(input.TimeoutMS, "timeout_ms", defaultEchoTimeoutMS, minEchoTimeoutMS, maxEchoTimeoutMS)
 	if errMsg != "" {
 		return nil, mcpEchoToolOutput{}, invalidParamsError(errMsg)
 	}
@@ -101,7 +138,7 @@ func handleMCPPythonExecTool(ctx context.Context, dispatcher CommandDispatcher, 
 	if strings.TrimSpace(input.Code) == "" {
 		return nil, mcpPythonExecToolOutput{}, invalidParamsError("code is required")
 	}
-	timeout, errMsg := parseTimeoutMS(input.TimeoutMS, defaultMCPTaskTimeoutMS, minMCPTaskTimeoutMS, maxMCPTaskTimeoutMS)
+	timeout, errMsg := parseBoundedMS(input.TimeoutMS, "timeout_ms", defaultTaskTimeoutMS, 1, maxTaskTimeoutMS)
 	if errMsg != "" {
 		return nil, mcpPythonExecToolOutput{}, invalidParamsError(errMsg)
 	}
@@ -116,7 +153,7 @@ func handleMCPTerminalExecTool(ctx context.Context, dispatcher CommandDispatcher
 	if input.LeaseTTLSec != nil && *input.LeaseTTLSec < minMCPTerminalLeaseSec {
 		return nil, mcpTerminalExecToolOutput{}, invalidParamsError("lease_ttl_sec must be positive")
 	}
-	timeout, errMsg := parseTimeoutMS(input.TimeoutMS, defaultMCPTaskTimeoutMS, minMCPTaskTimeoutMS, maxMCPTaskTimeoutMS)
+	timeout, errMsg := parseBoundedMS(input.TimeoutMS, "timeout_ms", defaultTaskTimeoutMS, 1, maxTaskTimeoutMS)
 	if errMsg != "" {
 		return nil, mcpTerminalExecToolOutput{}, invalidParamsError(errMsg)
 	}
@@ -141,7 +178,7 @@ func handleMCPComputerUseTool(ctx context.Context, dispatcher CommandDispatcher,
 			return nil, mcpComputerUseToolOutput{}, invalidParamsError("command is required")
 		}
 	}
-	timeout, errMsg := parseTimeoutMS(input.TimeoutMS, defaultMCPTaskTimeoutMS, minMCPTaskTimeoutMS, maxMCPTaskTimeoutMS)
+	timeout, errMsg := parseBoundedMS(input.TimeoutMS, "timeout_ms", defaultTaskTimeoutMS, 1, maxTaskTimeoutMS)
 	if errMsg != "" {
 		return nil, mcpComputerUseToolOutput{}, invalidParamsError(errMsg)
 	}
@@ -162,48 +199,32 @@ func unsupportedMIMEResult(mimeType string) *mcp.CallToolResult {
 }
 
 func handleMCPReadImageTool(ctx context.Context, dispatcher CommandDispatcher, computerUseSessionIDPrefix string, input mcpReadImageToolInput) (*mcp.CallToolResult, any, error) {
-	sessionID := strings.TrimSpace(input.SessionID)
-	if sessionID == "" {
-		return nil, nil, invalidParamsError("session_id is required")
-	}
-	filePath := strings.TrimSpace(input.FilePath)
-	if filePath == "" {
-		return nil, nil, invalidParamsError("file_path is required")
-	}
-	timeout, errMsg := parseTimeoutMS(input.TimeoutMS, defaultMCPTaskTimeoutMS, minMCPTaskTimeoutMS, maxMCPTaskTimeoutMS)
-	if errMsg != "" {
-		return nil, nil, invalidParamsError(errMsg)
-	}
-	if dispatcher == nil {
-		return nil, nil, errors.New("task dispatcher is unavailable")
+	sessionID, filePath, resourceCapability, timeout, err := parseResourceToolInput(input, computerUseSessionIDPrefix)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	resourceCapability := terminalResourceCapabilityName
-	if isComputerUseSessionID(sessionID, computerUseSessionIDPrefix) {
-		resourceCapability = readImageCapabilityName
-	}
-
-	validated, err := callResourceCapability(ctx, dispatcher, resourceCapability, mcpTerminalResourcePayload{
+	validated, err := runSyncMCPTask[mcpTerminalResourceResult](ctx, dispatcher, resourceCapability, mcpTerminalResourcePayload{
 		SessionID: sessionID,
 		FilePath:  filePath,
 		Action:    "validate",
-	}, timeout)
+	}, timeout, "")
 	if err != nil {
 		return nil, nil, err
 	}
-	if mimeType := normalizeMIME(validated.MIMEType); !isImageMIME(mimeType) {
+	if mimeType := cmp.Or(strings.TrimSpace(validated.MIMEType), "application/octet-stream"); !isImageMIME(mimeType) {
 		return unsupportedMIMEResult(mimeType), nil, nil
 	}
 
-	readResult, err := callResourceCapability(ctx, dispatcher, resourceCapability, mcpTerminalResourcePayload{
+	readResult, err := runSyncMCPTask[mcpTerminalResourceResult](ctx, dispatcher, resourceCapability, mcpTerminalResourcePayload{
 		SessionID: sessionID,
 		FilePath:  filePath,
 		Action:    "read",
-	}, timeout)
+	}, timeout, "")
 	if err != nil {
 		return nil, nil, err
 	}
-	readMIMEType := normalizeMIME(readResult.MIMEType)
+	readMIMEType := cmp.Or(strings.TrimSpace(readResult.MIMEType), "application/octet-stream")
 	if !isImageMIME(readMIMEType) {
 		return unsupportedMIMEResult(readMIMEType), nil, nil
 	}
@@ -217,10 +238,11 @@ func handleMCPReadImageTool(ctx context.Context, dispatcher CommandDispatcher, c
 	}, nil, nil
 }
 
+func isImageMIME(mimeType string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "image/")
+}
+
 func isComputerUseSessionID(sessionID string, prefix string) bool {
-	normalizedPrefix := strings.TrimSpace(prefix)
-	if normalizedPrefix == "" {
-		normalizedPrefix = "CU:"
-	}
+	normalizedPrefix := cmp.Or(strings.TrimSpace(prefix), "CU:")
 	return strings.HasPrefix(strings.TrimSpace(sessionID), normalizedPrefix)
 }
