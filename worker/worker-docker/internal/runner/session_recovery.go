@@ -16,61 +16,31 @@ const (
 	terminalRecoveryDockerRetryDelay  = 100 * time.Millisecond
 )
 
-var recoverTerminalSessionsFn = func(
-	_ context.Context,
-	candidates []*registryv1.TerminalSessionRecoveryCandidate,
-) []*registryv1.TerminalSessionRecoveryResult {
-	return workerbase.MissingRecoveryResults(candidates)
-}
-
 func (m *terminalSessionManager) Recover(
 	ctx context.Context,
 	candidates []*registryv1.TerminalSessionRecoveryCandidate,
 ) []*registryv1.TerminalSessionRecoveryResult {
-	startedAt := time.Now()
-	results := make([]*registryv1.TerminalSessionRecoveryResult, 0, len(candidates))
-	expectedNames := make(map[string]struct{}, len(candidates))
-	now := time.Now()
-	recoveredCount := 0
-	missingCount := 0
-	invalidCount := 0
-
-	for _, candidate := range candidates {
-		if candidate == nil {
-			continue
-		}
-		sessionID := strings.TrimSpace(candidate.GetSessionId())
-		name := terminalSessionResourceName(sessionID)
-		status := registryv1.TerminalSessionRecoveryResult_INVALID
-		leaseExpiresAt := time.UnixMilli(candidate.GetLeaseExpiresUnixMs())
-		if sessionID != "" && candidate.GetLeaseExpiresUnixMs() > 0 && leaseExpiresAt.After(now) {
-			status = m.recoverOne(ctx, sessionID, name, leaseExpiresAt)
-		} else if sessionID != "" {
-			m.forceRemoveContainer(name)
-		}
-		switch status {
-		case registryv1.TerminalSessionRecoveryResult_RECOVERED:
-			expectedNames[name] = struct{}{}
-			recoveredCount++
-		case registryv1.TerminalSessionRecoveryResult_MISSING:
-			missingCount++
-		default:
-			invalidCount++
-		}
-		results = append(results, &registryv1.TerminalSessionRecoveryResult{
-			SessionId: sessionID,
-			Status:    status,
-		})
-	}
-
-	discovered, orphanCleaned := m.cleanupOrphanContainers(ctx, expectedNames)
-	m.evictOrphanSessions(expectedNames)
-	workerbase.Infof(
-		"terminal recovery completed: executor_kind=docker discovered=%d candidate=%d recovered=%d missing=%d invalid=%d orphan_cleaned=%d duration_ms=%d recovery_failures=%d",
-		discovered, len(results), recoveredCount, missingCount, invalidCount, orphanCleaned,
-		time.Since(startedAt).Milliseconds(), invalidCount,
-	)
-	return results
+	return workerbase.RunTerminalRecovery(ctx, candidates, workerbase.TerminalRecoveryHooks{
+		ExecutorKind: "docker",
+		RecoverOne: func(ctx context.Context, sessionID string, leaseExpiresAt time.Time) (registryv1.TerminalSessionRecoveryResult_Status, int) {
+			return m.recoverOne(ctx, sessionID, terminalSessionResourceName(sessionID), leaseExpiresAt), 0
+		},
+		OnExpired: func(sessionID string) {
+			forceRemoveContainer("terminalExec", terminalSessionResourceName(sessionID), terminalExecCleanupTimeout)
+		},
+		CleanupOrphans: func(ctx context.Context, recoveredSessionIDs map[string]struct{}) (int, int) {
+			expectedNames := make(map[string]struct{}, len(recoveredSessionIDs))
+			for sessionID := range recoveredSessionIDs {
+				expectedNames[terminalSessionResourceName(sessionID)] = struct{}{}
+			}
+			discovered, cleaned := m.cleanupOrphanContainers(ctx, expectedNames)
+			m.pool.EvictOrphans(func(_ string, session *terminalSession) bool {
+				_, expected := expectedNames[session.containerName]
+				return expected
+			})
+			return discovered, cleaned
+		},
+	})
 }
 
 func (m *terminalSessionManager) recoverOne(
@@ -86,11 +56,11 @@ func (m *terminalSessionManager) recoverOne(
 		}
 		workerbase.Warnf(
 			"terminal recovery Docker check failed; retrying: session_id_hash=%s attempt=%d max_attempts=%d",
-			terminalSessionIDHash(sessionID),
+			workerbase.SessionIDHash(sessionID),
 			attempt,
 			terminalRecoveryDockerMaxAttempts,
 		)
-		if !waitTerminalRecoveryRetry(ctx, terminalRecoveryDockerRetryDelay) {
+		if workerbase.WaitReconnectDelay(ctx, terminalRecoveryDockerRetryDelay) != nil {
 			return status
 		}
 	}
@@ -103,9 +73,9 @@ func (m *terminalSessionManager) recoverOneAttempt(
 	containerName string,
 	leaseExpiresAt time.Time,
 ) (registryv1.TerminalSessionRecoveryResult_Status, bool) {
-	m.mu.Lock()
-	closed := m.closed
-	m.mu.Unlock()
+	m.pool.Lock()
+	closed := m.pool.ClosedLocked()
+	m.pool.Unlock()
 	if closed {
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
@@ -117,27 +87,28 @@ func (m *terminalSessionManager) recoverOneAttempt(
 	)
 	if inspect.Err != nil || inspect.ExitCode != 0 {
 		if inspect.Err == nil && isNoSuchContainerMessage(inspect.Stderr) {
-			m.evictSessionByID(sessionID)
+			m.pool.Evict(sessionID)
 			return registryv1.TerminalSessionRecoveryResult_MISSING, false
 		}
 		return registryv1.TerminalSessionRecoveryResult_MISSING, true
 	}
 	parts := strings.SplitN(strings.TrimSpace(inspect.Stdout), "\t", 2)
 	if len(parts) != 2 {
-		m.evictSessionByID(sessionID)
+		m.pool.Evict(sessionID)
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
+	sessionHash := workerbase.SessionIDHash(sessionID)
 	labels := map[string]string{}
 	if err := json.Unmarshal([]byte(parts[0]), &labels); err != nil ||
-		labels[terminalExecSessionLabelKey] != terminalSessionIDHash(sessionID) ||
+		labels[terminalExecSessionLabelKey] != sessionHash ||
 		labels[terminalExecSchemaLabelKey] != terminalExecSchemaVersion {
-		m.forceRemoveContainer(containerName)
-		m.evictSessionByID(sessionID)
+		forceRemoveContainer("terminalExec", containerName, terminalExecCleanupTimeout)
+		m.pool.Evict(sessionID)
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
 	matching := runDockerCommand(ctx,
 		"ps", "-a",
-		"--filter", "label="+terminalExecSessionLabelKey+"="+terminalSessionIDHash(sessionID),
+		"--filter", "label="+terminalExecSessionLabelKey+"="+sessionHash,
 		"--filter", "label="+terminalExecSchemaLabelKey+"="+terminalExecSchemaVersion,
 		"--format", "{{.Names}}",
 	)
@@ -147,16 +118,16 @@ func (m *terminalSessionManager) recoverOneAttempt(
 	matchingNames := nonEmptyLines(matching.Stdout)
 	if len(matchingNames) != 1 || matchingNames[0] != containerName {
 		for _, name := range matchingNames {
-			m.forceRemoveContainer(name)
+			forceRemoveContainer("terminalExec", name, terminalExecCleanupTimeout)
 		}
-		m.evictSessionByID(sessionID)
+		m.pool.Evict(sessionID)
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
 
 	if key := labels[volumeKeyLabel]; key != "" {
 		helper := labels[volumeLeaseLabel]
 		if helper == "" {
-			m.evictSessionByID(sessionID)
+			m.pool.Evict(sessionID)
 			return registryv1.TerminalSessionRecoveryResult_INVALID, false
 		}
 		if err := volume.Verify(ctx, helper); err != nil {
@@ -171,8 +142,8 @@ func (m *terminalSessionManager) recoverOneAttempt(
 			return registryv1.TerminalSessionRecoveryResult_INVALID, true
 		}
 	default:
-		m.forceRemoveContainer(containerName)
-		m.evictSessionByID(sessionID)
+		forceRemoveContainer("terminalExec", containerName, terminalExecCleanupTimeout)
+		m.pool.Evict(sessionID)
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
 	containerIP := ""
@@ -187,15 +158,15 @@ func (m *terminalSessionManager) recoverOneAttempt(
 	ready := make(chan struct{})
 	close(ready)
 	proxyCtx, proxyCancel := context.WithCancel(context.Background())
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
+	m.pool.Lock()
+	defer m.pool.Unlock()
+	if m.pool.ClosedLocked() {
 		proxyCancel()
 		return registryv1.TerminalSessionRecoveryResult_INVALID, false
 	}
-	if existing := m.sessions[sessionID]; existing != nil {
+	if existing, ok := m.pool.GetLocked(sessionID); ok && existing != nil {
 		proxyCancel()
-		if existing.containerName != containerName || existing.destroying {
+		if existing.containerName != containerName || existing.Destroying {
 			return registryv1.TerminalSessionRecoveryResult_INVALID, false
 		}
 		existing.containerIP = containerIP
@@ -204,37 +175,22 @@ func (m *terminalSessionManager) recoverOneAttempt(
 		return registryv1.TerminalSessionRecoveryResult_RECOVERED, false
 	}
 	session := &terminalSession{
-		volumeKey: labels[volumeKeyLabel], volumeLease: labels[volumeLeaseLabel],
-		sessionID:        sessionID,
-		containerName:    containerName,
-		containerIP:      containerIP,
-		leaseExpiresAt:   leaseExpiresAt,
-		proxyCtx:         proxyCtx,
-		proxyCancel:      proxyCancel,
-		ready:            ready,
-		capacityReserved: true,
+		SessionState: workerbase.SessionState{
+			Ready: ready,
+		},
+		volumeKey:      labels[volumeKeyLabel],
+		volumeLease:    labels[volumeLeaseLabel],
+		sessionID:      sessionID,
+		containerName:  containerName,
+		containerIP:    containerIP,
+		leaseExpiresAt: leaseExpiresAt,
+		proxyCtx:       proxyCtx,
+		proxyCancel:    proxyCancel,
 	}
-	m.sessions[sessionID] = session
-	m.activeSessionReservations++
+	m.pool.PutLocked(sessionID, session)
+	m.pool.ReserveCapacityLocked(session)
 	m.scheduleSessionLeaseTimerLocked(session)
 	return registryv1.TerminalSessionRecoveryResult_RECOVERED, false
-}
-
-func waitTerminalRecoveryRetry(ctx context.Context, delay time.Duration) bool {
-	if delay <= 0 {
-		return ctx == nil || ctx.Err() == nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
 }
 
 func nonEmptyLines(value string) []string {
@@ -269,45 +225,8 @@ func (m *terminalSessionManager) cleanupOrphanContainers(ctx context.Context, ex
 		if _, expected := expectedNames[name]; expected {
 			continue
 		}
-		m.forceRemoveContainer(name)
+		forceRemoveContainer("terminalExec", name, terminalExecCleanupTimeout)
 		cleaned++
 	}
 	return discovered, cleaned
-}
-
-func (m *terminalSessionManager) evictSessionByID(sessionID string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if existing := m.sessions[sessionID]; existing != nil {
-		m.evictSessionLocked(sessionID, existing)
-	}
-}
-
-func (m *terminalSessionManager) evictOrphanSessions(expectedNames map[string]struct{}) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for sessionID, session := range m.sessions {
-		if session == nil {
-			delete(m.sessions, sessionID)
-			continue
-		}
-		if _, expected := expectedNames[session.containerName]; expected {
-			continue
-		}
-		m.evictSessionLocked(sessionID, session)
-	}
-}
-
-func (m *terminalSessionManager) evictSessionLocked(sessionID string, session *terminalSession) {
-	delete(m.sessions, sessionID)
-	m.stopSessionLeaseTimerLocked(session)
-	if session.proxyCancel != nil {
-		session.proxyCancel()
-	}
-	if session.capacityReserved {
-		session.capacityReserved = false
-		if m.activeSessionReservations > 0 {
-			m.activeSessionReservations--
-		}
-	}
 }

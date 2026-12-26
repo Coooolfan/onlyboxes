@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
+	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
 )
 
 type pythonExecRunner struct {
@@ -22,7 +23,7 @@ type pythonExecRunner struct {
 	dockerNetwork string
 }
 
-func newPythonExecRunner(dockerImage string, memoryLimit string, cpuLimit string, pidsLimit int, dockerNetwork string) *pythonExecRunner {
+func newPythonExecRunner(dockerImage, memoryLimit, cpuLimit string, pidsLimit int, dockerNetwork string) *pythonExecRunner {
 	return &pythonExecRunner{
 		dockerImage:   dockerImage,
 		memoryLimit:   memoryLimit,
@@ -32,11 +33,11 @@ func newPythonExecRunner(dockerImage string, memoryLimit string, cpuLimit string
 	}
 }
 
-func (r *pythonExecRunner) Execute(ctx context.Context, code string) (pythonExecRunResult, error) {
+func (r *pythonExecRunner) Execute(ctx context.Context, code string) (workerbase.PythonExecResult, error) {
 	if r == nil {
-		return runPythonExecInDockerWithImage(ctx, "", "", "", 0, code)
+		return runPythonExecInDocker(ctx, "", "", "", 0, "", code)
 	}
-	return runPythonExecInDockerWithNetwork(ctx, r.dockerImage, r.memoryLimit, r.cpuLimit, r.pidsLimit, r.dockerNetwork, code)
+	return runPythonExecInDocker(ctx, r.dockerImage, r.memoryLimit, r.cpuLimit, r.pidsLimit, r.dockerNetwork, code)
 }
 
 type dockerCommandResult struct {
@@ -51,36 +52,29 @@ type dockerContainerState struct {
 	ExitCode int
 }
 
-func runPythonExecInDockerWithImage(ctx context.Context, dockerImage string, memoryLimit string, cpuLimit string, pidsLimit int, code string) (pythonExecRunResult, error) {
-	return runPythonExecInDockerWithNetwork(ctx, dockerImage, memoryLimit, cpuLimit, pidsLimit, "", code)
-}
+func runPythonExecInDocker(ctx context.Context, dockerImage, memoryLimit, cpuLimit string, pidsLimit int, dockerNetwork, code string) (workerbase.PythonExecResult, error) {
+	containerName := pythonExecContainerNameFn()
 
-func runPythonExecInDockerWithNetwork(ctx context.Context, dockerImage string, memoryLimit string, cpuLimit string, pidsLimit int, dockerNetwork string, code string) (pythonExecRunResult, error) {
-	containerName, err := pythonExecContainerNameFn()
-	if err != nil {
-		return pythonExecRunResult{}, fmt.Errorf("allocate pythonExec container name: %w", err)
-	}
-
-	createResult := runDockerCommand(ctx, pythonExecDockerCreateArgsWithNetwork(containerName, dockerImage, memoryLimit, cpuLimit, pidsLimit, dockerNetwork, code)...)
+	createResult := runDockerCommand(ctx, pythonExecDockerCreateArgs(containerName, dockerImage, memoryLimit, cpuLimit, pidsLimit, dockerNetwork, code)...)
 	if createResult.Err != nil {
-		return pythonExecRunResult{}, fmt.Errorf("docker create failed: %w", createResult.Err)
+		return workerbase.PythonExecResult{}, fmt.Errorf("docker create failed: %w", createResult.Err)
 	}
 	if createResult.ExitCode != 0 {
-		return pythonExecRunResult{}, fmt.Errorf("docker create failed: %s", dockerCommandFailureMessage("exit code", createResult.ExitCode, createResult.Stderr))
+		return workerbase.PythonExecResult{}, fmt.Errorf("docker create failed: %s", dockerCommandFailureMessage("exit code", createResult.ExitCode, createResult.Stderr))
 	}
 
-	defer cleanupPythonExecContainer(containerName)
+	defer forceRemoveContainer("pythonExec", containerName, pythonExecCleanupTimeout)
 
 	startResult := runDockerCommand(ctx, pythonExecDockerStartArgs(containerName)...)
 	if startResult.Err != nil {
 		if errors.Is(startResult.Err, context.DeadlineExceeded) || errors.Is(startResult.Err, context.Canceled) {
-			return pythonExecRunResult{}, startResult.Err
+			return workerbase.PythonExecResult{}, startResult.Err
 		}
-		return pythonExecRunResult{}, fmt.Errorf("docker start failed: %w", startResult.Err)
+		return workerbase.PythonExecResult{}, fmt.Errorf("docker start failed: %w", startResult.Err)
 	}
 
 	if startResult.ExitCode == 0 {
-		return pythonExecRunResult{
+		return workerbase.PythonExecResult{
 			Output:   startResult.Stdout,
 			Stderr:   startResult.Stderr,
 			ExitCode: 0,
@@ -89,17 +83,17 @@ func runPythonExecInDockerWithNetwork(ctx context.Context, dockerImage string, m
 
 	state, stateErr := inspectPythonExecContainerState(containerName)
 	if stateErr != nil {
-		return pythonExecRunResult{}, fmt.Errorf("docker start failed with exit code %d: inspect failed: %w", startResult.ExitCode, stateErr)
+		return workerbase.PythonExecResult{}, fmt.Errorf("docker start failed with exit code %d: inspect failed: %w", startResult.ExitCode, stateErr)
 	}
 	if !isTerminalPythonExecContainerState(state.Status) {
-		return pythonExecRunResult{}, fmt.Errorf(
+		return workerbase.PythonExecResult{}, fmt.Errorf(
 			"docker start failed: state=%s %s",
 			state.Status,
 			dockerCommandFailureMessage("exit code", startResult.ExitCode, startResult.Stderr),
 		)
 	}
 
-	return pythonExecRunResult{
+	return workerbase.PythonExecResult{
 		Output:   startResult.Stdout,
 		Stderr:   startResult.Stderr,
 		ExitCode: state.ExitCode,
@@ -147,37 +141,22 @@ func runDockerCommandCLI(ctx context.Context, args ...string) dockerCommandResul
 	}
 }
 
-func pythonExecDockerCreateArgs(containerName string, code string) []string {
-	return pythonExecDockerCreateArgsWithImage(
-		containerName,
-		defaultPythonExecDockerImage,
-		defaultPythonExecMemoryLimit,
-		defaultPythonExecCPULimit,
-		defaultPythonExecPidsLimit,
-		code,
-	)
-}
-
-func pythonExecDockerCreateArgsWithImage(containerName string, dockerImage string, memoryLimit string, cpuLimit string, pidsLimit int, code string) []string {
-	return pythonExecDockerCreateArgsWithNetwork(containerName, dockerImage, memoryLimit, cpuLimit, pidsLimit, "", code)
-}
-
-func pythonExecDockerCreateArgsWithNetwork(containerName string, dockerImage string, memoryLimit string, cpuLimit string, pidsLimit int, dockerNetwork string, code string) []string {
+func pythonExecDockerCreateArgs(containerName, dockerImage, memoryLimit, cpuLimit string, pidsLimit int, dockerNetwork, code string) []string {
 	resolvedDockerImage := strings.TrimSpace(dockerImage)
 	if resolvedDockerImage == "" {
-		resolvedDockerImage = defaultPythonExecDockerImage
+		resolvedDockerImage = config.DefaultPythonExecDockerImage
 	}
 	resolvedMemoryLimit := strings.TrimSpace(memoryLimit)
 	if resolvedMemoryLimit == "" {
-		resolvedMemoryLimit = defaultPythonExecMemoryLimit
+		resolvedMemoryLimit = config.DefaultPythonExecMemoryLimit
 	}
 	resolvedCPULimit := strings.TrimSpace(cpuLimit)
 	if resolvedCPULimit == "" {
-		resolvedCPULimit = defaultPythonExecCPULimit
+		resolvedCPULimit = config.DefaultPythonExecCPULimit
 	}
 	resolvedPidsLimit := pidsLimit
 	if resolvedPidsLimit <= 0 {
-		resolvedPidsLimit = defaultPythonExecPidsLimit
+		resolvedPidsLimit = config.DefaultPythonExecPidsLimit
 	}
 
 	args := []string{
@@ -248,30 +227,34 @@ func inspectPythonExecContainerState(containerName string) (dockerContainerState
 	}, nil
 }
 
-func cleanupPythonExecContainer(containerName string) {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), pythonExecCleanupTimeout)
+func forceRemoveContainer(logPrefix, containerName string, timeout time.Duration) bool {
+	containerName = strings.TrimSpace(containerName)
+	if containerName == "" {
+		return false
+	}
+
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	result := runDockerCommand(cleanupCtx, pythonExecDockerRemoveArgs(containerName)...)
 	if result.Err != nil {
-		workerbase.Warnf("pythonExec cleanup failed: container=%s err=%v", containerName, result.Err)
-		return
+		workerbase.Warnf("%s cleanup failed: container=%s err=%v", logPrefix, containerName, result.Err)
+		return false
 	}
 	if result.ExitCode != 0 && !isNoSuchContainerMessage(result.Stderr) {
 		workerbase.Warnf(
-			"pythonExec cleanup failed: container=%s %s",
+			"%s cleanup failed: container=%s %s",
+			logPrefix,
 			containerName,
 			dockerCommandFailureMessage("exit code", result.ExitCode, result.Stderr),
 		)
+		return false
 	}
+	return true
 }
 
-func newPythonExecContainerName() (string, error) {
-	suffix, err := randomHex(8)
-	if err != nil {
-		return "", err
-	}
-	return pythonExecContainerPrefix + suffix, nil
+func newPythonExecContainerName() string {
+	return pythonExecContainerPrefix + strings.ToLower(rand.Text())
 }
 
 func dockerCommandFailureMessage(prefix string, value int, stderr string) string {
@@ -289,16 +272,4 @@ func isTerminalPythonExecContainerState(state string) bool {
 
 func isNoSuchContainerMessage(stderr string) bool {
 	return strings.Contains(strings.ToLower(stderr), "no such container")
-}
-
-func randomHex(byteLength int) (string, error) {
-	if byteLength <= 0 {
-		return "", errors.New("byte length must be positive")
-	}
-
-	raw := make([]byte, byteLength)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(raw), nil
 }

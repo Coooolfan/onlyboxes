@@ -5,47 +5,49 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/config"
 )
 
-func newSessionHooks(cfg config.Config) workerbase.SessionHooks {
+type sessionDeps struct {
+	handlers       workerbase.TerminalHandlers
+	resolveProxy   func(context.Context, string, int, time.Time) (terminalProxyRunResult, error)
+	activeSessions func() int32
+	recover        func(context.Context, []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult
+}
+
+func newSessionHooks(cfg config.Config, deps sessionDeps) workerbase.SessionHooks {
+	activeSessions := deps.activeSessions
+	if activeSessions == nil {
+		activeSessions = func() int32 { return 0 }
+	}
+	recoverFn := deps.recover
+	if recoverFn == nil {
+		recoverFn = func(_ context.Context, candidates []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult {
+			return workerbase.MissingRecoveryResults(candidates)
+		}
+	}
 	return workerbase.SessionHooks{
-		BuildHello: func() (*registryv1.ConnectHello, error) { return buildHello(cfg) },
-		RecoverTerminalSessions: func(ctx context.Context, candidates []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult {
-			return recoverTerminalSessionsFn(ctx, candidates)
+		BuildHello:              func() (*registryv1.ConnectHello, error) { return buildHello(cfg, activeSessions()) },
+		RecoverTerminalSessions: recoverFn,
+		ActiveSessionCount:      activeSessions,
+		DispatchSummaryExtra:    terminalProxyDispatchSummary,
+		ExecuteCommand: func(ctx context.Context, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
+			return dispatchCommand(ctx, dispatch, deps.handlers, deps.resolveProxy)
 		},
-		ActiveSessionCount: func() int32 { return activeSessionCountFn() },
-		LogDispatch: func(commandID, capability string, payload []byte) {
-			workerbase.Infof(
-				"command dispatch received: command_id=%s capability=%s summary=%s",
-				commandID,
-				capability,
-				commandDispatchSummaryForLog(capability, payload),
-			)
-		},
-		ExecuteCommand: buildCommandResultWithContext,
-		WaitReconnect:  waitReconnect,
-		ApplyJitter:    applyJitter,
 	}
 }
 
-func runSession(ctx context.Context, cfg config.Config) error {
-	_, err := workerbase.RunSession(ctx, cfg.BaseConfig, newSessionHooks(cfg))
-	return err
-}
-
-func commandDispatchSummaryForLog(capability string, payload []byte) string {
-	return workerbase.TerminalCommandDispatchSummary(capability, payload, func(capName string, raw []byte) (string, bool) {
-		if capName != terminalProxyCapabilityName {
-			return "", false
-		}
-		var req terminalProxyPayload
-		if json.Unmarshal(raw, &req) != nil {
-			return "", true
-		}
-		return fmt.Sprintf("session_id_present=%t port=%d", strings.TrimSpace(req.SessionID) != "", req.Port), true
-	})
+func terminalProxyDispatchSummary(capability string, payload []byte) (string, bool) {
+	if capability != terminalProxyCapabilityName {
+		return "", false
+	}
+	var req terminalProxyPayload
+	if json.Unmarshal(payload, &req) != nil {
+		return "", true
+	}
+	return fmt.Sprintf("session_id_present=%t port=%d", strings.TrimSpace(req.SessionID) != "", req.Port), true
 }

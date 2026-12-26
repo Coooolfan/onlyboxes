@@ -44,10 +44,6 @@ func newLogHandler(w io.Writer, level, format string, addSource bool) slog.Handl
 	return slog.NewJSONHandler(w, options)
 }
 
-func ConfigureLogging(level, format string, addSource bool) {
-	slog.SetDefault(slog.New(newLogHandler(os.Stdout, level, format, addSource)))
-}
-
 func logf(level slog.Level, format string, args ...any) {
 	logger := slog.Default()
 	if !logger.Enabled(context.Background(), level) {
@@ -65,7 +61,7 @@ func Fatalf(format string, args ...any) { logf(slog.LevelError, format, args...)
 
 // RunMain configures logging, listens for SIGINT/SIGTERM, and executes run.
 func RunMain(cfg BaseConfig, run func(context.Context) error) {
-	ConfigureLogging(cfg.LogLevel, cfg.LogFormat, cfg.LogAddSource)
+	slog.SetDefault(slog.New(newLogHandler(os.Stdout, cfg.LogLevel, cfg.LogFormat, cfg.LogAddSource)))
 	if cfg.ConfigFile != "" {
 		Infof("config file loaded: %s", cfg.ConfigFile)
 	}

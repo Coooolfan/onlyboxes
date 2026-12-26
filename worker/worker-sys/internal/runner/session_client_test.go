@@ -58,7 +58,7 @@ func TestHandleCommandDispatchBusyReturnsSessionBusyWithoutExecution(t *testing.
 		if result == nil || result.GetCommandId() != "cmd-busy" || result.GetError() == nil {
 			t.Fatalf("unexpected busy result: %#v", result)
 		}
-		if result.GetError().GetCode() != sessionBusyErrorCode || result.GetError().GetMessage() != sessionBusyErrorMessage {
+		if result.GetError().GetCode() != workerbase.CodeSessionBusy || result.GetError().GetMessage() != sessionBusyErrorMessage {
 			t.Fatalf("unexpected busy error: %#v", result.GetError())
 		}
 	case <-time.After(2 * time.Second):

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b"
 )
 
@@ -22,13 +23,6 @@ type recordingE2BBackend struct {
 	mu          sync.Mutex
 	createCalls int
 	killIDs     []string
-}
-
-func (b *recordingE2BBackend) Create(ctx context.Context, template string, timeoutSec int) (*e2b.Sandbox, error) {
-	b.mu.Lock()
-	b.createCalls++
-	b.mu.Unlock()
-	return b.e2bBackend.Create(ctx, template, timeoutSec)
 }
 
 func (b *recordingE2BBackend) CreateWithMetadata(
@@ -79,7 +73,7 @@ func TestIntegrationTerminalSessionCapacityLifecycle(t *testing.T) {
 	})
 	defer manager.Close()
 
-	first, err := manager.Execute(context.Background(), terminalExecRequest{
+	first, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "printf first-live",
 		SessionID:       "capacity-live-first",
 		CreateIfMissing: true,
@@ -91,19 +85,19 @@ func TestIntegrationTerminalSessionCapacityLifecycle(t *testing.T) {
 		t.Fatalf("unexpected first session state: result=%#v active=%d creates=%d", first, manager.ActiveSessionCount(), backend.createCount())
 	}
 
-	_, err = manager.Execute(context.Background(), terminalExecRequest{
+	_, err = manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "printf overflow",
 		SessionID:       "capacity-live-overflow",
 		CreateIfMissing: true,
 	})
-	if terminalErrorCode(err) != terminalExecCodeSessionCapacityExceeded || err.Error() != terminalExecCapacityMessage {
+	if terminalErrorCode(err) != workerbase.CodeSessionCapacityExceeded || err.Error() != terminalExecCapacityMessage {
 		t.Fatalf("expected session capacity error, got %v", err)
 	}
 	if backend.createCount() != 1 {
 		t.Fatalf("capacity rejection reached E2B Create: calls=%d", backend.createCount())
 	}
 
-	reused, err := manager.Execute(context.Background(), terminalExecRequest{
+	reused, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:   "printf reused-live",
 		SessionID: first.SessionID,
 	})
@@ -111,12 +105,12 @@ func TestIntegrationTerminalSessionCapacityLifecycle(t *testing.T) {
 		t.Fatalf("existing session failed while full: result=%#v err=%v", reused, err)
 	}
 
-	manager.releaseAndDestroySession(first.SessionID)
+	manager.pool.ReleaseAndDestroy(first.SessionID)
 	if manager.ActiveSessionCount() != 0 || backend.killCount() != 1 {
 		t.Fatalf("first cleanup did not release capacity: active=%d kills=%d", manager.ActiveSessionCount(), backend.killCount())
 	}
 
-	replacement, err := manager.Execute(context.Background(), terminalExecRequest{
+	replacement, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "printf replacement-live",
 		SessionID:       "capacity-live-replacement",
 		CreateIfMissing: true,
@@ -138,7 +132,7 @@ func TestIntegrationTerminalSessionConcurrentExecAndResources(t *testing.T) {
 	backend, template := liveTerminalBackend(t)
 	manager := newLiveTerminalManager(backend, template, 2)
 	defer manager.Close()
-	seed, err := manager.Execute(context.Background(), terminalExecRequest{
+	seed, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command: `printf 'resource-live' > /tmp/onlyboxes-resource-live.txt`,
 	})
 	if err != nil {
@@ -155,7 +149,7 @@ func TestIntegrationTerminalSessionConcurrentExecAndResources(t *testing.T) {
 		command := command
 		go func() {
 			<-startGate
-			result, err := manager.Execute(context.Background(), terminalExecRequest{
+			result, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 				Command:   command,
 				SessionID: seed.SessionID,
 			})
@@ -164,10 +158,10 @@ func TestIntegrationTerminalSessionConcurrentExecAndResources(t *testing.T) {
 	}
 	close(startGate)
 	waitForSessionInflight(t, manager, seed.SessionID, 2, 3*time.Second)
-	if _, err := manager.Execute(context.Background(), terminalExecRequest{
+	if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:   "printf overflow",
 		SessionID: seed.SessionID,
-	}); terminalErrorCode(err) != terminalExecCodeSessionBusy {
+	}); terminalErrorCode(err) != workerbase.CodeSessionBusy {
 		t.Fatalf("expected third concurrent terminalExec to return session_busy, got %v", err)
 	}
 	outputs := map[string]bool{}
@@ -188,10 +182,10 @@ func TestIntegrationTerminalSessionConcurrentExecAndResources(t *testing.T) {
 		t.Fatalf("commands appear serial, elapsed=%s", elapsed)
 	}
 
-	validate, err := manager.ResolveResource(context.Background(), terminalResourceRequest{
+	validate, err := manager.ResolveResource(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: seed.SessionID,
 		FilePath:  "/tmp/onlyboxes-resource-live.txt",
-		Action:    terminalResourceActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -199,10 +193,10 @@ func TestIntegrationTerminalSessionConcurrentExecAndResources(t *testing.T) {
 	if validate.SizeBytes != int64(len("resource-live")) {
 		t.Fatalf("unexpected validate result: %#v", validate)
 	}
-	read, err := manager.ResolveResource(context.Background(), terminalResourceRequest{
+	read, err := manager.ResolveResource(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: seed.SessionID,
 		FilePath:  "/tmp/onlyboxes-resource-live.txt",
-		Action:    terminalResourceActionRead,
+		Action:    workerbase.ActionRead,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -220,10 +214,10 @@ func TestIntegrationTerminalSessionConcurrentExecAndResources(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer uploadServer.Close()
-	if _, err := manager.ResolveResource(context.Background(), terminalResourceRequest{
+	if _, err := manager.ResolveResource(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: seed.SessionID,
 		FilePath:  "/tmp/onlyboxes-resource-live.txt",
-		Action:    terminalResourceActionExport,
+		Action:    workerbase.ActionExport,
 		SignedURL: uploadServer.URL,
 		Headers:   map[string]string{"X-Onlyboxes-Test": "export"},
 	}); err != nil {
@@ -235,17 +229,17 @@ func TestIntegrationTerminalSessionConcurrentExecAndResources(t *testing.T) {
 
 	execDone := make(chan outcome, 1)
 	go func() {
-		result, err := manager.Execute(context.Background(), terminalExecRequest{
+		result, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:   `sleep 4; printf 'mixed-exec-ok'`,
 			SessionID: seed.SessionID,
 		})
 		execDone <- outcome{result: result, err: err}
 	}()
 	waitForSessionInflight(t, manager, seed.SessionID, 1, 3*time.Second)
-	mixedRead, err := manager.ResolveResource(context.Background(), terminalResourceRequest{
+	mixedRead, err := manager.ResolveResource(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: seed.SessionID,
 		FilePath:  "/tmp/onlyboxes-resource-live.txt",
-		Action:    terminalResourceActionRead,
+		Action:    workerbase.ActionRead,
 	})
 	if err != nil || string(mixedRead.Blob) != "resource-live" {
 		t.Fatalf("mixed terminalResource failed: result=%#v err=%v", mixedRead, err)
@@ -270,13 +264,13 @@ func TestIntegrationTimedOutCommandDoesNotKillSibling(t *testing.T) {
 	backend, template := liveTerminalBackend(t)
 	manager := newLiveTerminalManager(backend, template, 2)
 	defer manager.Close()
-	seed, err := manager.Execute(context.Background(), terminalExecRequest{Command: "printf seed"})
+	seed, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{Command: "printf seed"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	siblingDone := make(chan outcome, 1)
 	go func() {
-		result, err := manager.Execute(context.Background(), terminalExecRequest{
+		result, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:   `sleep 2; printf 'sibling-live-ok'`,
 			SessionID: seed.SessionID,
 		})
@@ -285,20 +279,20 @@ func TestIntegrationTimedOutCommandDoesNotKillSibling(t *testing.T) {
 	waitForSessionInflight(t, manager, seed.SessionID, 1, 3*time.Second)
 	timeoutCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	_, err = manager.Execute(timeoutCtx, terminalExecRequest{
+	_, err = manager.Execute(timeoutCtx, workerbase.TerminalExecPayload{
 		Command:   `sleep 5; printf should-not-complete`,
 		SessionID: seed.SessionID,
 	})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected deadline exceeded, got %v", err)
 	}
-	manager.mu.Lock()
-	sessionAfterTimeout := manager.sessions[seed.SessionID]
-	if sessionAfterTimeout == nil || !sessionAfterTimeout.destroying || sessionAfterTimeout.inflight != 1 {
-		manager.mu.Unlock()
+	manager.pool.Lock()
+	sessionAfterTimeout, _ := manager.pool.GetLocked(seed.SessionID)
+	if sessionAfterTimeout == nil || !sessionAfterTimeout.Destroying || sessionAfterTimeout.Inflight != 1 {
+		manager.pool.Unlock()
 		t.Fatalf("unexpected session state after timeout: %#v", sessionAfterTimeout)
 	}
-	manager.mu.Unlock()
+	manager.pool.Unlock()
 	if backend.killCount() != 0 {
 		t.Fatal("sandbox was killed before sibling drained")
 	}
@@ -306,17 +300,17 @@ func TestIntegrationTimedOutCommandDoesNotKillSibling(t *testing.T) {
 	if sibling.err != nil || sibling.result.Stdout != "sibling-live-ok" {
 		t.Fatalf("sibling was disrupted: %#v err=%v", sibling.result, sibling.err)
 	}
-	manager.mu.Lock()
-	_, sessionStillPresent := manager.sessions[seed.SessionID]
-	manager.mu.Unlock()
+	manager.pool.Lock()
+	_, sessionStillPresent := manager.pool.GetLocked(seed.SessionID)
+	manager.pool.Unlock()
 	if sessionStillPresent {
 		t.Fatal("destroying session remained registered after sibling drained")
 	}
 	waitForCondition(t, 5*time.Second, func() bool { return backend.killCount() == 1 }, "sandbox was not killed after sibling drained")
-	if _, err := manager.Execute(context.Background(), terminalExecRequest{
+	if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:   "printf after",
 		SessionID: seed.SessionID,
-	}); terminalErrorCode(err) != terminalExecCodeSessionNotFound {
+	}); terminalErrorCode(err) != workerbase.CodeSessionNotFound {
 		t.Fatalf("timed-out session still accepted commands: %v", err)
 	}
 }
@@ -334,17 +328,17 @@ func TestIntegrationJanitorExpiresTerminalSession(t *testing.T) {
 		JanitorInterval:    100 * time.Millisecond,
 	})
 	defer manager.Close()
-	session, err := manager.Execute(context.Background(), terminalExecRequest{Command: "printf expiring"})
+	session, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{Command: "printf expiring"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitForCondition(t, 5*time.Second, func() bool {
 		return manager.ActiveSessionCount() == 0 && backend.killCount() == 1
 	}, "janitor did not expire and clean up the live E2B sandbox")
-	if _, err := manager.Execute(context.Background(), terminalExecRequest{
+	if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:   "printf after",
 		SessionID: session.SessionID,
-	}); terminalErrorCode(err) != terminalExecCodeSessionNotFound {
+	}); terminalErrorCode(err) != workerbase.CodeSessionNotFound {
 		t.Fatalf("expired session still accepted commands: %v", err)
 	}
 }
@@ -366,7 +360,7 @@ func TestIntegrationTerminalSessionRecoversAcrossManagerRestart(t *testing.T) {
 	defer cancel()
 	sessionID := fmt.Sprintf("integration:e2b-manager-recovery-%d", time.Now().UnixNano())
 	leaseTTL := 90
-	created, err := manager.Execute(ctx, terminalExecRequest{
+	created, err := manager.Execute(ctx, workerbase.TerminalExecPayload{
 		Command:         "printf manager-recovery-ok > /tmp/onlyboxes-manager-recovery.txt",
 		SessionID:       sessionID,
 		CreateIfMissing: true,
@@ -380,9 +374,10 @@ func TestIntegrationTerminalSessionRecoversAcrossManagerRestart(t *testing.T) {
 		manager.Close()
 		t.Fatalf("unexpected created session: %#v", created)
 	}
-	manager.mu.Lock()
-	sandboxID := manager.sessions[sessionID].sandbox.ID
-	manager.mu.Unlock()
+	manager.pool.Lock()
+	createdSession, _ := manager.pool.GetLocked(sessionID)
+	sandboxID := createdSession.sandbox.ID
+	manager.pool.Unlock()
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
@@ -415,16 +410,16 @@ func TestIntegrationTerminalSessionRecoversAcrossManagerRestart(t *testing.T) {
 	if recoveredManager.ActiveSessionCount() != 1 {
 		t.Fatalf("recovery did not restore capacity reservation: active=%d", recoveredManager.ActiveSessionCount())
 	}
-	recoveredManager.mu.Lock()
-	recovered := recoveredManager.sessions[sessionID]
+	recoveredManager.pool.Lock()
+	recovered, _ := recoveredManager.pool.GetLocked(sessionID)
 	if recovered == nil {
-		recoveredManager.mu.Unlock()
+		recoveredManager.pool.Unlock()
 		t.Fatal("recovered session is not registered")
 	}
 	gotLeaseExpiresUnixMS := recovered.confirmedLeaseExpiresAt.UnixMilli()
 	gotSandboxID := recovered.sandbox.ID
-	gotInflight := recovered.inflight
-	recoveredManager.mu.Unlock()
+	gotInflight := recovered.Inflight
+	recoveredManager.pool.Unlock()
 	if gotLeaseExpiresUnixMS != created.LeaseExpiresUnixMS {
 		t.Fatalf("recovery changed lease: got=%d want=%d", gotLeaseExpiresUnixMS, created.LeaseExpiresUnixMS)
 	}
@@ -432,7 +427,7 @@ func TestIntegrationTerminalSessionRecoversAcrossManagerRestart(t *testing.T) {
 		t.Fatalf("unexpected recovered state: sandbox=%q inflight=%d", gotSandboxID, gotInflight)
 	}
 
-	reused, err := recoveredManager.Execute(ctx, terminalExecRequest{
+	reused, err := recoveredManager.Execute(ctx, workerbase.TerminalExecPayload{
 		Command:   "cat /tmp/onlyboxes-manager-recovery.txt",
 		SessionID: sessionID,
 	})
@@ -486,9 +481,9 @@ func newLiveTerminalManager(backend e2bBackend, template string, maxInflight int
 func waitForSessionInflight(t *testing.T, manager *terminalSessionManager, sessionID string, want int, timeout time.Duration) {
 	t.Helper()
 	waitForCondition(t, timeout, func() bool {
-		manager.mu.Lock()
-		defer manager.mu.Unlock()
-		session := manager.sessions[sessionID]
-		return session != nil && session.inflight == want
+		manager.pool.Lock()
+		defer manager.pool.Unlock()
+		session, _ := manager.pool.GetLocked(sessionID)
+		return session != nil && session.Inflight == want
 	}, "session did not reach expected inflight count")
 }

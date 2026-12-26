@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 // stubDockerConcurrency installs a runDockerCommand stub and restores the
@@ -53,7 +55,7 @@ func TestTerminalSessionConcurrentExecWithinLimit(t *testing.T) {
 	})
 	defer manager.Close()
 
-	seed, err := manager.Execute(context.Background(), terminalExecRequest{Command: "seed"})
+	seed, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{Command: "seed"})
 	if err != nil {
 		t.Fatalf("seed execute failed: %v", err)
 	}
@@ -61,7 +63,7 @@ func TestTerminalSessionConcurrentExecWithinLimit(t *testing.T) {
 	results := make(chan error, 2)
 	for i := 0; i < 2; i++ {
 		go func() {
-			_, execErr := manager.Execute(context.Background(), terminalExecRequest{
+			_, execErr := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 				Command:   "block-command",
 				SessionID: seed.SessionID,
 			})
@@ -79,12 +81,12 @@ func TestTerminalSessionConcurrentExecWithinLimit(t *testing.T) {
 	}
 
 	// A third command exceeds the per-session limit.
-	_, err = manager.Execute(context.Background(), terminalExecRequest{
+	_, err = manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:   "overflow",
 		SessionID: seed.SessionID,
 	})
-	var terminalErr *terminalExecError
-	if !errors.As(err, &terminalErr) || terminalErr.Code() != terminalExecCodeSessionBusy {
+	var terminalErr *workerbase.CodedError
+	if !errors.As(err, &terminalErr) || terminalErr.Code() != workerbase.CodeSessionBusy {
 		t.Fatalf("expected session_busy beyond limit, got %v", err)
 	}
 
@@ -129,13 +131,13 @@ func TestTerminalSessionDefaultLimitStaysSerial(t *testing.T) {
 	})
 	defer manager.Close()
 
-	seed, err := manager.Execute(context.Background(), terminalExecRequest{Command: "seed"})
+	seed, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{Command: "seed"})
 	if err != nil {
 		t.Fatalf("seed execute failed: %v", err)
 	}
 
 	go func() {
-		_, _ = manager.Execute(context.Background(), terminalExecRequest{
+		_, _ = manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:   "block-command",
 			SessionID: seed.SessionID,
 		})
@@ -147,12 +149,12 @@ func TestTerminalSessionDefaultLimitStaysSerial(t *testing.T) {
 		t.Fatalf("timed out waiting for blocking command")
 	}
 
-	_, err = manager.Execute(context.Background(), terminalExecRequest{
+	_, err = manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:   "second",
 		SessionID: seed.SessionID,
 	})
-	var terminalErr *terminalExecError
-	if !errors.As(err, &terminalErr) || terminalErr.Code() != terminalExecCodeSessionBusy {
+	var terminalErr *workerbase.CodedError
+	if !errors.As(err, &terminalErr) || terminalErr.Code() != workerbase.CodeSessionBusy {
 		t.Fatalf("expected session_busy at default limit, got %v", err)
 	}
 	close(release)
@@ -197,7 +199,7 @@ func TestTerminalSessionReadinessGateBlocksUntilContainerExists(t *testing.T) {
 
 	creatorDone := make(chan error, 1)
 	go func() {
-		_, err := manager.Execute(context.Background(), terminalExecRequest{
+		_, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:         "creator",
 			SessionID:       "sess-gate",
 			CreateIfMissing: true,
@@ -214,7 +216,7 @@ func TestTerminalSessionReadinessGateBlocksUntilContainerExists(t *testing.T) {
 
 	waiterDone := make(chan error, 1)
 	go func() {
-		_, err := manager.Execute(context.Background(), terminalExecRequest{
+		_, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:         "waiter",
 			SessionID:       "sess-gate",
 			CreateIfMissing: true,
@@ -280,7 +282,7 @@ func TestTerminalSessionCreateFailureReachesAllWaiters(t *testing.T) {
 
 	errCh := make(chan error, 2)
 	go func() {
-		_, err := manager.Execute(context.Background(), terminalExecRequest{
+		_, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:         "creator",
 			SessionID:       "sess-fail",
 			CreateIfMissing: true,
@@ -289,13 +291,14 @@ func TestTerminalSessionCreateFailureReachesAllWaiters(t *testing.T) {
 	}()
 
 	waitFor(t, func() bool {
-		manager.mu.Lock()
-		defer manager.mu.Unlock()
-		return manager.sessions["sess-fail"] != nil
+		manager.pool.Lock()
+		defer manager.pool.Unlock()
+		s, _ := manager.pool.GetLocked("sess-fail")
+		return s != nil
 	}, "session was never registered")
 
 	go func() {
-		_, err := manager.Execute(context.Background(), terminalExecRequest{
+		_, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:         "waiter",
 			SessionID:       "sess-fail",
 			CreateIfMissing: true,
@@ -318,9 +321,9 @@ func TestTerminalSessionCreateFailureReachesAllWaiters(t *testing.T) {
 	}
 
 	waitFor(t, func() bool {
-		manager.mu.Lock()
-		defer manager.mu.Unlock()
-		return len(manager.sessions) == 0
+		manager.pool.Lock()
+		defer manager.pool.Unlock()
+		return manager.pool.LenLocked() == 0
 	}, "failed session was not cleaned up")
 }
 
@@ -369,15 +372,15 @@ func TestTerminalSessionDeferredDestroyKeepsSiblingAlive(t *testing.T) {
 	})
 	defer manager.Close()
 
-	seed, err := manager.Execute(context.Background(), terminalExecRequest{Command: "seed"})
+	seed, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{Command: "seed"})
 	if err != nil {
 		t.Fatalf("seed execute failed: %v", err)
 	}
 
-	siblingResult := make(chan terminalExecRunResult, 1)
+	siblingResult := make(chan workerbase.TerminalExecResult, 1)
 	siblingErr := make(chan error, 1)
 	go func() {
-		result, execErr := manager.Execute(context.Background(), terminalExecRequest{
+		result, execErr := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:   "sibling",
 			SessionID: seed.SessionID,
 		})
@@ -397,7 +400,7 @@ func TestTerminalSessionDeferredDestroyKeepsSiblingAlive(t *testing.T) {
 	// This command times out and asks for the session to be destroyed.
 	doomedCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	_, err = manager.Execute(doomedCtx, terminalExecRequest{
+	_, err = manager.Execute(doomedCtx, workerbase.TerminalExecPayload{
 		Command:   "doomed",
 		SessionID: seed.SessionID,
 	})
@@ -435,9 +438,9 @@ func TestTerminalSessionDeferredDestroyKeepsSiblingAlive(t *testing.T) {
 		return removeCalls > 0
 	}, "container was never removed after inflight drained")
 
-	manager.mu.Lock()
-	_, stillPresent := manager.sessions[seed.SessionID]
-	manager.mu.Unlock()
+	manager.pool.Lock()
+	_, stillPresent := manager.pool.GetLocked(seed.SessionID)
+	manager.pool.Unlock()
 	if stillPresent {
 		t.Fatalf("destroyed session should have been dropped")
 	}
@@ -462,17 +465,17 @@ func TestCleanupExpiredSessionsReclaimsInflightAndCancelsProxy(t *testing.T) {
 	expired := time.Now().Add(-time.Minute)
 	busy := readyTerminalSession("busy-session", "container-busy", expired, 1)
 	idle := readyTerminalSession("idle-session", "container-idle", expired, 0)
-	manager.mu.Lock()
-	manager.sessions[busy.sessionID] = busy
-	manager.sessions[idle.sessionID] = idle
-	manager.mu.Unlock()
+	manager.pool.Lock()
+	manager.pool.PutLocked(busy.sessionID, busy)
+	manager.pool.PutLocked(idle.sessionID, idle)
+	manager.pool.Unlock()
 
 	manager.cleanupExpiredSessions()
 
-	manager.mu.Lock()
-	_, busyPresent := manager.sessions[busy.sessionID]
-	_, idlePresent := manager.sessions[idle.sessionID]
-	manager.mu.Unlock()
+	manager.pool.Lock()
+	_, busyPresent := manager.pool.GetLocked(busy.sessionID)
+	_, idlePresent := manager.pool.GetLocked(idle.sessionID)
+	manager.pool.Unlock()
 	if busyPresent || idlePresent {
 		t.Fatalf("expired sessions must be reclaimed regardless of inflight count")
 	}
@@ -530,13 +533,13 @@ func TestTerminalExecAndResourceRunConcurrently(t *testing.T) {
 	})
 	defer manager.Close()
 
-	seed, err := manager.Execute(context.Background(), terminalExecRequest{Command: "seed"})
+	seed, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{Command: "seed"})
 	if err != nil {
 		t.Fatalf("seed execute failed: %v", err)
 	}
 
 	go func() {
-		_, _ = manager.Execute(context.Background(), terminalExecRequest{
+		_, _ = manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:   "block-command",
 			SessionID: seed.SessionID,
 		})
@@ -549,10 +552,10 @@ func TestTerminalExecAndResourceRunConcurrently(t *testing.T) {
 	}
 
 	// terminalResource must not be blocked by the in-flight terminalExec.
-	result, err := manager.ResolveResource(context.Background(), terminalResourceRequest{
+	result, err := manager.ResolveResource(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: seed.SessionID,
 		FilePath:  "/tmp/hello.txt",
-		Action:    terminalResourceActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
 	if err != nil {
 		t.Fatalf("concurrent terminalResource failed: %v", err)
@@ -602,13 +605,13 @@ func TestResolveResourceRejectsBeyondSessionLimit(t *testing.T) {
 	})
 	defer manager.Close()
 
-	seed, err := manager.Execute(context.Background(), terminalExecRequest{Command: "seed"})
+	seed, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{Command: "seed"})
 	if err != nil {
 		t.Fatalf("seed execute failed: %v", err)
 	}
 
 	go func() {
-		_, _ = manager.Execute(context.Background(), terminalExecRequest{
+		_, _ = manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:   "block-command",
 			SessionID: seed.SessionID,
 		})
@@ -620,13 +623,13 @@ func TestResolveResourceRejectsBeyondSessionLimit(t *testing.T) {
 		t.Fatalf("terminalExec command never started")
 	}
 
-	_, err = manager.ResolveResource(context.Background(), terminalResourceRequest{
+	_, err = manager.ResolveResource(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: seed.SessionID,
 		FilePath:  "/tmp/hello.txt",
-		Action:    terminalResourceActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
-	var terminalErr *terminalExecError
-	if !errors.As(err, &terminalErr) || terminalErr.Code() != terminalExecCodeSessionBusy {
+	var terminalErr *workerbase.CodedError
+	if !errors.As(err, &terminalErr) || terminalErr.Code() != workerbase.CodeSessionBusy {
 		t.Fatalf("expected session_busy at default limit, got %v", err)
 	}
 	close(execRelease)

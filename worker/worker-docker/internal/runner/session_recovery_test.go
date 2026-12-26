@@ -8,6 +8,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 func TestTerminalRecoveryResourceNameUsesFullHashWithoutSessionID(t *testing.T) {
@@ -27,7 +28,7 @@ func TestTerminalRecoveryRestoresContainerAndExactLease(t *testing.T) {
 
 	sessionID := "owner-a:session-a"
 	name := terminalSessionResourceName(sessionID)
-	hash := terminalSessionIDHash(sessionID)
+	hash := workerbase.SessionIDHash(sessionID)
 	runDockerCommand = func(_ context.Context, args ...string) dockerCommandResult {
 		joined := strings.Join(args, " ")
 		switch {
@@ -55,10 +56,10 @@ func TestTerminalRecoveryRestoresContainerAndExactLease(t *testing.T) {
 	if manager.ActiveSessionCount() != 1 {
 		t.Fatalf("active session count=%d, want 1", manager.ActiveSessionCount())
 	}
-	manager.mu.Lock()
-	recovered := manager.sessions[sessionID]
-	manager.mu.Unlock()
-	if recovered == nil || !recovered.leaseExpiresAt.Equal(lease) || recovered.inflight != 0 {
+	manager.pool.Lock()
+	recovered, _ := manager.pool.GetLocked(sessionID)
+	manager.pool.Unlock()
+	if recovered == nil || !recovered.leaseExpiresAt.Equal(lease) || recovered.Inflight != 0 {
 		t.Fatalf("unexpected recovered session: %#v", recovered)
 	}
 }
@@ -69,7 +70,7 @@ func TestTerminalRecoveryRestoresProxyRuntimeState(t *testing.T) {
 
 	sessionID := "owner-a:session-proxy"
 	name := terminalSessionResourceName(sessionID)
-	hash := terminalSessionIDHash(sessionID)
+	hash := workerbase.SessionIDHash(sessionID)
 	const containerIP = "172.20.0.8"
 	runDockerCommand = func(_ context.Context, args ...string) dockerCommandResult {
 		joined := strings.Join(args, " ")
@@ -108,11 +109,11 @@ func TestTerminalRecoveryRestoresProxyRuntimeState(t *testing.T) {
 	if target.IP != containerIP || target.SessionContext == nil {
 		t.Fatalf("unexpected recovered proxy target: %#v", target)
 	}
-	manager.mu.Lock()
-	recovered := manager.sessions[sessionID]
+	manager.pool.Lock()
+	recovered, _ := manager.pool.GetLocked(sessionID)
 	hasLeaseTimer := recovered != nil && recovered.leaseTimer != nil
 	hasProxyCancel := recovered != nil && recovered.proxyCancel != nil
-	manager.mu.Unlock()
+	manager.pool.Unlock()
 	if !hasLeaseTimer || !hasProxyCancel {
 		t.Fatalf("recovered runtime state incomplete: lease_timer=%v proxy_cancel=%v", hasLeaseTimer, hasProxyCancel)
 	}
@@ -124,7 +125,7 @@ func TestTerminalRecoveryRejectsAndRemovesDuplicateContainers(t *testing.T) {
 
 	sessionID := "owner-a:session-duplicate"
 	name := terminalSessionResourceName(sessionID)
-	hash := terminalSessionIDHash(sessionID)
+	hash := workerbase.SessionIDHash(sessionID)
 	removed := map[string]bool{}
 	runDockerCommand = func(_ context.Context, args ...string) dockerCommandResult {
 		joined := strings.Join(args, " ")
@@ -199,7 +200,7 @@ func TestTerminalRecoveryIsIdempotentAndCleansOnlyOwnedOrphans(t *testing.T) {
 	sessionID := "owner-a:session-idempotent"
 	name := terminalSessionResourceName(sessionID)
 	orphan := terminalExecContainerPrefix + "orphan"
-	hash := terminalSessionIDHash(sessionID)
+	hash := workerbase.SessionIDHash(sessionID)
 	inspectCalls := 0
 	removed := map[string]bool{}
 	runDockerCommand = func(_ context.Context, args ...string) dockerCommandResult {
@@ -293,7 +294,7 @@ func TestTerminalRecoveryRetriesDockerChecksTwiceBeforeRecovering(t *testing.T) 
 
 	sessionID := "owner-a:session-retry-success"
 	name := terminalSessionResourceName(sessionID)
-	hash := terminalSessionIDHash(sessionID)
+	hash := workerbase.SessionIDHash(sessionID)
 	inspectCalls := 0
 	runDockerCommand = func(_ context.Context, args ...string) dockerCommandResult {
 		joined := strings.Join(args, " ")
@@ -366,7 +367,7 @@ func TestConcurrentTerminalRecoveryUsesOneReservation(t *testing.T) {
 	t.Cleanup(func() { runDockerCommand = original })
 	sessionID := "owner-a:session-concurrent"
 	name := terminalSessionResourceName(sessionID)
-	hash := terminalSessionIDHash(sessionID)
+	hash := workerbase.SessionIDHash(sessionID)
 	runDockerCommand = func(_ context.Context, args ...string) dockerCommandResult {
 		joined := strings.Join(args, " ")
 		switch {

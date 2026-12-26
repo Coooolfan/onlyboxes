@@ -227,3 +227,34 @@ func TestLoggingAddSourceReportsCallerFileNotLoggingGo(t *testing.T) {
 		t.Fatalf("expected warn caller workerbase_test.go:%d, got %s:%d", warnLine, record.Source.File, record.Source.Line)
 	}
 }
+
+func TestValidateTerminalMaxActiveSessionsAndBuildHello(t *testing.T) {
+	if err := ValidateTerminalMaxActiveSessions(int(MaxProtocolInt32)); err != nil {
+		t.Fatalf("expected max protocol value to be valid: %v", err)
+	}
+	if err := ValidateTerminalMaxActiveSessions(int(MaxProtocolInt32 + 1)); err == nil {
+		t.Fatal("expected protocol overflow to be rejected")
+	}
+
+	unlimited := 0
+	hello, err := BuildHello(BaseConfig{WorkerID: "w1", WorkerSecret: "sec", ExecutorKind: "docker"}, HelloOptions{
+		DefaultNodeNamePrefix: "worker-docker",
+		MaxActiveSessions:     &unlimited,
+	})
+	if err != nil {
+		t.Fatalf("BuildHello unlimited failed: %v", err)
+	}
+	if cap := hello.GetTerminalSessionCapacity(); cap == nil || cap.GetMaxActiveSessions() != 0 {
+		t.Fatalf("expected explicit unlimited capacity, got %#v", cap)
+	}
+	if hello.GetVersion() != Version {
+		t.Fatalf("expected default version %q, got %q", Version, hello.GetVersion())
+	}
+
+	if _, err := BuildHello(BaseConfig{WorkerID: "w1"}, HelloOptions{
+		MaxActiveSessions:  &unlimited,
+		ActiveSessionCount: -1,
+	}); err == nil {
+		t.Fatal("expected negative active session count to be rejected")
+	}
+}

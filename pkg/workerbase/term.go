@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -172,5 +174,125 @@ func MissingRecoveryResults(candidates []*registryv1.TerminalSessionRecoveryCand
 			Status:    registryv1.TerminalSessionRecoveryResult_MISSING,
 		})
 	}
+	return results
+}
+
+type ValidatedResourceRequest struct {
+	SessionID string
+	FilePath  string
+	Action    string
+	SignedURL string
+}
+
+func ValidateTerminalResourcePayload(req TerminalResourcePayload) (ValidatedResourceRequest, error) {
+	sessionID := strings.TrimSpace(req.SessionID)
+	filePath := strings.TrimSpace(req.FilePath)
+	if sessionID == "" || filePath == "" {
+		return ValidatedResourceRequest{}, NewCodedError(CodeInvalidPayload, "session_id and file_path are required")
+	}
+	action := NormalizeResourceAction(req.Action)
+	if action == "" {
+		return ValidatedResourceRequest{}, NewCodedError(CodeInvalidPayload, "action must be validate, read, or export")
+	}
+	signedURL := strings.TrimSpace(req.SignedURL)
+	if action == ActionExport && signedURL == "" {
+		return ValidatedResourceRequest{}, NewCodedError(CodeInvalidPayload, "signed_url is required for export")
+	}
+	return ValidatedResourceRequest{
+		SessionID: sessionID,
+		FilePath:  filePath,
+		Action:    action,
+		SignedURL: signedURL,
+	}, nil
+}
+
+type ResourceProbe struct {
+	Error    string `json:"error,omitempty"`
+	Message  string `json:"message,omitempty"`
+	MIMEType string `json:"mime_type,omitempty"`
+	Size     int64  `json:"size_bytes"`
+	Blob     string `json:"blob,omitempty"`
+}
+
+func DecodeResourceProbe(stdout string) (ResourceProbe, error) {
+	trimmed := strings.TrimSpace(stdout)
+	if trimmed == "" {
+		return ResourceProbe{}, errors.New("empty output")
+	}
+	var probe ResourceProbe
+	if err := json.Unmarshal([]byte(trimmed), &probe); err != nil {
+		return ResourceProbe{}, err
+	}
+	if code := strings.TrimSpace(probe.Error); code != "" {
+		return ResourceProbe{}, NewCodedError(code, ResourceErrorMessage(code, probe.Message))
+	}
+	if strings.TrimSpace(probe.MIMEType) == "" {
+		probe.MIMEType = "application/octet-stream"
+	}
+	return probe, nil
+}
+
+type TerminalRecoveryHooks struct {
+	ExecutorKind   string
+	RecoverOne     func(ctx context.Context, sessionID string, leaseExpiresAt time.Time) (registryv1.TerminalSessionRecoveryResult_Status, int)
+	OnExpired      func(sessionID string)
+	CleanupOrphans func(ctx context.Context, recoveredSessionIDs map[string]struct{}) (discovered, cleaned int)
+}
+
+func RunTerminalRecovery(
+	ctx context.Context,
+	candidates []*registryv1.TerminalSessionRecoveryCandidate,
+	hooks TerminalRecoveryHooks,
+) []*registryv1.TerminalSessionRecoveryResult {
+	startedAt := time.Now()
+	results := make([]*registryv1.TerminalSessionRecoveryResult, 0, len(candidates))
+	recoveredSessionIDs := make(map[string]struct{}, len(candidates))
+	discovered := 0
+	now := time.Now()
+	counts := map[registryv1.TerminalSessionRecoveryResult_Status]int{}
+
+	for _, candidate := range candidates {
+		if candidate == nil {
+			continue
+		}
+		sessionID := strings.TrimSpace(candidate.GetSessionId())
+		leaseExpiresAt := time.UnixMilli(candidate.GetLeaseExpiresUnixMs())
+		status := registryv1.TerminalSessionRecoveryResult_INVALID
+		if sessionID != "" && candidate.GetLeaseExpiresUnixMs() > 0 && leaseExpiresAt.After(now) {
+			var found int
+			status, found = hooks.RecoverOne(ctx, sessionID, leaseExpiresAt)
+			discovered += found
+		} else if sessionID != "" && hooks.OnExpired != nil {
+			hooks.OnExpired(sessionID)
+		}
+		if status == registryv1.TerminalSessionRecoveryResult_RECOVERED {
+			recoveredSessionIDs[sessionID] = struct{}{}
+		}
+		counts[status]++
+		results = append(results, &registryv1.TerminalSessionRecoveryResult{
+			SessionId: sessionID,
+			Status:    status,
+		})
+	}
+
+	orphanCleaned := 0
+	if hooks.CleanupOrphans != nil {
+		orphanDiscovered, cleaned := hooks.CleanupOrphans(ctx, recoveredSessionIDs)
+		discovered += orphanDiscovered
+		orphanCleaned = cleaned
+	}
+
+	Infof(
+		"terminal recovery completed: executor_kind=%s discovered=%d candidate=%d recovered=%d missing=%d invalid=%d orphan_cleaned=%d duration_ms=%d recovery_failures=%d",
+		hooks.ExecutorKind,
+		discovered,
+		len(results),
+		counts[registryv1.TerminalSessionRecoveryResult_RECOVERED],
+		counts[registryv1.TerminalSessionRecoveryResult_MISSING],
+		counts[registryv1.TerminalSessionRecoveryResult_INVALID],
+		orphanCleaned,
+		time.Since(startedAt).Milliseconds(),
+		counts[registryv1.TerminalSessionRecoveryResult_INVALID],
+	)
 	return results
 }

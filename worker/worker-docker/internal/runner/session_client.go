@@ -15,9 +15,25 @@ import (
 
 var errPersistentVolumeConfig = errors.New("persistent volume configuration")
 
-func newSessionHooks(cfg config.Config) workerbase.SessionHooks {
+type sessionDeps struct {
+	handlers       workerbase.TerminalHandlers
+	activeSessions func() int32
+	recover        func(context.Context, []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult
+}
+
+func newSessionHooks(cfg config.Config, deps sessionDeps) workerbase.SessionHooks {
+	activeSessions := deps.activeSessions
+	if activeSessions == nil {
+		activeSessions = func() int32 { return 0 }
+	}
+	recoverFn := deps.recover
+	if recoverFn == nil {
+		recoverFn = func(_ context.Context, candidates []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult {
+			return workerbase.MissingRecoveryResults(candidates)
+		}
+	}
 	return workerbase.SessionHooks{
-		BuildHello: func() (*registryv1.ConnectHello, error) { return buildHello(cfg) },
+		BuildHello: func() (*registryv1.ConnectHello, error) { return buildHello(cfg, activeSessions()) },
 		OnConnectAck: func(ack *registryv1.ConnectAck) error {
 			if cfg.PersistentVolumeEnabled {
 				settings := ack.GetPersistentVolumeConfig()
@@ -34,39 +50,23 @@ func newSessionHooks(cfg config.Config) workerbase.SessionHooks {
 			}
 			return nil
 		},
-		RecoverTerminalSessions: func(ctx context.Context, candidates []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult {
-			return recoverTerminalSessionsFn(ctx, candidates)
+		RecoverTerminalSessions: recoverFn,
+		ActiveSessionCount:      activeSessions,
+		DispatchSummaryExtra:    volumeDispatchSummary,
+		ExecuteCommand: func(ctx context.Context, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
+			return dispatchCommand(ctx, dispatch, deps.handlers)
 		},
-		ActiveSessionCount: func() int32 { return activeSessionCountFn() },
-		LogDispatch: func(commandID, capability string, payload []byte) {
-			workerbase.Infof(
-				"command dispatch received: command_id=%s capability=%s summary=%s",
-				commandID,
-				capability,
-				commandDispatchSummaryForLog(capability, payload),
-			)
-		},
-		ExecuteCommand: buildCommandResultWithContext,
-		WaitReconnect:  waitReconnect,
-		ApplyJitter:    applyJitter,
-		IsFatalError:   func(err error) bool { return errors.Is(err, errPersistentVolumeConfig) },
+		IsFatalError: func(err error) bool { return errors.Is(err, errPersistentVolumeConfig) },
 	}
 }
 
-func runSession(ctx context.Context, cfg config.Config) error {
-	_, err := workerbase.RunSession(ctx, cfg.BaseConfig, newSessionHooks(cfg))
-	return err
-}
-
-func commandDispatchSummaryForLog(capability string, payload []byte) string {
-	return workerbase.TerminalCommandDispatchSummary(capability, payload, func(capName string, raw []byte) (string, bool) {
-		if capName != volumeproto.CapabilityNormalized {
-			return "", false
-		}
-		var req volumeproto.LifecycleRequest
-		if json.Unmarshal(raw, &req) != nil {
-			return "", true
-		}
-		return fmt.Sprintf("operation=%q", req.Operation), true
-	})
+func volumeDispatchSummary(capability string, payload []byte) (string, bool) {
+	if capability != volumeproto.CapabilityNormalized {
+		return "", false
+	}
+	var req volumeproto.LifecycleRequest
+	if json.Unmarshal(payload, &req) != nil {
+		return "", true
+	}
+	return fmt.Sprintf("operation=%q", req.Operation), true
 }

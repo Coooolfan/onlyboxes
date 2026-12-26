@@ -13,35 +13,16 @@ import (
 )
 
 const (
-	echoCapabilityName             = workerbase.CapEcho
-	pythonExecCapabilityName       = workerbase.CapPythonExec
-	pythonExecCapabilityDeclared   = workerbase.CapPythonExecDeclared
-	defaultPythonExecDockerImage   = "ghcr.io/astral-sh/uv:python3.12-bookworm-slim"
-	defaultPythonExecMemoryLimit   = "256m"
-	defaultPythonExecCPULimit      = "1.0"
-	defaultPythonExecPidsLimit     = 128
-	defaultTerminalExecDockerImage = "coolfan1024/onlyboxes-runtime:default"
-	defaultTerminalExecMemoryLimit = "256m"
-	defaultTerminalExecCPULimit    = "1.0"
-	defaultTerminalExecPidsLimit   = 128
-	pythonExecContainerPrefix      = "onlyboxes-pythonexec-"
-	pythonExecManagedLabel         = "onlyboxes.managed=true"
-	pythonExecCapabilityLabel      = "onlyboxes.capability=pythonExec"
-	pythonExecRuntimeLabel         = "onlyboxes.runtime=worker-docker"
-	pythonExecCleanupTimeout       = 3 * time.Second
-	pythonExecInspectTimeout       = 2 * time.Second
-	defaultMaxInflight             = 4
+	pythonExecContainerPrefix = "onlyboxes-pythonexec-"
+	pythonExecManagedLabel    = "onlyboxes.managed=true"
+	pythonExecCapabilityLabel = "onlyboxes.capability=pythonExec"
+	pythonExecRuntimeLabel    = "onlyboxes.runtime=worker-docker"
+	pythonExecCleanupTimeout  = 3 * time.Second
+	pythonExecInspectTimeout  = 2 * time.Second
 )
 
-var waitReconnect = workerbase.WaitReconnectDelay
-var applyJitter = workerbase.JitterDuration
-var runPythonExec = newPythonExecRunner("", "", "", 0, "").Execute
-var runTerminalExec = runTerminalExecUnavailable
-var runTerminalLeaseRenew = runTerminalLeaseRenewUnavailable
-var runTerminalResource = runTerminalResourceUnavailable
 var runDockerCommand = runDockerCommandCLI
 var pythonExecContainerNameFn = newPythonExecContainerName
-var activeSessionCountFn = func() int32 { return 0 }
 
 func Run(ctx context.Context, cfg config.Config) error {
 	if err := workerbase.ValidateWorkerIdentity(cfg.BaseConfig); err != nil {
@@ -81,6 +62,11 @@ func Run(ctx context.Context, cfg config.Config) error {
 		MaxActiveSessions:  cfg.TerminalMaxActiveSessions,
 		PreserveOnClose:    true,
 	})
+	defer func() {
+		clearVolumeConfig()
+		terminalManager.Close()
+	}()
+
 	pythonRunner := newPythonExecRunner(
 		cfg.PythonExecDockerImage,
 		cfg.PythonExecMemoryLimit,
@@ -88,32 +74,10 @@ func Run(ctx context.Context, cfg config.Config) error {
 		cfg.PythonExecPidsLimit,
 		pythonDockerNetwork,
 	)
-	originalRunPythonExec := runPythonExec
-	runPythonExec = pythonRunner.Execute
-	originalRunTerminalExec := runTerminalExec
-	runTerminalExec = terminalManager.Execute
-	originalRunTerminalLeaseRenew := runTerminalLeaseRenew
-	runTerminalLeaseRenew = terminalManager.RenewLease
-	originalRunTerminalResource := runTerminalResource
-	runTerminalResource = terminalManager.ResolveResource
-	originalActiveSessionCountFn := activeSessionCountFn
-	activeSessionCountFn = terminalManager.ActiveSessionCount
-	originalRecoverTerminalSessionsFn := recoverTerminalSessionsFn
-	recoverTerminalSessionsFn = terminalManager.Recover
-	defer func() {
-		runPythonExec = originalRunPythonExec
-		runTerminalExec = originalRunTerminalExec
-		runTerminalLeaseRenew = originalRunTerminalLeaseRenew
-		runTerminalResource = originalRunTerminalResource
-		activeSessionCountFn = originalActiveSessionCountFn
-		recoverTerminalSessionsFn = originalRecoverTerminalSessionsFn
-		clearVolumeConfig()
-		terminalManager.Close()
-	}()
 
 	pythonImage := strings.TrimSpace(cfg.PythonExecDockerImage)
 	if pythonImage == "" {
-		pythonImage = defaultPythonExecDockerImage
+		pythonImage = config.DefaultPythonExecDockerImage
 	}
 	workerbase.Infof("pythonExec configured: image=%s", pythonImage)
 	workerbase.Infof("terminalExec configured: image=%s", terminalManager.dockerImage)
@@ -123,8 +87,8 @@ func Run(ctx context.Context, cfg config.Config) error {
 		terminalManager.lease.MaxSec,
 		terminalManager.lease.DefaultSec,
 		terminalManager.outputLimitBytes,
-		terminalManager.sessionMaxInflight,
-		terminalManager.maxActiveSessions,
+		terminalManager.pool.SessionMaxInflight(),
+		terminalManager.pool.MaxActiveSessions(),
 	)
 
 	runCtx, cancelRun := context.WithCancel(ctx)
@@ -160,7 +124,17 @@ func Run(ctx context.Context, cfg config.Config) error {
 		}()
 	}
 
-	err := workerbase.RunReconnectLoop(runCtx, cfg.BaseConfig, newSessionHooks(cfg))
+	deps := sessionDeps{
+		handlers: workerbase.TerminalHandlers{
+			PythonExec:         pythonRunner.Execute,
+			TerminalExec:       terminalManager.Execute,
+			TerminalLeaseRenew: terminalManager.RenewLease,
+			TerminalResource:   terminalManager.ResolveResource,
+		},
+		activeSessions: terminalManager.ActiveSessionCount,
+		recover:        terminalManager.Recover,
+	}
+	err := workerbase.RunReconnectLoop(runCtx, cfg.BaseConfig, newSessionHooks(cfg, deps))
 	if err != nil && runCtx.Err() != nil && ctx.Err() == nil && proxyErrCh != nil {
 		proxyErr := <-proxyErrCh
 		proxyWaited = true

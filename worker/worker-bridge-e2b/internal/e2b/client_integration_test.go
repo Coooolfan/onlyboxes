@@ -31,7 +31,7 @@ func TestIntegrationSandboxCommandAndFile(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	sandbox, err := client.Create(ctx, template, 120)
+	sandbox, err := client.CreateWithMetadata(ctx, template, 120, map[string]string{"onlyboxes.worker": "worker-bridge-e2b"})
 	if err != nil {
 		t.Fatal(err)
 	}

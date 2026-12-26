@@ -19,19 +19,11 @@ func Run(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 
-	executor := newComputerUseExecutor(computerUseExecutorConfig{
-		OutputLimitBytes: cfg.ComputerUseOutputLimitByte,
-		WhitelistMode:    cfg.ComputerUseWhitelistMode,
-		Whitelist:        cfg.ComputerUseWhitelist,
-	})
-	originalRunComputerUse := runComputerUse
-	runComputerUse = executor.Execute
-	originalRunReadImage := runReadImage
-	runReadImage = newReadImageExecutor(cfg.ReadImageAllowedPaths).Execute
-	defer func() {
-		runComputerUse = originalRunComputerUse
-		runReadImage = originalRunReadImage
-	}()
+	executor := newComputerUseExecutor(cfg.ComputerUseOutputLimitByte, cfg.ComputerUseWhitelistMode, cfg.ComputerUseWhitelist)
+	handlers := commandHandlers{
+		computerUse: executor.Execute,
+		readImage:   newReadImageExecutor(cfg.ReadImageAllowedPaths).Execute,
+	}
 	workerbase.Infof(
 		"computerUse whitelist configured: mode=%s count=%d",
 		cfg.ComputerUseWhitelistMode,
@@ -42,5 +34,5 @@ func Run(ctx context.Context, cfg config.Config) error {
 		len(cfg.ReadImageAllowedPaths),
 	)
 
-	return workerbase.RunReconnectLoop(ctx, cfg.BaseConfig, newSessionHooks(cfg))
+	return workerbase.RunReconnectLoop(ctx, cfg.BaseConfig, newSessionHooks(cfg, handlers))
 }

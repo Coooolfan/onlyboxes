@@ -4,11 +4,10 @@ import (
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/api/proxytoken"
 	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
-	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/buildinfo"
 	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/config"
 )
 
-func buildHello(cfg config.Config) (*registryv1.ConnectHello, error) {
+func buildHello(cfg config.Config, activeSessions int32) (*registryv1.ConnectHello, error) {
 	capabilities := workerbase.StandardTerminalCapabilities(cfg.TerminalConfig)
 	var extraLabels map[string]string
 	if cfg.ProxyEnabled {
@@ -21,11 +20,11 @@ func buildHello(cfg config.Config) (*registryv1.ConnectHello, error) {
 	maxActive := cfg.TerminalMaxActiveSessions
 	return workerbase.BuildHello(cfg.BaseConfig, workerbase.HelloOptions{
 		DefaultNodeNamePrefix: "worker-bridge-e2b",
-		Version:               buildinfo.Version,
+		Version:               workerbase.Version,
 		StripLabels:           []string{proxytoken.ProxyDirectLabel, proxytoken.ProxyEndpointLabel},
 		ExtraLabels:           extraLabels,
 		Capabilities:          capabilities,
 		MaxActiveSessions:     &maxActive,
-		ActiveSessionCount:    activeSessionCountFn(),
+		ActiveSessionCount:    activeSessions,
 	})
 }

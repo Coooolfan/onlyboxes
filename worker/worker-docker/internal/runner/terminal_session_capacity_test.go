@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 func TestTerminalSessionCapacityRejectsNewSessionsButAllowsExisting(t *testing.T) {
@@ -42,7 +44,7 @@ func TestTerminalSessionCapacityRejectsNewSessionsButAllowsExisting(t *testing.T
 	defer manager.Close()
 
 	for _, sessionID := range []string{"session-a", "session-b"} {
-		if _, err := manager.Execute(context.Background(), terminalExecRequest{
+		if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:         "seed",
 			SessionID:       sessionID,
 			CreateIfMissing: true,
@@ -54,7 +56,7 @@ func TestTerminalSessionCapacityRejectsNewSessionsButAllowsExisting(t *testing.T
 		t.Fatalf("expected active session count 2, got %d", got)
 	}
 
-	_, err := manager.Execute(context.Background(), terminalExecRequest{
+	_, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "overflow",
 		SessionID:       "session-c",
 		CreateIfMissing: true,
@@ -68,25 +70,25 @@ func TestTerminalSessionCapacityRejectsNewSessionsButAllowsExisting(t *testing.T
 		t.Fatalf("capacity rejection must happen before docker create: got %d create calls", gotCreateCalls)
 	}
 
-	_, err = manager.Execute(context.Background(), terminalExecRequest{
+	_, err = manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:   "missing",
 		SessionID: "session-missing",
 	})
-	var terminalErr *terminalExecError
-	if !errors.As(err, &terminalErr) || terminalErr.Code() != terminalExecCodeSessionNotFound {
+	var terminalErr *workerbase.CodedError
+	if !errors.As(err, &terminalErr) || terminalErr.Code() != workerbase.CodeSessionNotFound {
 		t.Fatalf("expected session_not_found before capacity check, got %v", err)
 	}
 
-	if _, err := manager.Execute(context.Background(), terminalExecRequest{
+	if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:   "reuse",
 		SessionID: "session-a",
 	}); err != nil {
 		t.Fatalf("existing session exec at capacity failed: %v", err)
 	}
-	resource, err := manager.ResolveResource(context.Background(), terminalResourceRequest{
+	resource, err := manager.ResolveResource(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: "session-a",
 		FilePath:  "/workspace/existing.txt",
-		Action:    terminalResourceActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
 	if err != nil {
 		t.Fatalf("existing session resource at capacity failed: %v", err)
@@ -129,7 +131,7 @@ func TestTerminalSessionCapacityCountsCreatingSession(t *testing.T) {
 
 	creatorDone := make(chan error, 1)
 	go func() {
-		_, err := manager.Execute(context.Background(), terminalExecRequest{
+		_, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:         "seed",
 			SessionID:       "creating",
 			CreateIfMissing: true,
@@ -146,7 +148,7 @@ func TestTerminalSessionCapacityCountsCreatingSession(t *testing.T) {
 		t.Fatalf("creating session should consume capacity, got %d", got)
 	}
 
-	_, err := manager.Execute(context.Background(), terminalExecRequest{
+	_, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "overflow",
 		SessionID:       "second",
 		CreateIfMissing: true,
@@ -189,7 +191,7 @@ func TestTerminalSessionCapacityReleasesAfterCreateFailure(t *testing.T) {
 	})
 	defer manager.Close()
 
-	if _, err := manager.Execute(context.Background(), terminalExecRequest{
+	if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "fail",
 		SessionID:       "failed",
 		CreateIfMissing: true,
@@ -200,7 +202,7 @@ func TestTerminalSessionCapacityReleasesAfterCreateFailure(t *testing.T) {
 		t.Fatalf("failed create leaked capacity: %d", got)
 	}
 
-	if _, err := manager.Execute(context.Background(), terminalExecRequest{
+	if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "succeed",
 		SessionID:       "replacement",
 		CreateIfMissing: true,
@@ -239,7 +241,7 @@ func TestTerminalSessionCapacityReleasesAfterContainerStartFailure(t *testing.T)
 	})
 	defer manager.Close()
 
-	if _, err := manager.Execute(context.Background(), terminalExecRequest{
+	if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "fail",
 		SessionID:       "start-failure",
 		CreateIfMissing: true,
@@ -249,7 +251,7 @@ func TestTerminalSessionCapacityReleasesAfterContainerStartFailure(t *testing.T)
 	if got := manager.ActiveSessionCount(); got != 0 {
 		t.Fatalf("start failure leaked capacity: %d", got)
 	}
-	if _, err := manager.Execute(context.Background(), terminalExecRequest{
+	if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "replacement",
 		SessionID:       "replacement",
 		CreateIfMissing: true,
@@ -289,16 +291,17 @@ func TestTerminalSessionCapacityHeldUntilContainerCleanupReturns(t *testing.T) {
 		MaxActiveSessions: 1,
 	})
 
-	if _, err := manager.Execute(context.Background(), terminalExecRequest{
+	if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "seed",
 		SessionID:       "expiring",
 		CreateIfMissing: true,
 	}); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	manager.mu.Lock()
-	manager.sessions["expiring"].leaseExpiresAt = time.Now().Add(-time.Second)
-	manager.mu.Unlock()
+	manager.pool.Lock()
+	s, _ := manager.pool.GetLocked("expiring")
+	s.leaseExpiresAt = time.Now().Add(-time.Second)
+	manager.pool.Unlock()
 
 	cleanupDone := make(chan struct{})
 	go func() {
@@ -314,7 +317,7 @@ func TestTerminalSessionCapacityHeldUntilContainerCleanupReturns(t *testing.T) {
 	if got := manager.ActiveSessionCount(); got != 1 {
 		t.Fatalf("cleanup-in-progress session should consume capacity, got %d", got)
 	}
-	_, err := manager.Execute(context.Background(), terminalExecRequest{
+	_, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "overflow",
 		SessionID:       "replacement",
 		CreateIfMissing: true,
@@ -369,22 +372,23 @@ func TestTerminalSessionCapacityReleasedAfterContainerCleanupFailure(t *testing.
 	})
 	defer manager.Close()
 
-	if _, err := manager.Execute(context.Background(), terminalExecRequest{
+	if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "seed",
 		SessionID:       "cleanup-failure",
 		CreateIfMissing: true,
 	}); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	manager.mu.Lock()
-	manager.sessions["cleanup-failure"].leaseExpiresAt = time.Now().Add(-time.Second)
-	manager.mu.Unlock()
+	manager.pool.Lock()
+	s, _ := manager.pool.GetLocked("cleanup-failure")
+	s.leaseExpiresAt = time.Now().Add(-time.Second)
+	manager.pool.Unlock()
 	manager.cleanupExpiredSessions()
 
 	if got := manager.ActiveSessionCount(); got != 0 {
 		t.Fatalf("cleanup failure retained capacity: %d", got)
 	}
-	if _, err := manager.Execute(context.Background(), terminalExecRequest{
+	if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "replacement",
 		SessionID:       "replacement",
 		CreateIfMissing: true,
@@ -418,7 +422,7 @@ func TestTerminalSessionResourceTimeoutReleasesCapacity(t *testing.T) {
 	})
 	defer manager.Close()
 
-	if _, err := manager.Execute(context.Background(), terminalExecRequest{
+	if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "seed",
 		SessionID:       "resource-timeout",
 		CreateIfMissing: true,
@@ -426,10 +430,10 @@ func TestTerminalSessionResourceTimeoutReleasesCapacity(t *testing.T) {
 		t.Fatalf("seed session: %v", err)
 	}
 	resourceProbe = true
-	if _, err := manager.ResolveResource(context.Background(), terminalResourceRequest{
+	if _, err := manager.ResolveResource(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: "resource-timeout",
 		FilePath:  "/workspace/file.txt",
-		Action:    terminalResourceActionRead,
+		Action:    workerbase.ActionRead,
 	}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected resource deadline exceeded, got %v", err)
 	}
@@ -463,7 +467,7 @@ func TestTerminalSessionCapacityZeroIsUnlimitedAndCloseReleasesAll(t *testing.T)
 		MaxActiveSessions: 0,
 	})
 	for _, sessionID := range []string{"one", "two", "three"} {
-		if _, err := manager.Execute(context.Background(), terminalExecRequest{
+		if _, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:         "seed",
 			SessionID:       sessionID,
 			CreateIfMissing: true,
@@ -524,7 +528,7 @@ func TestTerminalSessionCloseWaitsForPendingContainerCreation(t *testing.T) {
 	})
 	creatorDone := make(chan error, 1)
 	go func() {
-		_, err := manager.Execute(context.Background(), terminalExecRequest{
+		_, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command:         "seed",
 			SessionID:       "creating-on-close",
 			CreateIfMissing: true,
@@ -572,8 +576,8 @@ func TestTerminalSessionCloseWaitsForPendingContainerCreation(t *testing.T) {
 
 func assertTerminalSessionCapacityError(t *testing.T, err error) {
 	t.Helper()
-	var terminalErr *terminalExecError
-	if !errors.As(err, &terminalErr) || terminalErr.Code() != terminalExecCodeSessionCapacityExceeded {
+	var terminalErr *workerbase.CodedError
+	if !errors.As(err, &terminalErr) || terminalErr.Code() != workerbase.CodeSessionCapacityExceeded {
 		t.Fatalf("expected session_capacity_exceeded, got %v", err)
 	}
 }

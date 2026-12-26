@@ -45,10 +45,7 @@ func TestCloudDefaultsAndTerminalExportMode(t *testing.T) {
 	cfg := Load()
 	if cfg.TerminalExportMode != defaultTerminalExportMode ||
 		cfg.TerminalSessionMaxInflight != defaultTerminalSessionInflight ||
-		cfg.TerminalMaxActiveSessions != 0 ||
-		cfg.TerminalLeaseMaxSec != workerbase.DefaultTerminalLeaseMaxSec ||
 		cfg.TerminalLeaseDefaultSec != defaultTerminalLeaseTTL ||
-		cfg.TerminalOutputLimitBytes != workerbase.DefaultTerminalOutputLimitBytes ||
 		cfg.EchoMaxInflight != defaultEchoMaxInflight ||
 		cfg.PythonExecMaxInflight != defaultPythonExecMaxInflight ||
 		cfg.TerminalExecMaxInflight != defaultTerminalExecMaxInflight ||

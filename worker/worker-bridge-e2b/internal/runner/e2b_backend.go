@@ -7,7 +7,6 @@ import (
 )
 
 type e2bBackend interface {
-	Create(context.Context, string, int) (*e2b.Sandbox, error)
 	CreateWithMetadata(context.Context, string, int, map[string]string) (*e2b.Sandbox, error)
 	List(context.Context, map[string]string) ([]e2b.SandboxInfo, error)
 	Connect(context.Context, string, int) (*e2b.Sandbox, error)

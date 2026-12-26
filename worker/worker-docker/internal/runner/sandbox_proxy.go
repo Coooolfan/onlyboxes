@@ -9,6 +9,7 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -135,16 +136,13 @@ func rewriteSandboxProxyRequest(request *httputil.ProxyRequest) {
 	request.SetURL(target)
 	request.Out.Host = request.In.Host
 	stripInternalProxyHeaders(request.Out.Header)
-	copyTrustedForwardingHeader(request.Out.Header, request.In.Header, "X-Forwarded-For")
-	copyTrustedForwardingHeader(request.Out.Header, request.In.Header, "X-Forwarded-Host")
-	copyTrustedForwardingHeader(request.Out.Header, request.In.Header, "X-Forwarded-Proto")
-	copyTrustedForwardingHeader(request.Out.Header, request.In.Header, "X-Request-ID")
-}
-
-func copyTrustedForwardingHeader(destination http.Header, source http.Header, name string) {
-	destination.Del(name)
-	for _, value := range source.Values(name) {
-		destination.Add(name, value)
+	for _, name := range []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Request-ID"} {
+		canonical := http.CanonicalHeaderKey(name)
+		if values := request.In.Header.Values(name); len(values) > 0 {
+			request.Out.Header[canonical] = slices.Clone(values)
+		} else {
+			request.Out.Header.Del(name)
+		}
 	}
 }
 
@@ -165,46 +163,45 @@ func validateProxyConfig(cfg config.Config) error {
 	if !cfg.ProxyEnabled {
 		return nil
 	}
-	if strings.TrimSpace(cfg.ProxyListenAddr) == "" {
+	listenRaw := strings.TrimSpace(cfg.ProxyListenAddr)
+	if listenRaw == "" {
 		return errors.New("WORKER_PROXY_LISTEN_ADDR is required when proxy is enabled")
 	}
-	listenHost, listenRawPort, err := net.SplitHostPort(strings.TrimSpace(cfg.ProxyListenAddr))
-	if err != nil {
-		return errors.New("WORKER_PROXY_LISTEN_ADDR must be an IP address with port")
-	}
-	var listenAddress netip.Addr
-	if strings.TrimSpace(listenHost) != "" {
-		listenAddress, err = netip.ParseAddr(strings.TrimSpace(listenHost))
-		if err != nil || listenAddress.Zone() != "" {
-			return errors.New("WORKER_PROXY_LISTEN_ADDR host must be an IP address")
+	var listenAddr netip.Addr
+	var listenPort uint16
+	if rawPort, ok := strings.CutPrefix(listenRaw, ":"); ok {
+		parsed, err := strconv.Atoi(rawPort)
+		if err != nil || parsed < 1 || parsed > 65535 {
+			return errors.New("WORKER_PROXY_LISTEN_ADDR port must be between 1 and 65535")
 		}
-		listenAddress = listenAddress.Unmap()
-	}
-	listenPort, err := strconv.Atoi(listenRawPort)
-	if err != nil || listenPort < 1 || listenPort > 65535 {
-		return errors.New("WORKER_PROXY_LISTEN_ADDR port must be between 1 and 65535")
+		listenPort = uint16(parsed)
+	} else {
+		addrPort, err := netip.ParseAddrPort(listenRaw)
+		if err != nil || addrPort.Addr().Zone() != "" {
+			return errors.New("WORKER_PROXY_LISTEN_ADDR must be an IP address with port")
+		}
+		if addrPort.Port() == 0 {
+			return errors.New("WORKER_PROXY_LISTEN_ADDR port must be between 1 and 65535")
+		}
+		listenAddr = addrPort.Addr().Unmap()
+		listenPort = addrPort.Port()
 	}
 
-	host, rawPort, err := net.SplitHostPort(strings.TrimSpace(cfg.ProxyAdvertiseAddr))
-	if err != nil {
-		return errors.New("WORKER_PROXY_ADVERTISE_ADDR must be an IP address with port")
+	advertise, err := netip.ParseAddrPort(strings.TrimSpace(cfg.ProxyAdvertiseAddr))
+	if err != nil || advertise.Addr().Zone() != "" {
+		return errors.New("WORKER_PROXY_ADVERTISE_ADDR must be a unicast IP address with port")
 	}
-	address, err := netip.ParseAddr(strings.TrimSpace(host))
-	if err != nil || address.Zone() != "" {
-		return errors.New("WORKER_PROXY_ADVERTISE_ADDR host must be a unicast IP address")
-	}
-	address = address.Unmap()
+	address := advertise.Addr().Unmap()
 	if !address.IsGlobalUnicast() {
 		return errors.New("WORKER_PROXY_ADVERTISE_ADDR host must be a unicast IP address")
 	}
-	if listenAddress.IsValid() && !listenAddress.IsUnspecified() && listenAddress != address {
+	if listenAddr.IsValid() && !listenAddr.IsUnspecified() && listenAddr != address {
 		return errors.New("WORKER_PROXY_LISTEN_ADDR host must be unspecified or match WORKER_PROXY_ADVERTISE_ADDR")
 	}
-	port, err := strconv.Atoi(rawPort)
-	if err != nil || port < 1 || port > 65535 {
+	if advertise.Port() == 0 {
 		return errors.New("WORKER_PROXY_ADVERTISE_ADDR port must be between 1 and 65535")
 	}
-	if port != listenPort {
+	if advertise.Port() != listenPort {
 		return errors.New("WORKER_PROXY_ADVERTISE_ADDR port must match WORKER_PROXY_LISTEN_ADDR")
 	}
 	return nil

@@ -8,6 +8,10 @@ import (
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 )
 
+// Version is injected at build time via:
+// go build -ldflags "-X github.com/onlyboxes/onlyboxes/pkg/workerbase.Version=<version>"
+var Version = "dev"
+
 type HelloOptions struct {
 	DefaultNodeNamePrefix  string
 	Version                string
@@ -54,12 +58,17 @@ func BuildHello(base BaseConfig, opts HelloOptions) (*registryv1.ConnectHello, e
 		labels[key] = value
 	}
 
+	version := strings.TrimSpace(opts.Version)
+	if version == "" {
+		version = Version
+	}
+
 	return &registryv1.ConnectHello{
 		NodeId:                  base.WorkerID,
 		NodeName:                nodeName,
 		ExecutorKind:            base.ExecutorKind,
 		Labels:                  labels,
-		Version:                 opts.Version,
+		Version:                 version,
 		WorkerSecret:            base.WorkerSecret,
 		TerminalSessionCapacity: capacity,
 		Capabilities:            opts.Capabilities,

@@ -73,7 +73,8 @@ func LoadWorkerSource() configsource.Source {
 func LoadBase(src configsource.Source, executorKind string) BaseConfig {
 	heartbeatSec := src.PositiveInt("WORKER_HEARTBEAT_INTERVAL_SEC", DefaultHeartbeatIntervalSec)
 	heartbeatJitter := src.Percent("WORKER_HEARTBEAT_JITTER_PCT", DefaultHeartbeatJitterPct)
-	callTimeoutSec := src.PositiveInt("WORKER_CALL_TIMEOUT_SEC", configsource.DefaultCallTimeoutSec(heartbeatSec, DefaultHeartbeatIntervalSec))
+	// Default call timeout is ceil(2.5 * heartbeatSec) without floating point.
+	callTimeoutSec := src.PositiveInt("WORKER_CALL_TIMEOUT_SEC", (heartbeatSec*5+1)/2)
 	return BaseConfig{
 		ConfigFile:        src.Path(),
 		ConsoleGRPCTarget: src.TrimmedStringValue("WORKER_CONSOLE_GRPC_TARGET", DefaultConsoleTarget),

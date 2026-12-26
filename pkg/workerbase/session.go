@@ -2,12 +2,11 @@ package workerbase
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +32,7 @@ type SessionHooks struct {
 	RecoverTerminalSessions func(context.Context, []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult
 	ActiveSessionCount      func() int32
 	LogDispatch             func(commandID, capability string, payload []byte)
+	DispatchSummaryExtra    func(capability string, payload []byte) (string, bool)
 	HandleDispatch          func(ctx context.Context, outbound chan<- *registryv1.ConnectRequest, errCh chan<- error, dispatch *registryv1.CommandDispatch) bool
 	ExecuteCommand          func(context.Context, *registryv1.CommandDispatch) *registryv1.ConnectRequest
 	WaitReconnect           func(context.Context, time.Duration) error
@@ -40,20 +40,19 @@ type SessionHooks struct {
 	IsFatalError            func(error) bool
 }
 
+var errInvalidSessionHooks = errors.New("workerbase: invalid session hooks")
+
 func validateSessionHooks(hooks SessionHooks) error {
 	if hooks.BuildHello == nil {
-		return errors.New("workerbase: BuildHello hook is required")
+		return fmt.Errorf("%w: BuildHello hook is required", errInvalidSessionHooks)
 	}
 	if hooks.HandleDispatch == nil && hooks.ExecuteCommand == nil {
-		return errors.New("workerbase: HandleDispatch or ExecuteCommand hook is required")
+		return fmt.Errorf("%w: HandleDispatch or ExecuteCommand hook is required", errInvalidSessionHooks)
 	}
 	return nil
 }
 
 func RunReconnectLoop(ctx context.Context, base BaseConfig, hooks SessionHooks) error {
-	if err := validateSessionHooks(hooks); err != nil {
-		return err
-	}
 	waitReconnect := hooks.WaitReconnect
 	if waitReconnect == nil {
 		waitReconnect = WaitReconnectDelay
@@ -74,7 +73,7 @@ func RunReconnectLoop(ctx context.Context, base BaseConfig, hooks SessionHooks) 
 		if errCtx := ctx.Err(); errCtx != nil {
 			return errCtx
 		}
-		if hooks.IsFatalError != nil && hooks.IsFatalError(err) {
+		if errors.Is(err, errInvalidSessionHooks) || (hooks.IsFatalError != nil && hooks.IsFatalError(err)) {
 			return err
 		}
 		if status.Code(err) == codes.FailedPrecondition {
@@ -303,7 +302,7 @@ func receiverLoop(
 			if hooks.LogDispatch != nil {
 				hooks.LogDispatch(commandID, capability, dispatch.GetPayloadJson())
 			} else {
-				summary := TerminalCommandDispatchSummary(capability, dispatch.GetPayloadJson(), nil)
+				summary := TerminalCommandDispatchSummary(capability, dispatch.GetPayloadJson(), hooks.DispatchSummaryExtra)
 				Infof("command dispatch received: command_id=%s capability=%s summary=%s", commandID, capability, summary)
 			}
 			dispatchCopy, ok := proto.Clone(dispatch).(*registryv1.CommandDispatch)
@@ -519,11 +518,7 @@ func JitterDuration(base time.Duration, jitterPct int) time.Duration {
 	if maxDelta <= 0 {
 		return base
 	}
-	random, err := rand.Int(rand.Reader, big.NewInt(maxDelta*2+1))
-	if err != nil {
-		return base
-	}
-	jittered := base + time.Duration(random.Int64()-maxDelta)
+	jittered := base + time.Duration(rand.Int64N(maxDelta*2+1)-maxDelta)
 	if jittered < MinHeartbeatInterval {
 		return MinHeartbeatInterval
 	}

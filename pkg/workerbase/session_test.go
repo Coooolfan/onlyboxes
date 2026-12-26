@@ -3,14 +3,11 @@ package workerbase
 import (
 	"context"
 	"errors"
-	"net"
 	"testing"
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase/workerbasetest"
 )
 
 func TestRunSessionValidatesRequiredHooks(t *testing.T) {
@@ -54,6 +51,67 @@ func TestRecoverTerminalSessionsWithTimeoutZeroDoesNotExpireImmediately(t *testi
 	}
 	if !called || len(results) != 1 || results[0].GetSessionId() != "s1" {
 		t.Fatalf("unexpected results: called=%t results=%v", called, results)
+	}
+}
+
+func TestRecoverTerminalSessionsWithTimeoutExpires(t *testing.T) {
+	_, err := RecoverTerminalSessionsWithTimeout(
+		context.Background(),
+		10*time.Millisecond,
+		nil,
+		func(ctx context.Context, _ []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult {
+			<-ctx.Done()
+			return nil
+		},
+	)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected recovery deadline, got %v", err)
+	}
+}
+
+func TestRunReconnectLoopWaitsBeforeReconnectOnSessionFailure(t *testing.T) {
+	waitCalls := 0
+	err := RunReconnectLoop(context.Background(), BaseConfig{
+		ConsoleGRPCTarget: "127.0.0.1:1",
+		CallTimeout:       5 * time.Millisecond,
+	}, SessionHooks{
+		BuildHello:     func() (*registryv1.ConnectHello, error) { return &registryv1.ConnectHello{}, nil },
+		ExecuteCommand: func(context.Context, *registryv1.CommandDispatch) *registryv1.ConnectRequest { return nil },
+		WaitReconnect: func(context.Context, time.Duration) error {
+			waitCalls++
+			return context.Canceled
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from WaitReconnect, got %v", err)
+	}
+	if waitCalls != 1 {
+		t.Fatalf("expected WaitReconnect to be called once, got %d", waitCalls)
+	}
+}
+
+func TestHeartbeatLoopToleratesSingleMissAndFailsAfterTwo(t *testing.T) {
+	noJitter := func(base time.Duration, _ int) time.Duration { return base }
+	outbound := make(chan *registryv1.ConnectRequest, 8)
+	acks := make(chan *registryv1.HeartbeatAck, 1)
+	errCh := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- HeartbeatLoop(ctx, outbound, acks, errCh, "w1", "s1", 20*time.Millisecond, 0, 5*time.Millisecond, func() int32 { return 7 }, noJitter)
+	}()
+	first := <-outbound
+	if first.GetHeartbeat().GetActiveSessionCount() != 7 {
+		t.Fatalf("expected active_session_count=7, got %d", first.GetHeartbeat().GetActiveSessionCount())
+	}
+	second := <-outbound
+	if second.GetHeartbeat() == nil {
+		t.Fatal("expected second heartbeat after single missed ack")
+	}
+	acks <- &registryv1.HeartbeatAck{HeartbeatIntervalSec: 1}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected recovery after one missed ack, got %v", err)
 	}
 }
 
@@ -201,39 +259,11 @@ func TestHeartbeatLoopDrainsStaleAckBeforeSending(t *testing.T) {
 	}
 }
 
-type stubRecoveryRegistryServer struct {
-	registryv1.UnimplementedWorkerRegistryServiceServer
-	onAfterConnectAck func(grpc.BidiStreamingServer[registryv1.ConnectRequest, registryv1.ConnectResponse]) error
-}
-
-func (s *stubRecoveryRegistryServer) Connect(stream grpc.BidiStreamingServer[registryv1.ConnectRequest, registryv1.ConnectResponse]) error {
-	if _, err := stream.Recv(); err != nil {
-		return err
-	}
-	if err := stream.Send(&registryv1.ConnectResponse{
-		Payload: &registryv1.ConnectResponse_ConnectAck{
-			ConnectAck: &registryv1.ConnectAck{
-				SessionId:            "session-recovery-test",
-				HeartbeatIntervalSec: 1,
-				TerminalSessionRecoveryCandidates: []*registryv1.TerminalSessionRecoveryCandidate{
-					{SessionId: "term-1"},
-				},
-			},
-		},
-	}); err != nil {
-		return err
-	}
-	if s.onAfterConnectAck != nil {
-		return s.onAfterConnectAck(stream)
-	}
-	return nil
-}
-
 func TestRunSessionReturnsNotConnectedOnTerminalRecoveryFailure(t *testing.T) {
 	tests := []struct {
 		name              string
 		recoverFn         func(context.Context, []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult
-		onAfterConnectAck func(grpc.BidiStreamingServer[registryv1.ConnectRequest, registryv1.ConnectResponse]) error
+		onAfterConnectAck func(workerbasetest.Stream) error
 	}{
 		{
 			name: "recovery_timeout",
@@ -241,7 +271,7 @@ func TestRunSessionReturnsNotConnectedOnTerminalRecoveryFailure(t *testing.T) {
 				<-ctx.Done()
 				return nil
 			},
-			onAfterConnectAck: func(stream grpc.BidiStreamingServer[registryv1.ConnectRequest, registryv1.ConnectResponse]) error {
+			onAfterConnectAck: func(stream workerbasetest.Stream) error {
 				<-stream.Context().Done()
 				return stream.Context().Err()
 			},
@@ -251,11 +281,11 @@ func TestRunSessionReturnsNotConnectedOnTerminalRecoveryFailure(t *testing.T) {
 			recoverFn: func(_ context.Context, _ []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult {
 				return []*registryv1.TerminalSessionRecoveryResult{}
 			},
-			onAfterConnectAck: func(stream grpc.BidiStreamingServer[registryv1.ConnectRequest, registryv1.ConnectResponse]) error {
+			onAfterConnectAck: func(stream workerbasetest.Stream) error {
 				if _, err := stream.Recv(); err != nil {
 					return err
 				}
-				return status.Error(codes.Internal, "recovery failed")
+				return workerbasetest.ErrInternal("recovery failed")
 			},
 		},
 		{
@@ -263,37 +293,32 @@ func TestRunSessionReturnsNotConnectedOnTerminalRecoveryFailure(t *testing.T) {
 			recoverFn: func(_ context.Context, _ []*registryv1.TerminalSessionRecoveryCandidate) []*registryv1.TerminalSessionRecoveryResult {
 				return []*registryv1.TerminalSessionRecoveryResult{}
 			},
-			onAfterConnectAck: func(stream grpc.BidiStreamingServer[registryv1.ConnectRequest, registryv1.ConnectResponse]) error {
+			onAfterConnectAck: func(stream workerbasetest.Stream) error {
 				if _, err := stream.Recv(); err != nil {
 					return err
 				}
-				return stream.Send(&registryv1.ConnectResponse{
-					Payload: &registryv1.ConnectResponse_HeartbeatAck{
-						HeartbeatAck: &registryv1.HeartbeatAck{HeartbeatIntervalSec: 1},
-					},
-				})
+				return workerbasetest.SendHeartbeatAck(stream, 1)
 			},
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := grpc.NewServer()
-			registryv1.RegisterWorkerRegistryServiceServer(srv, &stubRecoveryRegistryServer{
-				onAfterConnectAck: tc.onAfterConnectAck,
+			addr := workerbasetest.StartRegistry(t, func(stream workerbasetest.Stream) error {
+				if _, _, err := workerbasetest.Handshake(stream, &registryv1.ConnectAck{
+					SessionId:            "session-recovery-test",
+					HeartbeatIntervalSec: 1,
+					TerminalSessionRecoveryCandidates: []*registryv1.TerminalSessionRecoveryCandidate{
+						{SessionId: "term-1"},
+					},
+				}, false); err != nil {
+					return err
+				}
+				return tc.onAfterConnectAck(stream)
 			})
-			lis, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				t.Fatalf("listen: %v", err)
-			}
-			t.Cleanup(func() {
-				srv.Stop()
-				_ = lis.Close()
-			})
-			go func() { _ = srv.Serve(lis) }()
 
 			base := BaseConfig{
-				ConsoleGRPCTarget: lis.Addr().String(),
+				ConsoleGRPCTarget: addr,
 				ConsoleTLS:        false,
 				WorkerID:          "w1",
 				WorkerSecret:      "secret",

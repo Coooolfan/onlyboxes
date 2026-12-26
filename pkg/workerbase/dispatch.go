@@ -9,6 +9,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 )
 
 type CodedError struct {
@@ -45,6 +46,14 @@ type PythonExecResult struct {
 	Output   string `json:"output"`
 	Stderr   string `json:"stderr"`
 	ExitCode int    `json:"exit_code"`
+}
+
+type TerminalExecPayload struct {
+	volumeproto.Mount
+	Command         string `json:"command"`
+	SessionID       string `json:"session_id,omitempty"`
+	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
+	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
 }
 
 type TerminalExecResult struct {
@@ -128,17 +137,7 @@ func DispatchCommand(
 ) *registryv1.ConnectRequest {
 	commandID := strings.TrimSpace(dispatch.GetCommandId())
 	if commandID == "" {
-		return &registryv1.ConnectRequest{
-			Payload: &registryv1.ConnectRequest_CommandResult{
-				CommandResult: &registryv1.CommandResult{
-					CommandId: commandID,
-					Error: &registryv1.CommandError{
-						Code:    "invalid_command_id",
-						Message: "command_id is required",
-					},
-				},
-			},
-		}
+		return CommandErrorResult(commandID, "invalid_command_id", "command_id is required")
 	}
 	if deadline := dispatch.GetDeadlineUnixMs(); deadline > 0 && time.Now().UnixMilli() > deadline {
 		return CommandErrorResult(commandID, "deadline_exceeded", "command deadline exceeded")
@@ -209,4 +208,83 @@ func HandleJSON[Req any, Res any](
 		return CommandErrorResult(commandID, "encode_failed", "failed to encode "+capName+" payload")
 	}
 	return CommandSuccessResult(commandID, encoded)
+}
+
+type TerminalHandlers struct {
+	PythonExec         func(context.Context, string) (PythonExecResult, error)
+	TerminalExec       func(context.Context, TerminalExecPayload) (TerminalExecResult, error)
+	TerminalLeaseRenew func(context.Context, TerminalLeaseRenewPayload) (TerminalLeaseRenewResult, error)
+	TerminalResource   func(context.Context, TerminalResourcePayload) (TerminalResourceResult, error)
+}
+
+// DispatchTerminalCommand routes the 5 standard sandbox capabilities and
+// delegates any worker-specific capabilities to extraRoute.
+func DispatchTerminalCommand(
+	baseCtx context.Context,
+	dispatch *registryv1.CommandDispatch,
+	handlers TerminalHandlers,
+	extraRoute func(ctx context.Context, commandID, capability string, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest,
+) *registryv1.ConnectRequest {
+	return DispatchCommand(baseCtx, dispatch, func(ctx context.Context, commandID, capability string, dispatch *registryv1.CommandDispatch) *registryv1.ConnectRequest {
+		switch capability {
+		case CapEcho:
+			return HandleEcho(commandID, dispatch)
+		case CapPythonExec:
+			return HandleJSON(ctx, commandID, dispatch, CapPythonExecDeclared, func(req *PythonExecPayload) string {
+				if strings.TrimSpace(req.Code) == "" {
+					return "pythonExec code is required"
+				}
+				return ""
+			}, func(ctx context.Context, req PythonExecPayload) (PythonExecResult, error) {
+				if handlers.PythonExec == nil {
+					return PythonExecResult{}, NewCodedError("execution_failed", "pythonExec executor is unavailable")
+				}
+				return handlers.PythonExec(ctx, req.Code)
+			})
+		case CapTerminalExec:
+			return HandleJSON(ctx, commandID, dispatch, CapTerminalExecDeclared, func(req *TerminalExecPayload) string {
+				if strings.TrimSpace(req.Command) == "" {
+					return "terminalExec command is required"
+				}
+				return ""
+			}, func(ctx context.Context, req TerminalExecPayload) (TerminalExecResult, error) {
+				if handlers.TerminalExec == nil {
+					return TerminalExecResult{}, NewCodedError("execution_failed", "terminal executor is unavailable")
+				}
+				return handlers.TerminalExec(ctx, req)
+			})
+		case CapTerminalLeaseRenew:
+			return HandleJSON(ctx, commandID, dispatch, CapTerminalLeaseRenewDeclared, func(req *TerminalLeaseRenewPayload) string {
+				if strings.TrimSpace(req.SessionID) == "" || req.LeaseTTLSec <= 0 {
+					return "payload_json is not valid terminalLeaseRenew payload"
+				}
+				return ""
+			}, func(ctx context.Context, req TerminalLeaseRenewPayload) (TerminalLeaseRenewResult, error) {
+				if handlers.TerminalLeaseRenew == nil {
+					return TerminalLeaseRenewResult{}, NewCodedError("execution_failed", "terminal executor is unavailable")
+				}
+				return handlers.TerminalLeaseRenew(ctx, req)
+			})
+		case CapTerminalResource:
+			return HandleJSON(ctx, commandID, dispatch, CapTerminalResourceDeclared, func(req *TerminalResourcePayload) string {
+				if strings.TrimSpace(req.SessionID) == "" || strings.TrimSpace(req.FilePath) == "" {
+					return "terminalResource session_id and file_path are required"
+				}
+				if strings.EqualFold(strings.TrimSpace(req.Action), ActionExport) && strings.TrimSpace(req.SignedURL) == "" {
+					return "terminalResource signed_url is required for export"
+				}
+				return ""
+			}, func(ctx context.Context, req TerminalResourcePayload) (TerminalResourceResult, error) {
+				if handlers.TerminalResource == nil {
+					return TerminalResourceResult{}, NewCodedError("execution_failed", "terminal executor is unavailable")
+				}
+				return handlers.TerminalResource(ctx, req)
+			})
+		default:
+			if extraRoute != nil {
+				return extraRoute(ctx, commandID, capability, dispatch)
+			}
+			return nil
+		}
+	})
 }

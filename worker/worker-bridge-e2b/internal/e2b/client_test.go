@@ -2,6 +2,8 @@ package e2b
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,31 +14,22 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"connectrpc.com/connect"
-	processv1 "github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b/process/v1"
-	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b/process/v1/processv1connect"
 )
-
-type processTestHandler struct {
-	processv1connect.UnimplementedProcessHandler
-	t *testing.T
-}
 
 type processSignalRecord struct {
 	pid       uint32
 	tag       string
-	signal    processv1.Signal
+	signal    string
 	sandboxID string
 	token     string
 }
 
-type interruptedProcessTestHandler struct {
-	processv1connect.UnimplementedProcessHandler
-	sendStart bool
-	startTags chan string
-	signals   chan processSignalRecord
-	notFound  *atomic.Int32
+func writeConnectFrame(w io.Writer, flags byte, payload []byte) {
+	var header [5]byte
+	header[0] = flags
+	binary.BigEndian.PutUint32(header[1:5], uint32(len(payload)))
+	_, _ = w.Write(header[:])
+	_, _ = w.Write(payload)
 }
 
 func TestRequestTimeoutBoundsEnvdSetupWithoutBoundingStreams(t *testing.T) {
@@ -66,74 +59,6 @@ func TestRequestTimeoutBoundsEnvdSetupWithoutBoundingStreams(t *testing.T) {
 			transport.ResponseHeaderTimeout,
 		)
 	}
-}
-
-func (h processTestHandler) Start(
-	_ context.Context,
-	req *connect.Request[processv1.StartRequest],
-	stream *connect.ServerStream[processv1.StartResponse],
-) error {
-	if req.Header().Get("E2b-Sandbox-Id") != "sb-command" ||
-		req.Header().Get("X-Access-Token") != "command-token" {
-		h.t.Errorf("missing E2B routing headers: %#v", req.Header())
-	}
-	process := req.Msg.GetProcess()
-	if process.GetCmd() != "/bin/bash" || strings.Join(process.GetArgs(), " ") != "-l -c printf ok" {
-		h.t.Errorf("unexpected process request: %#v", process)
-	}
-	if strings.TrimSpace(req.Msg.GetTag()) == "" {
-		h.t.Error("process request is missing a cleanup tag")
-	}
-	if err := stream.Send(&processv1.StartResponse{Event: &processv1.ProcessEvent{
-		Event: &processv1.ProcessEvent_Start{Start: &processv1.ProcessEvent_StartEvent{Pid: 42}},
-	}}); err != nil {
-		return err
-	}
-	if err := stream.Send(&processv1.StartResponse{Event: &processv1.ProcessEvent{
-		Event: &processv1.ProcessEvent_Data{Data: &processv1.ProcessEvent_DataEvent{
-			Output: &processv1.ProcessEvent_DataEvent_Stdout{Stdout: []byte("ok")},
-		}},
-	}}); err != nil {
-		return err
-	}
-	return stream.Send(&processv1.StartResponse{Event: &processv1.ProcessEvent{
-		Event: &processv1.ProcessEvent_End{End: &processv1.ProcessEvent_EndEvent{ExitCode: 0, Exited: true}},
-	}})
-}
-
-func (h interruptedProcessTestHandler) Start(
-	_ context.Context,
-	req *connect.Request[processv1.StartRequest],
-	stream *connect.ServerStream[processv1.StartResponse],
-) error {
-	h.startTags <- req.Msg.GetTag()
-	if h.sendStart {
-		if err := stream.Send(&processv1.StartResponse{Event: &processv1.ProcessEvent{
-			Event: &processv1.ProcessEvent_Start{
-				Start: &processv1.ProcessEvent_StartEvent{Pid: 42},
-			},
-		}}); err != nil {
-			return err
-		}
-	}
-	return connect.NewError(connect.CodeUnavailable, errors.New("output stream interrupted"))
-}
-
-func (h interruptedProcessTestHandler) SendSignal(
-	_ context.Context,
-	req *connect.Request[processv1.SendSignalRequest],
-) (*connect.Response[processv1.SendSignalResponse], error) {
-	if h.notFound != nil && h.notFound.Add(-1) >= 0 {
-		return nil, connect.NewError(connect.CodeNotFound, errors.New("process is not registered yet"))
-	}
-	h.signals <- processSignalRecord{
-		pid:       req.Msg.GetProcess().GetPid(),
-		tag:       req.Msg.GetProcess().GetTag(),
-		signal:    req.Msg.GetSignal(),
-		sandboxID: req.Header().Get("E2b-Sandbox-Id"),
-		token:     req.Header().Get("X-Access-Token"),
-	}
-	return connect.NewResponse(&processv1.SendSignalResponse{}), nil
 }
 
 func TestControlPlaneLifecycle(t *testing.T) {
@@ -183,7 +108,7 @@ func TestControlPlaneLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sandbox, err := client.Create(context.Background(), "template-1", 90)
+	sandbox, err := client.CreateWithMetadata(context.Background(), "template-1", 90, map[string]string{"onlyboxes.worker": "worker-bridge-e2b"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,7 +325,7 @@ func TestCreateSurfacesAPIErrorWithoutLeakingKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = client.Create(context.Background(), "template", 60)
+	_, err = client.CreateWithMetadata(context.Background(), "template", 60, nil)
 	if err == nil || !strings.Contains(err.Error(), "invalid credentials") {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -411,9 +336,44 @@ func TestCreateSurfacesAPIErrorWithoutLeakingKey(t *testing.T) {
 
 func TestRunUsesEnvdConnectJSONStream(t *testing.T) {
 	t.Parallel()
-	path, handler := processv1connect.NewProcessHandler(processTestHandler{t: t})
 	mux := http.NewServeMux()
-	mux.Handle(path, handler)
+	mux.HandleFunc(envdStartProcedure, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Content-Type") != "application/connect+json" ||
+			r.Header.Get("Connect-Protocol-Version") != "1" ||
+			r.Header.Get("Keepalive-Ping-Interval") != "50" {
+			t.Errorf("unexpected Connect headers: %#v", r.Header)
+		}
+		if r.Header.Get("E2b-Sandbox-Id") != "sb-command" ||
+			r.Header.Get("X-Access-Token") != "command-token" {
+			t.Errorf("missing E2B routing headers: %#v", r.Header)
+		}
+		flags, body, err := readConnectFrame(r.Body)
+		if err != nil || flags != 0 {
+			t.Errorf("read request frame: flags=%d err=%v", flags, err)
+			return
+		}
+		var req envdStartRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			t.Errorf("decode start request: %v", err)
+			return
+		}
+		if req.Process.Cmd != "/bin/bash" || strings.Join(req.Process.Args, " ") != "-l -c printf ok" {
+			t.Errorf("unexpected process request: %#v", req.Process)
+		}
+		if strings.TrimSpace(req.Tag) == "" {
+			t.Error("process request is missing a cleanup tag")
+		}
+		if req.Stdin == nil || *req.Stdin {
+			t.Errorf("expected stdin=false, got %v", req.Stdin)
+		}
+
+		w.Header().Set("Content-Type", "application/connect+json")
+		writeConnectFrame(w, 0, []byte(`{"event":{"start":{"pid":42}}}`))
+		writeConnectFrame(w, 0, []byte(`{"event":{"data":{"stdout":"`+base64.StdEncoding.EncodeToString([]byte("ok"))+`"}}}`))
+		writeConnectFrame(w, 0, []byte(`{"event":{"data":{"stderr":"`+base64.StdEncoding.EncodeToString([]byte("warn"))+`"}}}`))
+		writeConnectFrame(w, 0, []byte(`{"event":{"end":{"exitCode":0,"exited":true}}}`))
+		writeConnectFrame(w, connectFlagEndStream, []byte(`{}`))
+	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
@@ -430,9 +390,54 @@ func TestRunUsesEnvdConnectJSONStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Stdout != "ok" || result.Stderr != "" || result.ExitCode != 0 {
+	if result.Stdout != "ok" || result.Stderr != "warn" || result.ExitCode != 0 {
 		t.Fatalf("unexpected command result: %#v", result)
 	}
+}
+
+func TestRunMapsNotFoundToErrSandboxNotFound(t *testing.T) {
+	t.Parallel()
+	t.Run("http_404", func(t *testing.T) {
+		t.Parallel()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"code":"not_found","message":"sandbox missing"}`)
+		}))
+		defer server.Close()
+		client, err := NewClient(Config{APIKey: "test-key", SandboxURL: server.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Run(context.Background(), &Sandbox{ID: "sb-missing"}, "pwd", 1024)
+		if !errors.Is(err, ErrSandboxNotFound) {
+			t.Fatalf("expected ErrSandboxNotFound, got %v", err)
+		}
+	})
+
+	t.Run("end_stream_not_found", func(t *testing.T) {
+		t.Parallel()
+		mux := http.NewServeMux()
+		mux.HandleFunc(envdStartProcedure, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/connect+json")
+			writeConnectFrame(w, connectFlagEndStream, []byte(`{"error":{"code":"not_found","message":"sandbox gone"}}`))
+		})
+		mux.HandleFunc(envdSendSignalProcedure, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{}`)
+		})
+		server := httptest.NewServer(mux)
+		defer server.Close()
+		client, err := NewClient(Config{APIKey: "test-key", SandboxURL: server.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Run(context.Background(), &Sandbox{ID: "sb-gone"}, "pwd", 1024)
+		if !errors.Is(err, ErrSandboxNotFound) {
+			t.Fatalf("expected ErrSandboxNotFound, got %v", err)
+		}
+	})
 }
 
 func TestRunStopsInterruptedProcess(t *testing.T) {
@@ -462,14 +467,52 @@ func TestRunStopsInterruptedProcess(t *testing.T) {
 			signals := make(chan processSignalRecord, 1)
 			var notFound atomic.Int32
 			notFound.Store(tt.notFound)
-			path, handler := processv1connect.NewProcessHandler(interruptedProcessTestHandler{
-				sendStart: tt.sendStart,
-				startTags: startTags,
-				signals:   signals,
-				notFound:  &notFound,
-			})
+
 			mux := http.NewServeMux()
-			mux.Handle(path, handler)
+			mux.HandleFunc(envdStartProcedure, func(w http.ResponseWriter, r *http.Request) {
+				_, body, err := readConnectFrame(r.Body)
+				if err != nil {
+					t.Errorf("read start frame: %v", err)
+					return
+				}
+				var req envdStartRequest
+				if err := json.Unmarshal(body, &req); err != nil {
+					t.Errorf("decode start request: %v", err)
+					return
+				}
+				startTags <- req.Tag
+				w.Header().Set("Content-Type", "application/connect+json")
+				if tt.sendStart {
+					writeConnectFrame(w, 0, []byte(`{"event":{"start":{"pid":42}}}`))
+				}
+				writeConnectFrame(w, connectFlagEndStream, []byte(`{"error":{"code":"unavailable","message":"output stream interrupted"}}`))
+			})
+			mux.HandleFunc(envdSendSignalProcedure, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Content-Type") != "application/json" ||
+					r.Header.Get("Connect-Protocol-Version") != "1" {
+					t.Errorf("unexpected SendSignal headers: %#v", r.Header)
+				}
+				var req envdSendSignalRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("decode signal request: %v", err)
+					return
+				}
+				if notFound.Add(-1) >= 0 {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"code":"not_found","message":"process is not registered yet"}`)
+					return
+				}
+				signals <- processSignalRecord{
+					pid:       req.Process.PID,
+					tag:       req.Process.Tag,
+					signal:    req.Signal,
+					sandboxID: r.Header.Get("E2b-Sandbox-Id"),
+					token:     r.Header.Get("X-Access-Token"),
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{}`)
+			})
 			server := httptest.NewServer(mux)
 			defer server.Close()
 
@@ -488,7 +531,7 @@ func TestRunStopsInterruptedProcess(t *testing.T) {
 				t.Fatal("start request is missing a cleanup tag")
 			}
 			signal := <-signals
-			if signal.signal != processv1.Signal_SIGNAL_SIGKILL {
+			if signal.signal != "SIGNAL_SIGKILL" {
 				t.Fatalf("unexpected cleanup signal: %s", signal.signal)
 			}
 			if signal.pid != tt.wantPID {

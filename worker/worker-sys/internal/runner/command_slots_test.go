@@ -140,8 +140,8 @@ func TestHandleCommandDispatchConcurrentComputerUse(t *testing.T) {
 		if result == nil {
 			t.Fatalf("expected command_result payload")
 		}
-		if result.GetError().GetCode() != sessionBusyErrorCode {
-			t.Fatalf("expected %s, got %q", sessionBusyErrorCode, result.GetError().GetCode())
+		if result.GetError().GetCode() != workerbase.CodeSessionBusy {
+			t.Fatalf("expected %s, got %q", workerbase.CodeSessionBusy, result.GetError().GetCode())
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for session_busy result")

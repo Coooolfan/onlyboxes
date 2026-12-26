@@ -14,7 +14,7 @@ func TestLoadDockerImagesAndNetwork(t *testing.T) {
 	t.Setenv("WORKER_TERMINAL_EXEC_DOCKER_IMAGE", "")
 	t.Setenv("WORKER_DOCKER_NETWORK", "")
 	cfg := Load()
-	if cfg.PythonExecDockerImage != defaultPythonExecImage || cfg.TerminalExecDockerImage != defaultTerminalExecImage || cfg.DockerNetwork != "" {
+	if cfg.PythonExecDockerImage != DefaultPythonExecDockerImage || cfg.TerminalExecDockerImage != DefaultTerminalExecDockerImage || cfg.DockerNetwork != "" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 

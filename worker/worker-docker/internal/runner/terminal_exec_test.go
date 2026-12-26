@@ -2,7 +2,6 @@ package runner
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -10,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 // readyTerminalSession builds a session that has already finished container
@@ -20,120 +19,16 @@ func readyTerminalSession(sessionID string, containerName string, leaseExpiresAt
 	close(ready)
 	proxyCtx, proxyCancel := context.WithCancel(context.Background())
 	return &terminalSession{
+		SessionState: workerbase.SessionState{
+			Inflight: inflight,
+			Ready:    ready,
+		},
 		sessionID:      sessionID,
 		containerName:  containerName,
 		containerIP:    "172.20.0.2",
 		leaseExpiresAt: leaseExpiresAt,
-		inflight:       inflight,
-		ready:          ready,
 		proxyCtx:       proxyCtx,
 		proxyCancel:    proxyCancel,
-	}
-}
-
-func TestBuildCommandResultTerminalExecSuccess(t *testing.T) {
-	originalRunTerminalExec := runTerminalExec
-	t.Cleanup(func() {
-		runTerminalExec = originalRunTerminalExec
-	})
-
-	runTerminalExec = func(_ context.Context, req terminalExecRequest) (terminalExecRunResult, error) {
-		if req.Command != "echo hello" {
-			t.Fatalf("unexpected command: %s", req.Command)
-		}
-		return terminalExecRunResult{
-			SessionID:          "sess-1",
-			Created:            true,
-			Stdout:             "hello\n",
-			Stderr:             "",
-			ExitCode:           0,
-			StdoutTruncated:    false,
-			StderrTruncated:    false,
-			LeaseExpiresUnixMS: 123456789,
-		}, nil
-	}
-
-	payload := []byte(`{"command":"echo hello"}`)
-	req := buildCommandResult(&registryv1.CommandDispatch{
-		CommandId:   "cmd-term-1",
-		Capability:  "terminalExec",
-		PayloadJson: payload,
-	})
-
-	result := req.GetCommandResult()
-	if result == nil {
-		t.Fatalf("expected command_result payload")
-	}
-	if result.GetError() != nil {
-		t.Fatalf("expected success, got error %#v", result.GetError())
-	}
-
-	decoded := terminalExecRunResult{}
-	if err := json.Unmarshal(result.GetPayloadJson(), &decoded); err != nil {
-		t.Fatalf("expected valid terminalExec result payload, got %s", string(result.GetPayloadJson()))
-	}
-	if decoded.SessionID != "sess-1" || decoded.ExitCode != 0 || decoded.Stdout != "hello\n" {
-		t.Fatalf("unexpected terminalExec result payload: %#v", decoded)
-	}
-}
-
-func TestBuildCommandResultTerminalLeaseRenewSuccess(t *testing.T) {
-	originalRunTerminalLeaseRenew := runTerminalLeaseRenew
-	t.Cleanup(func() { runTerminalLeaseRenew = originalRunTerminalLeaseRenew })
-	runTerminalLeaseRenew = func(_ context.Context, req terminalLeaseRenewPayload) (terminalLeaseRenewResult, error) {
-		if req.SessionID != "sess-1" || req.LeaseTTLSec != 300 {
-			t.Fatalf("unexpected renewal request: %#v", req)
-		}
-		return terminalLeaseRenewResult{SessionID: req.SessionID, LeaseExpiresUnixMS: 123456789}, nil
-	}
-
-	req := buildCommandResult(&registryv1.CommandDispatch{
-		CommandId: "cmd-renew-1", Capability: "terminalLeaseRenew",
-		PayloadJson: []byte(`{"session_id":"sess-1","lease_ttl_sec":300}`),
-	})
-	result := req.GetCommandResult()
-	if result == nil || result.GetError() != nil {
-		t.Fatalf("unexpected renewal result: %#v", result)
-	}
-	decoded := terminalLeaseRenewResult{}
-	if err := json.Unmarshal(result.GetPayloadJson(), &decoded); err != nil || decoded.SessionID != "sess-1" || decoded.LeaseExpiresUnixMS != 123456789 {
-		t.Fatalf("unexpected renewal payload: %#v err=%v", decoded, err)
-	}
-}
-
-func TestBuildCommandResultTerminalExecSessionErrors(t *testing.T) {
-	originalRunTerminalExec := runTerminalExec
-	t.Cleanup(func() {
-		runTerminalExec = originalRunTerminalExec
-	})
-
-	tests := []struct {
-		name    string
-		code    string
-		message string
-	}{
-		{name: "not_found", code: terminalExecCodeSessionNotFound, message: terminalExecNoSessionMessage},
-		{name: "capacity", code: terminalExecCodeSessionCapacityExceeded, message: terminalExecCapacityMessage},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			runTerminalExec = func(_ context.Context, _ terminalExecRequest) (terminalExecRunResult, error) {
-				return terminalExecRunResult{}, newTerminalExecError(tc.code, tc.message)
-			}
-
-			req := buildCommandResult(&registryv1.CommandDispatch{
-				CommandId:   "cmd-term-" + tc.name,
-				Capability:  "terminalExec",
-				PayloadJson: []byte(`{"command":"echo hello","session_id":"missing"}`),
-			})
-			result := req.GetCommandResult()
-			if result == nil || result.GetError() == nil {
-				t.Fatalf("expected error result, got %#v", result)
-			}
-			if result.GetError().GetCode() != tc.code || result.GetError().GetMessage() != tc.message {
-				t.Fatalf("unexpected command error: %#v", result.GetError())
-			}
-		})
 	}
 }
 
@@ -182,7 +77,7 @@ func TestTerminalSessionManagerSessionReuse(t *testing.T) {
 	})
 	defer manager.Close()
 
-	first, err := manager.Execute(context.Background(), terminalExecRequest{
+	first, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command: "set-persist-value",
 	})
 	if err != nil {
@@ -192,18 +87,15 @@ func TestTerminalSessionManagerSessionReuse(t *testing.T) {
 		t.Fatalf("expected created session, got %#v", first)
 	}
 
-	second, err := manager.Execute(context.Background(), terminalExecRequest{
+	second, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:   "get-persist-value",
 		SessionID: first.SessionID,
 	})
 	if err != nil {
 		t.Fatalf("second execute failed: %v", err)
 	}
-	if second.Created {
-		t.Fatalf("expected reuse session, got created=true")
-	}
-	if second.Stdout != "persisted\n" {
-		t.Fatalf("expected persisted output, got %q", second.Stdout)
+	if second.Created || second.Stdout != "persisted\n" {
+		t.Fatalf("unexpected reuse result: %#v", second)
 	}
 }
 
@@ -247,10 +139,10 @@ func TestTerminalSessionManagerBusySession(t *testing.T) {
 	})
 	defer manager.Close()
 
-	firstDone := make(chan terminalExecRunResult, 1)
+	firstDone := make(chan workerbase.TerminalExecResult, 1)
 	firstErr := make(chan error, 1)
 	go func() {
-		result, err := manager.Execute(context.Background(), terminalExecRequest{
+		result, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 			Command: "block-command",
 		})
 		if err != nil {
@@ -263,11 +155,11 @@ func TestTerminalSessionManagerBusySession(t *testing.T) {
 	var sessionID string
 	deadline := time.Now().Add(2 * time.Second)
 	for sessionID == "" {
-		manager.mu.Lock()
-		for id := range manager.sessions {
+		manager.pool.Lock()
+		manager.pool.ForEachLocked(func(id string, _ *terminalSession) {
 			sessionID = id
-		}
-		manager.mu.Unlock()
+		})
+		manager.pool.Unlock()
 		if sessionID != "" {
 			break
 		}
@@ -277,12 +169,12 @@ func TestTerminalSessionManagerBusySession(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	_, err := manager.Execute(context.Background(), terminalExecRequest{
+	_, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:   "any-command",
 		SessionID: sessionID,
 	})
-	var terminalErr *terminalExecError
-	if !errors.As(err, &terminalErr) || terminalErr.Code() != terminalExecCodeSessionBusy {
+	var terminalErr *workerbase.CodedError
+	if !errors.As(err, &terminalErr) || terminalErr.Code() != workerbase.CodeSessionBusy {
 		t.Fatalf("expected session_busy error, got %v", err)
 	}
 
@@ -333,7 +225,7 @@ func TestTerminalSessionManagerTimeoutReleasesSession(t *testing.T) {
 	timeoutCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	sessionID := "timeout-session"
-	_, err := manager.Execute(timeoutCtx, terminalExecRequest{
+	_, err := manager.Execute(timeoutCtx, workerbase.TerminalExecPayload{
 		Command:         "timeout-command",
 		SessionID:       sessionID,
 		CreateIfMissing: true,
@@ -342,12 +234,12 @@ func TestTerminalSessionManagerTimeoutReleasesSession(t *testing.T) {
 		t.Fatalf("expected deadline exceeded, got err=%v", err)
 	}
 
-	_, err = manager.Execute(context.Background(), terminalExecRequest{
+	_, err = manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:   "after-timeout",
 		SessionID: sessionID,
 	})
-	var terminalErr *terminalExecError
-	if !errors.As(err, &terminalErr) || terminalErr.Code() != terminalExecCodeSessionNotFound {
+	var terminalErr *workerbase.CodedError
+	if !errors.As(err, &terminalErr) || terminalErr.Code() != workerbase.CodeSessionNotFound {
 		t.Fatalf("expected session_not_found after timeout cleanup, got %v", err)
 	}
 
@@ -392,22 +284,19 @@ func TestTerminalSessionManagerLeaseNotReducedAndOutputTruncated(t *testing.T) {
 	defer manager.Close()
 
 	highLease := 120
-	first, err := manager.Execute(context.Background(), terminalExecRequest{
+	first, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:     "big-output",
 		LeaseTTLSec: &highLease,
 	})
 	if err != nil {
 		t.Fatalf("first execute failed: %v", err)
 	}
-	if !first.StdoutTruncated || !first.StderrTruncated {
-		t.Fatalf("expected truncation flags, got %#v", first)
-	}
-	if first.Stdout != "1234" || first.Stderr != "abcd" {
+	if !first.StdoutTruncated || !first.StderrTruncated || first.Stdout != "1234" || first.Stderr != "abcd" {
 		t.Fatalf("unexpected truncated output: %#v", first)
 	}
 
 	lowLease := 60
-	second, err := manager.Execute(context.Background(), terminalExecRequest{
+	second, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:     "big-output",
 		SessionID:   first.SessionID,
 		LeaseTTLSec: &lowLease,
@@ -440,12 +329,12 @@ func TestTerminalSessionManagerInvalidLease(t *testing.T) {
 	defer manager.Close()
 
 	invalidLease := 10
-	_, err := manager.Execute(context.Background(), terminalExecRequest{
+	_, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:     "echo hello",
 		LeaseTTLSec: &invalidLease,
 	})
-	var terminalErr *terminalExecError
-	if !errors.As(err, &terminalErr) || terminalErr.Code() != terminalExecCodeInvalidPayload {
+	var terminalErr *workerbase.CodedError
+	if !errors.As(err, &terminalErr) || terminalErr.Code() != workerbase.CodeInvalidPayload {
 		t.Fatalf("expected invalid_payload error, got %v", err)
 	}
 }
@@ -469,12 +358,12 @@ func TestTerminalSessionManagerSessionNotFoundWithoutCreate(t *testing.T) {
 	})
 	defer manager.Close()
 
-	_, err := manager.Execute(context.Background(), terminalExecRequest{
+	_, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:   "pwd",
 		SessionID: "missing-session",
 	})
-	var terminalErr *terminalExecError
-	if !errors.As(err, &terminalErr) || terminalErr.Code() != terminalExecCodeSessionNotFound {
+	var terminalErr *workerbase.CodedError
+	if !errors.As(err, &terminalErr) || terminalErr.Code() != workerbase.CodeSessionNotFound {
 		t.Fatalf("expected session_not_found, got %v", err)
 	}
 }
@@ -492,27 +381,21 @@ func TestNewTerminalSessionManagerUsesConfiguredResourceLimits(t *testing.T) {
 	})
 	defer manager.Close()
 
-	if manager.memoryLimit != "512m" {
-		t.Fatalf("expected memoryLimit=512m, got %q", manager.memoryLimit)
-	}
-	if manager.cpuLimit != "0.5" {
-		t.Fatalf("expected cpuLimit=0.5, got %q", manager.cpuLimit)
-	}
-	if manager.pidsLimit != 256 {
-		t.Fatalf("expected pidsLimit=256, got %d", manager.pidsLimit)
+	if manager.memoryLimit != "512m" || manager.cpuLimit != "0.5" || manager.pidsLimit != 256 {
+		t.Fatalf("unexpected resource limits: mem=%q cpu=%q pids=%d", manager.memoryLimit, manager.cpuLimit, manager.pidsLimit)
 	}
 }
 
 func TestTerminalExecDockerCreateArgs(t *testing.T) {
 	containerName := terminalSessionResourceName("session-a")
-	got := terminalExecDockerCreateArgs(containerName, "python:slim", "256m", "1.0", 128)
+	got := terminalExecDockerCreateArgs(containerName, "python:slim", "256m", "1.0", 128, "")
 	want := []string{
 		"create",
 		"--name", containerName,
 		"--label", pythonExecManagedLabel,
 		"--label", terminalExecCapabilityLabel,
 		"--label", pythonExecRuntimeLabel,
-		"--label", terminalExecSessionLabelKey + "=" + terminalSessionIDHash("session-a"),
+		"--label", terminalExecSessionLabelKey + "=" + workerbase.SessionIDHash("session-a"),
 		"--label", terminalExecSchemaLabelKey + "=" + terminalExecSchemaVersion,
 		"--memory", "256m",
 		"--cpus", "1.0",
@@ -560,9 +443,9 @@ func TestTerminalSessionExpiryDuringContainerCreationRemovesLateContainer(t *tes
 	})
 	defer manager.Close()
 
-	manager.mu.Lock()
+	manager.pool.Lock()
 	session, err := manager.newSessionLocked("session-expire-during-create", time.Now().Add(50*time.Millisecond))
-	manager.mu.Unlock()
+	manager.pool.Unlock()
 	if err != nil {
 		t.Fatalf("create pending session: %v", err)
 	}
@@ -581,8 +464,8 @@ func TestTerminalSessionExpiryDuringContainerCreationRemovesLateContainer(t *tes
 		if err := <-errCh; err == nil {
 			t.Fatalf("%s unexpectedly succeeded after lease expiry", role)
 		} else {
-			var terminalErr *terminalExecError
-			if !errors.As(err, &terminalErr) || terminalErr.Code() != terminalExecCodeSessionNotFound {
+			var terminalErr *workerbase.CodedError
+			if !errors.As(err, &terminalErr) || terminalErr.Code() != workerbase.CodeSessionNotFound {
 				t.Fatalf("%s expected session_not_found after late create, got %v", role, err)
 			}
 		}
@@ -613,17 +496,17 @@ func TestTerminalSessionLeaseTimerTracksExtension(t *testing.T) {
 
 	oldExpiry := time.Now().Add(500 * time.Millisecond)
 	session := readyTerminalSession("session-lease-timer", "container-lease-timer", oldExpiry, 0)
-	manager.mu.Lock()
-	manager.sessions[session.sessionID] = session
+	manager.pool.Lock()
+	manager.pool.PutLocked(session.sessionID, session)
 	manager.scheduleSessionLeaseTimerLocked(session)
-	manager.mu.Unlock()
+	manager.pool.Unlock()
 
 	time.Sleep(100 * time.Millisecond)
 	newExpiry := time.Now().Add(900 * time.Millisecond)
-	manager.mu.Lock()
+	manager.pool.Lock()
 	session.leaseExpiresAt = newExpiry
 	manager.scheduleSessionLeaseTimerLocked(session)
-	manager.mu.Unlock()
+	manager.pool.Unlock()
 
 	waitUntilOldExpiry := time.Until(oldExpiry.Add(150 * time.Millisecond))
 	if waitUntilOldExpiry > 0 {
@@ -645,9 +528,9 @@ func TestTerminalSessionLeaseTimerTracksExtension(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatalf("lease timer did not remove the expired session container")
 	}
-	manager.mu.Lock()
-	_, stillPresent := manager.sessions[session.sessionID]
-	manager.mu.Unlock()
+	manager.pool.Lock()
+	_, stillPresent := manager.pool.GetLocked(session.sessionID)
+	manager.pool.Unlock()
 	if stillPresent {
 		t.Fatalf("lease timer left the expired session registered")
 	}
@@ -681,7 +564,7 @@ func TestTerminalSessionProxyTargetCachesContainerIP(t *testing.T) {
 	})
 	defer manager.Close()
 
-	created, err := manager.Execute(context.Background(), terminalExecRequest{Command: "start-service"})
+	created, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{Command: "start-service"})
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
@@ -703,7 +586,7 @@ func TestTerminalSessionProxyTargetCachesContainerIP(t *testing.T) {
 }
 
 func TestTerminalExecDockerCreateArgsWithProxyNetwork(t *testing.T) {
-	got := terminalExecDockerCreateArgsWithNetwork("container-a", "python:slim", "256m", "1.0", 128, terminalProxyDockerNetwork)
+	got := terminalExecDockerCreateArgs("container-a", "python:slim", "256m", "1.0", 128, terminalProxyDockerNetwork)
 	if network := argValue(got, "--network"); network != terminalProxyDockerNetwork {
 		t.Fatalf("expected proxy network %q, got %q in %#v", terminalProxyDockerNetwork, network, got)
 	}
@@ -715,13 +598,13 @@ func TestTerminalSessionManagerRenewLeaseIsMonotonic(t *testing.T) {
 	})
 	defer manager.Close()
 	oldExpiry := time.Now().Add(10 * time.Second)
-	manager.mu.Lock()
+	manager.pool.Lock()
 	session := readyTerminalSession("session-renew", "container-renew", oldExpiry, 0)
-	manager.sessions[session.sessionID] = session
+	manager.pool.PutLocked(session.sessionID, session)
 	manager.scheduleSessionLeaseTimerLocked(session)
-	manager.mu.Unlock()
+	manager.pool.Unlock()
 
-	result, err := manager.RenewLease(context.Background(), terminalLeaseRenewPayload{SessionID: "session-renew", LeaseTTLSec: 120})
+	result, err := manager.RenewLease(context.Background(), workerbase.TerminalLeaseRenewPayload{SessionID: "session-renew", LeaseTTLSec: 120})
 	if err != nil {
 		t.Fatalf("renew lease: %v", err)
 	}
@@ -729,7 +612,7 @@ func TestTerminalSessionManagerRenewLeaseIsMonotonic(t *testing.T) {
 		t.Fatalf("unexpected renewal result: %#v", result)
 	}
 	firstExpiry := result.LeaseExpiresUnixMS
-	result, err = manager.RenewLease(context.Background(), terminalLeaseRenewPayload{SessionID: "session-renew", LeaseTTLSec: 1})
+	result, err = manager.RenewLease(context.Background(), workerbase.TerminalLeaseRenewPayload{SessionID: "session-renew", LeaseTTLSec: 1})
 	if err != nil {
 		t.Fatalf("renew with shorter lease: %v", err)
 	}

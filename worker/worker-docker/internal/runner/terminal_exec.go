@@ -13,55 +13,31 @@ import (
 	"github.com/onlyboxes/onlyboxes/api/uuidv4"
 	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
+	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
 )
 
 const (
-	terminalExecCapabilityName           = workerbase.CapTerminalExec
-	terminalExecCapabilityDeclared       = workerbase.CapTerminalExecDeclared
-	terminalLeaseRenewCapabilityName     = workerbase.CapTerminalLeaseRenew
-	terminalLeaseRenewCapabilityDeclared = workerbase.CapTerminalLeaseRenewDeclared
-	terminalExecContainerPrefix          = "onlyboxes-terminal-v1-"
-	terminalExecCapabilityLabel          = "onlyboxes.capability=terminalExec"
-	terminalExecSessionLabelKey          = "onlyboxes.session_id_hash"
-	terminalExecSchemaLabelKey           = "onlyboxes.schema_version"
-	terminalExecSchemaVersion            = "1"
-	terminalExecIdleCommand              = "while true; do sleep 3600; done"
-	terminalExecCleanupTimeout           = 3 * time.Second
-	terminalExecInspectTimeout           = 2 * time.Second
-	terminalExecJanitorInterval          = 5 * time.Second
-	terminalExecNoSessionMessage         = "session not found"
-	terminalExecBusyMessage              = "session is busy"
-	terminalExecCapacityMessage          = "terminal session capacity exceeded"
-	terminalExecNotReadyMessage          = "terminal executor is unavailable"
+	terminalExecContainerPrefix  = "onlyboxes-terminal-v1-"
+	terminalExecCapabilityLabel  = "onlyboxes.capability=terminalExec"
+	terminalExecSessionLabelKey  = "onlyboxes.session_id_hash"
+	terminalExecSchemaLabelKey   = "onlyboxes.schema_version"
+	terminalExecSchemaVersion    = "1"
+	terminalExecIdleCommand      = "while true; do sleep 3600; done"
+	terminalExecCleanupTimeout   = 3 * time.Second
+	terminalExecInspectTimeout   = 2 * time.Second
+	terminalExecJanitorInterval  = 5 * time.Second
+	terminalExecNoSessionMessage = "session not found"
+	terminalExecBusyMessage      = "session is busy"
+	terminalExecCapacityMessage  = "terminal session capacity exceeded"
+	terminalExecNotReadyMessage  = "terminal executor is unavailable"
 
 	// defaultTerminalSessionMaxInflight keeps one command per session, matching
 	// the behaviour before per-session concurrency became configurable.
 	defaultTerminalSessionMaxInflight = 1
 )
 
-const (
-	terminalExecCodeSessionNotFound         = workerbase.CodeSessionNotFound
-	terminalExecCodeSessionBusy             = workerbase.CodeSessionBusy
-	terminalExecCodeSessionCapacityExceeded = workerbase.CodeSessionCapacityExceeded
-	terminalExecCodeInvalidPayload          = workerbase.CodeInvalidPayload
-)
-
-type terminalExecRequest struct {
-	volumeproto.Mount
-	Command         string `json:"command"`
-	SessionID       string `json:"session_id,omitempty"`
-	CreateIfMissing bool   `json:"create_if_missing,omitempty"`
-	LeaseTTLSec     *int   `json:"lease_ttl_sec,omitempty"`
-}
-
-type terminalExecRunResult = workerbase.TerminalExecResult
-type terminalLeaseRenewPayload = workerbase.TerminalLeaseRenewPayload
-type terminalLeaseRenewResult = workerbase.TerminalLeaseRenewResult
-type terminalExecError = workerbase.CodedError
-
-var newTerminalExecError = workerbase.NewCodedError
-
 type terminalSession struct {
+	workerbase.SessionState
 	volumeKey, volumeLease string
 	cleanupMu              sync.Mutex
 	sessionID              string
@@ -71,19 +47,6 @@ type terminalSession struct {
 	leaseTimer             *time.Timer
 	proxyCtx               context.Context
 	proxyCancel            context.CancelFunc
-
-	// inflight counts commands currently executing against this session and
-	// controls deferred cleanup for non-lease failures.
-	inflight int
-	// destroying stops the session accepting new commands. Non-lease failures
-	// wait for inflight to drain; lease expiry is an immediate hard boundary.
-	destroying bool
-	// ready is closed once container creation finished; initErr carries the
-	// outcome. Callers that did not create the session must wait on it before
-	// touching the container.
-	ready            chan struct{}
-	initErr          error
-	capacityReserved bool
 }
 
 type terminalSessionManagerConfig struct {
@@ -111,40 +74,24 @@ type terminalSessionManagerConfig struct {
 
 type terminalSessionManager struct {
 	workerID        string
-	mu              sync.Mutex
-	sessions        map[string]*terminalSession
+	pool            *workerbase.SessionPool[*terminalSession]
 	retiringVolumes map[string]*terminalSession
 
-	lease                     workerbase.LeasePolicy
-	outputLimitBytes          int
-	exportMaxBytes            int
-	dockerImage               string
-	memoryLimit               string
-	cpuLimit                  string
-	pidsLimit                 int
-	dockerNetwork             string
-	sessionMaxInflight        int
-	maxActiveSessions         int
-	activeSessionReservations int
-	preserveOnClose           bool
-
-	stopCh    chan struct{}
-	doneCh    chan struct{}
-	createWG  sync.WaitGroup
-	cleanupWG sync.WaitGroup
-	closed    bool
-	closeOnce sync.Once
+	lease            workerbase.LeasePolicy
+	outputLimitBytes int
+	exportMaxBytes   int
+	dockerImage      string
+	memoryLimit      string
+	cpuLimit         string
+	pidsLimit        int
+	dockerNetwork    string
 }
 
 func (m *terminalSessionManager) ActiveSessionCount() int32 {
 	if m == nil {
 		return 0
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	return int32(m.activeSessionReservations)
+	return m.pool.ActiveSessionCount()
 }
 
 func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessionManager {
@@ -154,19 +101,19 @@ func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessio
 	}
 	dockerImage := strings.TrimSpace(cfg.DockerImage)
 	if dockerImage == "" {
-		dockerImage = defaultTerminalExecDockerImage
+		dockerImage = config.DefaultTerminalExecDockerImage
 	}
 	memoryLimit := strings.TrimSpace(cfg.MemoryLimit)
 	if memoryLimit == "" {
-		memoryLimit = defaultTerminalExecMemoryLimit
+		memoryLimit = config.DefaultTerminalExecMemoryLimit
 	}
 	cpuLimit := strings.TrimSpace(cfg.CPULimit)
 	if cpuLimit == "" {
-		cpuLimit = defaultTerminalExecCPULimit
+		cpuLimit = config.DefaultTerminalExecCPULimit
 	}
 	pidsLimit := cfg.PidsLimit
 	if pidsLimit <= 0 {
-		pidsLimit = defaultTerminalExecPidsLimit
+		pidsLimit = config.DefaultTerminalExecPidsLimit
 	}
 	sessionMaxInflight := cfg.SessionMaxInflight
 	if sessionMaxInflight <= 0 {
@@ -174,24 +121,39 @@ func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessio
 	}
 
 	manager := &terminalSessionManager{
-		workerID:           cfg.WorkerID,
-		sessions:           make(map[string]*terminalSession),
-		retiringVolumes:    make(map[string]*terminalSession),
-		lease:              workerbase.NewLeasePolicy(cfg.LeaseMinSec, cfg.LeaseMaxSec, cfg.LeaseDefaultSec, 60),
-		outputLimitBytes:   outputLimitBytes,
-		exportMaxBytes:     cfg.ExportMaxBytes,
-		dockerImage:        dockerImage,
-		memoryLimit:        memoryLimit,
-		cpuLimit:           cpuLimit,
-		pidsLimit:          pidsLimit,
-		dockerNetwork:      strings.TrimSpace(cfg.DockerNetwork),
-		sessionMaxInflight: sessionMaxInflight,
-		maxActiveSessions:  max(cfg.MaxActiveSessions, 0),
-		preserveOnClose:    cfg.PreserveOnClose,
-		stopCh:             make(chan struct{}),
-		doneCh:             make(chan struct{}),
+		workerID:         cfg.WorkerID,
+		retiringVolumes:  make(map[string]*terminalSession),
+		lease:            workerbase.NewLeasePolicy(cfg.LeaseMinSec, cfg.LeaseMaxSec, cfg.LeaseDefaultSec, 60),
+		outputLimitBytes: outputLimitBytes,
+		exportMaxBytes:   cfg.ExportMaxBytes,
+		dockerImage:      dockerImage,
+		memoryLimit:      memoryLimit,
+		cpuLimit:         cpuLimit,
+		pidsLimit:        pidsLimit,
+		dockerNetwork:    strings.TrimSpace(cfg.DockerNetwork),
 	}
-	go manager.janitorLoop()
+	manager.pool = workerbase.NewSessionPool(workerbase.SessionPoolConfig[*terminalSession]{
+		MaxActiveSessions:  cfg.MaxActiveSessions,
+		SessionMaxInflight: sessionMaxInflight,
+		PreserveOnClose:    cfg.PreserveOnClose,
+		State:              func(s *terminalSession) *workerbase.SessionState { return &s.SessionState },
+		OnDestroy: func(s *terminalSession) {
+			manager.stopSessionLeaseTimerLocked(s)
+			if s.proxyCancel != nil {
+				s.proxyCancel()
+			}
+		},
+		OnRetire: func(id string, s *terminalSession) {
+			if s.volumeKey != "" {
+				manager.retiringVolumes[id] = s
+			}
+		},
+		Cleanup: manager.cleanupSession,
+	})
+	manager.pool.StartJanitor(terminalExecJanitorInterval, func() {
+		manager.cleanupExpiredSessions()
+		manager.releaseUnusedVolumes()
+	})
 	return manager
 }
 
@@ -199,93 +161,67 @@ func (m *terminalSessionManager) Close() {
 	if m == nil {
 		return
 	}
-
-	m.closeOnce.Do(func() {
-		m.mu.Lock()
-		m.closed = true
-		m.mu.Unlock()
-		close(m.stopCh)
-		<-m.doneCh
-		m.createWG.Wait()
-
-		m.mu.Lock()
-		sessions := make([]*terminalSession, 0, len(m.sessions))
-		for _, session := range m.sessions {
-			if session == nil {
-				continue
-			}
-			m.stopSessionLeaseTimerLocked(session)
-			sessions = append(sessions, session)
-		}
-		m.sessions = make(map[string]*terminalSession)
-		m.mu.Unlock()
-
-		m.cleanupWG.Wait()
-		for _, session := range sessions {
-			if m.preserveOnClose {
-				m.releaseCapacityReservation(session)
-				continue
-			}
-			m.cleanupSession(session)
-		}
-	})
+	m.pool.Close()
 }
 
-func (m *terminalSessionManager) Execute(ctx context.Context, req terminalExecRequest) (terminalExecRunResult, error) {
+func (m *terminalSessionManager) Execute(ctx context.Context, req workerbase.TerminalExecPayload) (workerbase.TerminalExecResult, error) {
 	if m == nil {
-		return terminalExecRunResult{}, newTerminalExecError("execution_failed", terminalExecNotReadyMessage)
+		return workerbase.TerminalExecResult{}, workerbase.NewCodedError("execution_failed", terminalExecNotReadyMessage)
 	}
 
 	command := strings.TrimSpace(req.Command)
 	if command == "" {
-		return terminalExecRunResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "command is required")
+		return workerbase.TerminalExecResult{}, workerbase.NewCodedError(workerbase.CodeInvalidPayload, "command is required")
 	}
 
 	leaseDuration, err := m.lease.Resolve(req.LeaseTTLSec)
 	if err != nil {
-		return terminalExecRunResult{}, err
+		return workerbase.TerminalExecResult{}, err
 	}
 
 	if req.VolumeBackend != "" {
 		if cfg := getVolumeConfig(); cfg.Dir == "" || cfg.Backend != req.VolumeBackend {
 			workerbase.Warnf("volume backend verification failed: configured=%q requested=%q", cfg.Backend, req.VolumeBackend)
-			return terminalExecRunResult{}, newTerminalExecError(volumeproto.CodeUnavailable, "persistent storage is unavailable")
+			return workerbase.TerminalExecResult{}, workerbase.NewCodedError(volumeproto.CodeUnavailable, "persistent storage is unavailable")
 		}
 	}
 	leaseTarget := time.Now().Add(leaseDuration)
 
 	session, created, err := m.claimSession(strings.TrimSpace(req.SessionID), leaseTarget, req.CreateIfMissing, req.VolumeKey)
 	if err != nil {
-		return terminalExecRunResult{}, err
+		return workerbase.TerminalExecResult{}, err
 	}
 
 	if err := m.awaitSessionReady(ctx, session, created); err != nil {
-		return terminalExecRunResult{}, err
+		return workerbase.TerminalExecResult{}, err
 	}
 
 	execResult := runDockerCommand(ctx, terminalExecDockerExecArgs(session.containerName, command)...)
 	if execResult.Err != nil {
 		if errors.Is(execResult.Err, context.DeadlineExceeded) || errors.Is(execResult.Err, context.Canceled) {
-			m.releaseAndDestroySession(session.sessionID)
-			return terminalExecRunResult{}, execResult.Err
+			m.pool.ReleaseAndDestroy(session.sessionID)
+			return workerbase.TerminalExecResult{}, execResult.Err
 		}
-		m.releaseSession(session.sessionID)
-		return terminalExecRunResult{}, fmt.Errorf("docker exec failed: %w", execResult.Err)
+		m.pool.Release(session.sessionID, nil)
+		return workerbase.TerminalExecResult{}, fmt.Errorf("docker exec failed: %w", execResult.Err)
 	}
 
 	if isNoSuchContainerMessage(execResult.Stderr) {
-		m.releaseAndDestroySession(session.sessionID)
-		return terminalExecRunResult{}, newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
+		m.pool.ReleaseAndDestroy(session.sessionID)
+		return workerbase.TerminalExecResult{}, workerbase.NewCodedError(workerbase.CodeSessionNotFound, terminalExecNoSessionMessage)
 	}
 
 	stdout, stdoutTruncated := workerbase.TruncateByBytes(execResult.Stdout, m.outputLimitBytes)
 	stderr, stderrTruncated := workerbase.TruncateByBytes(execResult.Stderr, m.outputLimitBytes)
-	leaseExpiresAt, ok := m.releaseSession(session.sessionID)
+	var leaseExpiresAt time.Time
+	ok := m.pool.Release(session.sessionID, func(s *terminalSession) {
+		leaseExpiresAt = s.leaseExpiresAt
+	})
 	if !ok {
-		return terminalExecRunResult{}, newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
+		return workerbase.TerminalExecResult{}, workerbase.NewCodedError(workerbase.CodeSessionNotFound, terminalExecNoSessionMessage)
 	}
 
-	return terminalExecRunResult{
+	return workerbase.TerminalExecResult{
 		SessionID:          session.sessionID,
 		Created:            created,
 		Stdout:             stdout,
@@ -297,35 +233,35 @@ func (m *terminalSessionManager) Execute(ctx context.Context, req terminalExecRe
 	}, nil
 }
 
-func (m *terminalSessionManager) RenewLease(_ context.Context, req terminalLeaseRenewPayload) (terminalLeaseRenewResult, error) {
+func (m *terminalSessionManager) RenewLease(_ context.Context, req workerbase.TerminalLeaseRenewPayload) (workerbase.TerminalLeaseRenewResult, error) {
 	if m == nil {
-		return terminalLeaseRenewResult{}, newTerminalExecError("execution_failed", terminalExecNotReadyMessage)
+		return workerbase.TerminalLeaseRenewResult{}, workerbase.NewCodedError("execution_failed", terminalExecNotReadyMessage)
 	}
 	sessionID := strings.TrimSpace(req.SessionID)
 	if sessionID == "" {
-		return terminalLeaseRenewResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "session_id is required")
+		return workerbase.TerminalLeaseRenewResult{}, workerbase.NewCodedError(workerbase.CodeInvalidPayload, "session_id is required")
 	}
 	leaseDuration, err := m.lease.Resolve(&req.LeaseTTLSec)
 	if err != nil {
-		return terminalLeaseRenewResult{}, err
+		return workerbase.TerminalLeaseRenewResult{}, err
 	}
 	now := time.Now()
 	leaseTarget := now.Add(leaseDuration)
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		return terminalLeaseRenewResult{}, newTerminalExecError("execution_failed", terminalExecNotReadyMessage)
+	m.pool.Lock()
+	defer m.pool.Unlock()
+	if m.pool.ClosedLocked() {
+		return workerbase.TerminalLeaseRenewResult{}, workerbase.NewCodedError("execution_failed", terminalExecNotReadyMessage)
 	}
-	session, ok := m.sessions[sessionID]
-	if !ok || session == nil || session.destroying || !session.leaseExpiresAt.After(now) {
-		return terminalLeaseRenewResult{}, newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
+	session, ok := m.pool.GetLocked(sessionID)
+	if !ok || session == nil || session.Destroying || !session.leaseExpiresAt.After(now) {
+		return workerbase.TerminalLeaseRenewResult{}, workerbase.NewCodedError(workerbase.CodeSessionNotFound, terminalExecNoSessionMessage)
 	}
 	if session.leaseExpiresAt.Before(leaseTarget) {
 		session.leaseExpiresAt = leaseTarget
 		m.scheduleSessionLeaseTimerLocked(session)
 	}
-	return terminalLeaseRenewResult{
+	return workerbase.TerminalLeaseRenewResult{
 		SessionID:          sessionID,
 		LeaseExpiresUnixMS: session.leaseExpiresAt.UnixMilli(),
 	}, nil
@@ -338,7 +274,7 @@ func (m *terminalSessionManager) createAndStartContainer(ctx context.Context, se
 		path, err := m.acquireVolume(ctx, session)
 		if err != nil {
 			workerbase.Warnf("volume acquisition failed: key=%s err=%v", session.volumeKey, err)
-			return "", newTerminalExecError(volumeproto.CodeUnavailable, "persistent volume could not be acquired")
+			return "", workerbase.NewCodedError(volumeproto.CodeUnavailable, "persistent volume could not be acquired")
 		}
 		volumeArgs = []string{
 			"--label", volumeKeyLabel + "=" + session.volumeKey,
@@ -346,7 +282,7 @@ func (m *terminalSessionManager) createAndStartContainer(ctx context.Context, se
 			"--mount", "type=bind,source=" + path + ",target=/workspace",
 		}
 	}
-	args := terminalExecDockerCreateArgsWithNetwork(
+	args := terminalExecDockerCreateArgs(
 		containerName,
 		m.dockerImage,
 		m.memoryLimit,
@@ -365,11 +301,11 @@ func (m *terminalSessionManager) createAndStartContainer(ctx context.Context, se
 
 	startResult := runDockerCommand(ctx, terminalExecDockerStartArgs(containerName)...)
 	if startResult.Err != nil {
-		m.forceRemoveContainer(containerName)
+		forceRemoveContainer("terminalExec", containerName, terminalExecCleanupTimeout)
 		return "", fmt.Errorf("docker start failed: %w", startResult.Err)
 	}
 	if startResult.ExitCode != 0 {
-		m.forceRemoveContainer(containerName)
+		forceRemoveContainer("terminalExec", containerName, terminalExecCleanupTimeout)
 		return "", fmt.Errorf("docker start failed: %s", dockerCommandFailureMessage("exit code", startResult.ExitCode, startResult.Stderr))
 	}
 	if m.dockerNetwork == "" {
@@ -377,50 +313,17 @@ func (m *terminalSessionManager) createAndStartContainer(ctx context.Context, se
 	}
 	containerIP, err := inspectTerminalContainerIP(ctx, containerName, m.dockerNetwork)
 	if err != nil {
-		m.forceRemoveContainer(containerName)
+		forceRemoveContainer("terminalExec", containerName, terminalExecCleanupTimeout)
 		return "", err
 	}
 	return containerIP, nil
 }
 
-func (m *terminalSessionManager) janitorLoop() {
-	ticker := time.NewTicker(terminalExecJanitorInterval)
-	defer ticker.Stop()
-	defer close(m.doneCh)
-
-	for {
-		select {
-		case <-m.stopCh:
-			return
-		case <-ticker.C:
-			m.cleanupExpiredSessions()
-			m.releaseUnusedVolumes()
-		}
-	}
-}
-
 func (m *terminalSessionManager) cleanupExpiredSessions() {
 	now := time.Now()
-	expired := make([]*terminalSession, 0)
-
-	m.mu.Lock()
-	for _, session := range m.sessions {
-		if session == nil || session.destroying {
-			continue
-		}
-		if session.leaseExpiresAt.After(now) {
-			continue
-		}
-		m.markDestroyingLocked(session)
-		expired = append(expired, session)
-		m.cleanupWG.Add(1)
-		m.retireSessionLocked(session)
-	}
-	m.mu.Unlock()
-
-	for _, session := range expired {
-		m.cleanupTrackedSession(session)
-	}
+	m.pool.CleanupExpired(func(session *terminalSession, _ *workerbase.SessionState) bool {
+		return !session.leaseExpiresAt.After(now)
+	})
 }
 
 func (m *terminalSessionManager) expireSessionLease(session *terminalSession) {
@@ -429,35 +332,27 @@ func (m *terminalSessionManager) expireSessionLease(session *terminalSession) {
 	}
 
 	now := time.Now()
-	m.mu.Lock()
-	current, ok := m.sessions[session.sessionID]
-	if m.closed || !ok || current != session || session.destroying {
-		m.mu.Unlock()
+	m.pool.Lock()
+	current, ok := m.pool.GetLocked(session.sessionID)
+	if m.pool.ClosedLocked() || !ok || current != session || session.Destroying {
+		m.pool.Unlock()
 		return
 	}
 	if session.leaseExpiresAt.After(now) {
 		m.scheduleSessionLeaseTimerLocked(session)
-		m.mu.Unlock()
+		m.pool.Unlock()
 		return
 	}
-	m.markDestroyingLocked(session)
-	m.retireSessionLocked(session)
-	m.cleanupWG.Add(1)
-	m.mu.Unlock()
+	m.pool.MarkDestroyingLocked(session)
+	m.pool.RetireLocked(session.sessionID, session)
+	m.pool.AddCleanup()
+	m.pool.Unlock()
 
-	m.cleanupTrackedSession(session)
-}
-
-func (m *terminalSessionManager) markDestroyingLocked(session *terminalSession) {
-	session.destroying = true
-	m.stopSessionLeaseTimerLocked(session)
-	if session.proxyCancel != nil {
-		session.proxyCancel()
-	}
+	m.pool.RunCleanup(session)
 }
 
 func (m *terminalSessionManager) scheduleSessionLeaseTimerLocked(session *terminalSession) {
-	if m == nil || session == nil || m.closed || session.destroying {
+	if m == nil || session == nil || m.pool.ClosedLocked() || session.Destroying {
 		return
 	}
 	if session.leaseTimer != nil {
@@ -499,14 +394,14 @@ func (m *terminalSessionManager) ResolveProxyTarget(ctx context.Context, session
 		ctx = context.Background()
 	}
 
-	m.mu.Lock()
-	session, ok := m.sessions[sessionID]
-	if !ok || session == nil || session.destroying {
-		m.mu.Unlock()
+	m.pool.Lock()
+	session, ok := m.pool.GetLocked(sessionID)
+	if !ok || session == nil || session.Destroying {
+		m.pool.Unlock()
 		return terminalProxyTarget{}, errTerminalProxySessionNotFound
 	}
-	ready := session.ready
-	m.mu.Unlock()
+	ready := session.Ready
+	m.pool.Unlock()
 
 	select {
 	case <-ctx.Done():
@@ -517,25 +412,23 @@ func (m *terminalSessionManager) ResolveProxyTarget(ctx context.Context, session
 	if now.IsZero() {
 		now = time.Now()
 	}
-	var expired *terminalSession
-	m.mu.Lock()
-	current, ok := m.sessions[sessionID]
-	if !ok || current != session || session.destroying || session.initErr != nil {
-		m.mu.Unlock()
+	m.pool.Lock()
+	current, ok := m.pool.GetLocked(sessionID)
+	if !ok || current != session || session.Destroying || session.InitErr != nil {
+		m.pool.Unlock()
 		return terminalProxyTarget{}, errTerminalProxySessionNotFound
 	}
 	if !session.leaseExpiresAt.After(now) {
-		m.markDestroyingLocked(session)
-		m.retireSessionLocked(session)
-		m.cleanupWG.Add(1)
-		expired = session
-		m.mu.Unlock()
-		go m.cleanupTrackedSession(expired)
+		m.pool.MarkDestroyingLocked(session)
+		m.pool.RetireLocked(session.sessionID, session)
+		m.pool.AddCleanup()
+		m.pool.Unlock()
+		go m.pool.RunCleanup(session)
 		return terminalProxyTarget{}, errTerminalProxySessionNotFound
 	}
 	address, err := netip.ParseAddr(strings.TrimSpace(session.containerIP))
 	if err != nil || address.IsUnspecified() {
-		m.mu.Unlock()
+		m.pool.Unlock()
 		return terminalProxyTarget{}, errTerminalProxySessionNotFound
 	}
 	sessionContext := session.proxyCtx
@@ -546,7 +439,7 @@ func (m *terminalSessionManager) ResolveProxyTarget(ctx context.Context, session
 		IP:             address.Unmap().String(),
 		SessionContext: sessionContext,
 	}
-	m.mu.Unlock()
+	m.pool.Unlock()
 	return target, nil
 }
 
@@ -584,15 +477,15 @@ func (m *terminalSessionManager) claimSession(
 	createIfMissing bool,
 	volumeKey string,
 ) (*terminalSession, bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.pool.Lock()
+	defer m.pool.Unlock()
 
-	if m.closed {
-		return nil, false, newTerminalExecError("execution_failed", terminalExecNotReadyMessage)
+	if m.pool.ClosedLocked() {
+		return nil, false, workerbase.NewCodedError("execution_failed", terminalExecNotReadyMessage)
 	}
 
 	if volumeKey != "" && !volumeproto.IsValidKey(volumeKey) {
-		return nil, false, newTerminalExecError(terminalExecCodeInvalidPayload, "invalid volume_key")
+		return nil, false, workerbase.NewCodedError(workerbase.CodeInvalidPayload, "invalid volume_key")
 	}
 	if sessionID == "" {
 		sessionID = uuidv4.NewString()
@@ -600,17 +493,17 @@ func (m *terminalSessionManager) claimSession(
 	}
 
 	if m.retiringVolumes[sessionID] != nil {
-		return nil, false, newTerminalExecError(terminalExecCodeSessionBusy, "volume release pending")
+		return nil, false, workerbase.NewCodedError(workerbase.CodeSessionBusy, "volume release pending")
 	}
-	existing, ok := m.sessions[sessionID]
-	if ok && existing != nil && !existing.destroying {
+	existing, ok := m.pool.GetLocked(sessionID)
+	if ok && existing != nil && !existing.Destroying {
 		if volumeKey != "" && existing.volumeKey != volumeKey {
-			return nil, false, newTerminalExecError(terminalExecCodeInvalidPayload, "session volume mismatch")
+			return nil, false, workerbase.NewCodedError(workerbase.CodeInvalidPayload, "session volume mismatch")
 		}
-		if existing.inflight >= m.sessionMaxInflight {
-			return nil, false, newTerminalExecError(terminalExecCodeSessionBusy, terminalExecBusyMessage)
+		if existing.Inflight >= m.pool.SessionMaxInflight() {
+			return nil, false, workerbase.NewCodedError(workerbase.CodeSessionBusy, terminalExecBusyMessage)
 		}
-		existing.inflight++
+		existing.Inflight++
 		if existing.leaseExpiresAt.Before(leaseTarget) {
 			existing.leaseExpiresAt = leaseTarget
 			m.scheduleSessionLeaseTimerLocked(existing)
@@ -620,8 +513,8 @@ func (m *terminalSessionManager) claimSession(
 
 	// Sessions pending destruction still own their id, so they are reported as
 	// missing rather than being silently replaced.
-	if !createIfMissing || (ok && existing != nil && existing.destroying) {
-		return nil, false, newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
+	if !createIfMissing || (ok && existing != nil && existing.Destroying) {
+		return nil, false, workerbase.NewCodedError(workerbase.CodeSessionNotFound, terminalExecNoSessionMessage)
 	}
 
 	session, err := m.newSessionLocked(sessionID, leaseTarget)
@@ -632,30 +525,29 @@ func (m *terminalSessionManager) claimSession(
 }
 
 func (m *terminalSessionManager) newSessionLocked(sessionID string, leaseTarget time.Time) (*terminalSession, error) {
-	if m.maxActiveSessions > 0 && m.activeSessionReservations >= m.maxActiveSessions {
-		return nil, newTerminalExecError(
-			terminalExecCodeSessionCapacityExceeded,
+	if !m.pool.CapacityAvailableLocked() {
+		return nil, workerbase.NewCodedError(
+			workerbase.CodeSessionCapacityExceeded,
 			terminalExecCapacityMessage,
 		)
 	}
 
-	containerName := terminalSessionResourceName(sessionID)
-
 	proxyCtx, proxyCancel := context.WithCancel(context.Background())
 	session := &terminalSession{
-		sessionID:        sessionID,
-		containerName:    containerName,
-		leaseExpiresAt:   leaseTarget,
-		inflight:         1,
-		ready:            make(chan struct{}),
-		capacityReserved: true,
-		proxyCtx:         proxyCtx,
-		proxyCancel:      proxyCancel,
+		SessionState: workerbase.SessionState{
+			Inflight: 1,
+			Ready:    make(chan struct{}),
+		},
+		sessionID:      sessionID,
+		containerName:  terminalSessionResourceName(sessionID),
+		leaseExpiresAt: leaseTarget,
+		proxyCtx:       proxyCtx,
+		proxyCancel:    proxyCancel,
 	}
-	m.sessions[sessionID] = session
-	m.activeSessionReservations++
+	m.pool.PutLocked(sessionID, session)
+	m.pool.ReserveCapacityLocked(session)
 	m.scheduleSessionLeaseTimerLocked(session)
-	m.createWG.Add(1)
+	m.pool.AddCreate()
 	return session, nil
 }
 
@@ -664,37 +556,37 @@ func (m *terminalSessionManager) newSessionLocked(sessionID string, leaseTarget 
 // the container exists, so no command runs against a half-built session.
 func (m *terminalSessionManager) awaitSessionReady(ctx context.Context, session *terminalSession, created bool) error {
 	if created {
-		defer m.createWG.Done()
+		defer m.pool.DoneCreate()
 		containerIP, err := m.createAndStartContainer(ctx, session)
 		session.containerIP = containerIP
-		session.initErr = err
-		close(session.ready)
+		session.InitErr = err
+		close(session.Ready)
 		if err != nil {
-			m.releaseAndDestroySession(session.sessionID)
+			m.pool.ReleaseAndDestroy(session.sessionID)
 			return err
 		}
 
 		if !m.sessionIsActive(session) {
 			m.cleanupInactiveCreatedSession(session)
-			return newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
+			return workerbase.NewCodedError(workerbase.CodeSessionNotFound, terminalExecNoSessionMessage)
 		}
 		return nil
 	}
 
 	select {
-	case <-session.ready:
+	case <-session.Ready:
 	case <-ctx.Done():
-		m.releaseSession(session.sessionID)
+		m.pool.Release(session.sessionID, nil)
 		return ctx.Err()
 	}
 
-	// Safe without the lock: initErr is written before ready is closed.
-	if session.initErr != nil {
-		m.releaseSession(session.sessionID)
-		return session.initErr
+	// Safe without the lock: InitErr is written before Ready is closed.
+	if session.InitErr != nil {
+		m.pool.Release(session.sessionID, nil)
+		return session.InitErr
 	}
 	if !m.sessionIsActive(session) {
-		return newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
+		return workerbase.NewCodedError(workerbase.CodeSessionNotFound, terminalExecNoSessionMessage)
 	}
 	return nil
 }
@@ -703,14 +595,14 @@ func (m *terminalSessionManager) cleanupInactiveCreatedSession(session *terminal
 	if m == nil || session == nil {
 		return
 	}
-	m.mu.Lock()
-	current, owned := m.sessions[session.sessionID]
+	m.pool.Lock()
+	current, owned := m.pool.GetLocked(session.sessionID)
 	owned = owned && current == session
 	if owned {
-		m.retireSessionLocked(session)
-		m.markDestroyingLocked(session)
+		m.pool.MarkDestroyingLocked(session)
+		m.pool.RetireLocked(session.sessionID, session)
 	}
-	m.mu.Unlock()
+	m.pool.Unlock()
 
 	if owned {
 		m.cleanupSession(session)
@@ -718,7 +610,7 @@ func (m *terminalSessionManager) cleanupInactiveCreatedSession(session *terminal
 	}
 	// An expiry cleanup may have run before docker create completed.
 	if session.volumeKey == "" {
-		m.forceRemoveContainer(session.containerName)
+		forceRemoveContainer("terminalExec", session.containerName, terminalExecCleanupTimeout)
 	}
 }
 
@@ -726,63 +618,10 @@ func (m *terminalSessionManager) sessionIsActive(session *terminalSession) bool 
 	if m == nil || session == nil {
 		return false
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	current, ok := m.sessions[session.sessionID]
-	return ok && current == session && !session.destroying && !m.closed
-}
-
-func (m *terminalSessionManager) releaseSession(sessionID string) (time.Time, bool) {
-	return m.releaseSessionInner(sessionID, false)
-}
-
-func (m *terminalSessionManager) releaseAndDestroySession(sessionID string) {
-	_, _ = m.releaseSessionInner(sessionID, true)
-}
-
-func (m *terminalSessionManager) releaseSessionInner(sessionID string, destroy bool) (time.Time, bool) {
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return time.Time{}, false
-	}
-
-	m.mu.Lock()
-	session, ok := m.sessions[sessionID]
-	if !ok || session == nil {
-		m.mu.Unlock()
-		return time.Time{}, false
-	}
-	if destroy {
-		m.markDestroyingLocked(session)
-	}
-	if session.inflight > 0 {
-		session.inflight--
-	}
-	leaseExpiresAt := session.leaseExpiresAt
-	var retired *terminalSession
-	if session.destroying && session.inflight == 0 {
-		m.retireSessionLocked(session)
-		m.cleanupWG.Add(1)
-		retired = session
-	}
-	m.mu.Unlock()
-
-	if retired != nil {
-		m.cleanupTrackedSession(retired)
-	}
-	return leaseExpiresAt, true
-}
-
-func (m *terminalSessionManager) retireSessionLocked(session *terminalSession) {
-	delete(m.sessions, session.sessionID)
-	if session.volumeKey != "" {
-		m.retiringVolumes[session.sessionID] = session
-	}
-}
-
-func (m *terminalSessionManager) cleanupTrackedSession(session *terminalSession) {
-	defer m.cleanupWG.Done()
-	m.cleanupSession(session)
+	m.pool.Lock()
+	defer m.pool.Unlock()
+	current, ok := m.pool.GetLocked(session.sessionID)
+	return ok && current == session && !session.Destroying && !m.pool.ClosedLocked()
 }
 
 func (m *terminalSessionManager) cleanupSession(session *terminalSession) {
@@ -793,17 +632,17 @@ func (m *terminalSessionManager) cleanupSession(session *terminalSession) {
 		session.proxyCancel()
 	}
 	if session.volumeKey != "" {
-		<-session.ready
+		<-session.Ready
 		session.cleanupMu.Lock()
 		defer session.cleanupMu.Unlock()
-		m.mu.Lock()
-		reserved := session.capacityReserved
-		m.mu.Unlock()
+		m.pool.Lock()
+		reserved := session.CapacityReserved
+		m.pool.Unlock()
 		if !reserved {
 			return
 		}
 	}
-	removed := m.forceRemoveContainer(session.containerName)
+	removed := forceRemoveContainer("terminalExec", session.containerName, terminalExecCleanupTimeout)
 	if session.volumeLease != "" && (!removed || !releaseUnusedVolume(session.volumeLease)) {
 		return
 	}
@@ -814,49 +653,16 @@ func (m *terminalSessionManager) releaseCapacityReservation(session *terminalSes
 	if session == nil {
 		return
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if !session.capacityReserved {
+	m.pool.Lock()
+	defer m.pool.Unlock()
+	if !session.CapacityReserved {
 		return
 	}
 	delete(m.retiringVolumes, session.sessionID)
-	session.capacityReserved = false
-	if m.activeSessionReservations > 0 {
-		m.activeSessionReservations--
-	}
+	m.pool.ReleaseReservationLocked(session)
 }
 
-func (m *terminalSessionManager) forceRemoveContainer(containerName string) bool {
-	containerName = strings.TrimSpace(containerName)
-	if containerName == "" {
-		return false
-	}
-
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), terminalExecCleanupTimeout)
-	defer cancel()
-
-	result := runDockerCommand(cleanupCtx, pythonExecDockerRemoveArgs(containerName)...)
-	if result.Err != nil {
-		workerbase.Warnf("terminalExec cleanup failed: container=%s err=%v", containerName, result.Err)
-		return false
-	}
-	if result.ExitCode != 0 && !isNoSuchContainerMessage(result.Stderr) {
-		workerbase.Warnf(
-			"terminalExec cleanup failed: container=%s %s",
-			containerName,
-			dockerCommandFailureMessage("exit code", result.ExitCode, result.Stderr),
-		)
-		return false
-	}
-	return true
-}
-
-func terminalExecDockerCreateArgs(containerName string, dockerImage string, memoryLimit string, cpuLimit string, pidsLimit int) []string {
-	return terminalExecDockerCreateArgsWithNetwork(containerName, dockerImage, memoryLimit, cpuLimit, pidsLimit, "")
-}
-
-func terminalExecDockerCreateArgsWithNetwork(containerName string, dockerImage string, memoryLimit string, cpuLimit string, pidsLimit int, dockerNetwork string, extraFlags ...string) []string {
+func terminalExecDockerCreateArgs(containerName, dockerImage, memoryLimit, cpuLimit string, pidsLimit int, dockerNetwork string, extraFlags ...string) []string {
 	sessionHash := strings.TrimPrefix(strings.TrimSpace(containerName), terminalExecContainerPrefix)
 	args := []string{
 		"create",
@@ -890,10 +696,6 @@ func terminalExecDockerExecArgs(containerName string, command string) []string {
 	return []string{"exec", containerName, "sh", "-lc", command}
 }
 
-func terminalSessionIDHash(sessionID string) string {
-	return workerbase.SessionIDHash(sessionID)
-}
-
 func terminalSessionResourceName(sessionID string) string {
-	return terminalExecContainerPrefix + terminalSessionIDHash(sessionID)
+	return terminalExecContainerPrefix + workerbase.SessionIDHash(sessionID)
 }

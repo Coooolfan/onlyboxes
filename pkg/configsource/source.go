@@ -3,6 +3,7 @@ package configsource
 import (
 	"encoding/json"
 	"log"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -130,15 +131,7 @@ func (s Source) Percent(key string, defaultValue int) int {
 }
 
 func (s Source) BoundedInt(key string, defaultValue, minValue, maxValue int) int {
-	value := strings.TrimSpace(s.Get(key))
-	if value == "" {
-		return defaultValue
-	}
-	parsed, err := strconv.Atoi(value)
-	if err != nil || parsed < minValue || parsed > maxValue {
-		return defaultValue
-	}
-	return parsed
+	return parseBoundedInt(s.Get(key), defaultValue, minValue, maxValue)
 }
 
 func (s Source) BoolValue(key string, defaultValue bool) bool {
@@ -153,11 +146,8 @@ func (s Source) BoolValue(key string, defaultValue bool) bool {
 }
 
 func (s Source) OneOf(key, defaultValue string, allowed ...string) string {
-	value := strings.ToLower(strings.TrimSpace(s.Get(key)))
-	for _, candidate := range allowed {
-		if value == candidate {
-			return value
-		}
+	if value := strings.ToLower(strings.TrimSpace(s.Get(key))); slices.Contains(allowed, value) {
+		return value
 	}
 	return defaultValue
 }
@@ -171,19 +161,19 @@ func (s Source) LogFormat(key, defaultValue string) string {
 }
 
 func PositiveIntValue(raw string, fallback int) int {
-	value, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || value <= 0 {
-		return fallback
-	}
-	return value
+	return parseBoundedInt(raw, fallback, 1, math.MaxInt)
 }
 
-// DefaultCallTimeoutSec returns ceil(2.5 * heartbeatSec) without floating point.
-func DefaultCallTimeoutSec(heartbeatSec, defaultHeartbeatSec int) int {
-	if heartbeatSec <= 0 {
-		heartbeatSec = defaultHeartbeatSec
+func parseBoundedInt(raw string, defaultValue, minValue, maxValue int) int {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return defaultValue
 	}
-	return (heartbeatSec*5 + 1) / 2
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed < minValue || parsed > maxValue {
+		return defaultValue
+	}
+	return parsed
 }
 
 // SplitStringList accepts either a JSON string array (as emitted by TOML
@@ -269,11 +259,7 @@ func flatten(raw map[string]any) map[string]string {
 }
 
 func flattenInto(values map[string]string, prefix string, table map[string]any) {
-	keys := make([]string, 0, len(table))
-	for key := range table {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
+	keys := slices.Sorted(maps.Keys(table))
 
 	fullKeyFor := func(key string) string {
 		fullKey := strings.ToLower(key)
@@ -307,18 +293,15 @@ func encodeValue(value any) (string, bool) {
 		return strconv.FormatFloat(typed, 'f', -1, 64), true
 	case time.Time:
 		return typed.Format(time.RFC3339Nano), true
-	case []any:
-		if len(typed) == 0 {
+	case []any, []map[string]any:
+		payload, err := json.Marshal(typed)
+		if err != nil {
+			return "", false
+		}
+		if string(payload) == "null" {
 			return "[]", true
 		}
-		payload, err := json.Marshal(typed)
-		return string(payload), err == nil
-	case []map[string]any:
-		if len(typed) == 0 {
-			return "[]", true
-		}
-		payload, err := json.Marshal(typed)
-		return string(payload), err == nil
+		return string(payload), true
 	case map[string]any:
 		return encodeTable(typed), true
 	default:

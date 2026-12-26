@@ -23,7 +23,7 @@ type fakePythonBackend struct {
 	runErr      error
 }
 
-func (f *fakePythonBackend) Create(_ context.Context, template string, timeoutSec int) (*e2b.Sandbox, error) {
+func (f *fakePythonBackend) CreateWithMetadata(_ context.Context, template string, timeoutSec int, _ map[string]string) (*e2b.Sandbox, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.template = template

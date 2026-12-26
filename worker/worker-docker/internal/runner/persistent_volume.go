@@ -67,17 +67,17 @@ func (m *terminalSessionManager) releaseUnusedVolumes() {
 }
 
 func (m *terminalSessionManager) cleanupUnusedVolumeLeases(leases []volume.Lease) {
-	m.mu.Lock()
-	managed := make(map[string]bool, len(m.sessions)+len(m.retiringVolumes))
-	for _, s := range m.sessions {
+	m.pool.Lock()
+	managed := make(map[string]bool, m.pool.LenLocked()+len(m.retiringVolumes))
+	m.pool.ForEachLocked(func(_ string, s *terminalSession) {
 		managed[s.containerName] = true
-	}
+	})
 	retired := make([]*terminalSession, 0, len(m.retiringVolumes))
 	for _, s := range m.retiringVolumes {
 		managed[s.containerName] = true
 		retired = append(retired, s)
 	}
-	m.mu.Unlock()
+	m.pool.Unlock()
 	for _, s := range retired {
 		m.cleanupSession(s)
 	}

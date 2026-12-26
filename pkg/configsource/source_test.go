@@ -90,12 +90,6 @@ func TestParsers(t *testing.T) {
 	if got := ParseUniqueJSONStringList(`{"not":"array"}`); len(got) != 0 {
 		t.Fatalf("expected empty list for non-array, got %v", got)
 	}
-	if got := DefaultCallTimeoutSec(5, 5); got != 13 {
-		t.Fatalf("expected 13, got %d", got)
-	}
-	if got := DefaultCallTimeoutSec(7, 5); got != 18 {
-		t.Fatalf("expected 18, got %d", got)
-	}
 }
 
 func TestLoadArrayOfTablesAndDatetimes(t *testing.T) {

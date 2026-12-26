@@ -12,23 +12,9 @@ import (
 )
 
 const (
-	echoCapabilityName              = workerbase.CapEcho
-	pythonExecCapabilityName        = workerbase.CapPythonExec
-	pythonExecCapabilityDeclared    = workerbase.CapPythonExecDeclared
 	terminalProxyCapabilityName     = "terminalproxy"
 	terminalProxyCapabilityDeclared = "terminalProxy"
 )
-
-var waitReconnect = workerbase.WaitReconnectDelay
-var applyJitter = workerbase.JitterDuration
-var runPythonExec = func(context.Context, string) (pythonExecRunResult, error) {
-	return pythonExecRunResult{}, errors.New("E2B python executor is unavailable")
-}
-var runTerminalExec = runTerminalExecUnavailable
-var runTerminalLeaseRenew = runTerminalLeaseRenewUnavailable
-var runTerminalResource = runTerminalResourceUnavailable
-var runTerminalProxy = runTerminalProxyUnavailable
-var activeSessionCountFn = func() int32 { return 0 }
 
 func Run(ctx context.Context, cfg config.Config) error {
 	if err := workerbase.ValidateWorkerIdentity(cfg.BaseConfig); err != nil {
@@ -72,31 +58,9 @@ func Run(ctx context.Context, cfg config.Config) error {
 		MaxActiveSessions:  cfg.TerminalMaxActiveSessions,
 		PreserveOnClose:    true,
 	})
+	defer terminalManager.Close()
+
 	pythonRunner := newPythonExecRunner(backend, cfg.E2BPythonTemplate, cfg.E2BPythonTimeoutSec)
-	originalRunPythonExec := runPythonExec
-	runPythonExec = pythonRunner.Execute
-	originalRunTerminalExec := runTerminalExec
-	runTerminalExec = terminalManager.Execute
-	originalRunTerminalLeaseRenew := runTerminalLeaseRenew
-	runTerminalLeaseRenew = terminalManager.RenewLease
-	originalRunTerminalResource := runTerminalResource
-	runTerminalResource = terminalManager.ResolveResource
-	originalRunTerminalProxy := runTerminalProxy
-	runTerminalProxy = terminalManager.ResolveProxy
-	originalActiveSessionCountFn := activeSessionCountFn
-	activeSessionCountFn = terminalManager.ActiveSessionCount
-	originalRecoverTerminalSessionsFn := recoverTerminalSessionsFn
-	recoverTerminalSessionsFn = terminalManager.Recover
-	defer func() {
-		runPythonExec = originalRunPythonExec
-		runTerminalExec = originalRunTerminalExec
-		runTerminalLeaseRenew = originalRunTerminalLeaseRenew
-		runTerminalResource = originalRunTerminalResource
-		runTerminalProxy = originalRunTerminalProxy
-		activeSessionCountFn = originalActiveSessionCountFn
-		recoverTerminalSessionsFn = originalRecoverTerminalSessionsFn
-		terminalManager.Close()
-	}()
 
 	workerbase.Infof("pythonExec configured: backend=e2b template=%s", cfg.E2BPythonTemplate)
 	workerbase.Infof("terminalExec configured: backend=e2b template=%s", cfg.E2BTerminalTemplate)
@@ -107,9 +71,20 @@ func Run(ctx context.Context, cfg config.Config) error {
 		terminalManager.lease.DefaultSec,
 		terminalManager.outputLimitBytes,
 		terminalManager.exportMode,
-		terminalManager.sessionMaxInflight,
-		terminalManager.maxActiveSessions,
+		terminalManager.pool.SessionMaxInflight(),
+		terminalManager.pool.MaxActiveSessions(),
 	)
 
-	return workerbase.RunReconnectLoop(ctx, cfg.BaseConfig, newSessionHooks(cfg))
+	deps := sessionDeps{
+		handlers: workerbase.TerminalHandlers{
+			PythonExec:         pythonRunner.Execute,
+			TerminalExec:       terminalManager.Execute,
+			TerminalLeaseRenew: terminalManager.RenewLease,
+			TerminalResource:   terminalManager.ResolveResource,
+		},
+		resolveProxy:   terminalManager.ResolveProxy,
+		activeSessions: terminalManager.ActiveSessionCount,
+		recover:        terminalManager.Recover,
+	}
+	return workerbase.RunReconnectLoop(ctx, cfg.BaseConfig, newSessionHooks(cfg, deps))
 }

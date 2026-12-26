@@ -12,10 +12,7 @@ import (
 	"github.com/onlyboxes/onlyboxes/worker/worker-sys/internal/config"
 )
 
-const (
-	sessionBusyErrorCode    = "session_busy"
-	sessionBusyErrorMessage = "session busy"
-)
+const sessionBusyErrorMessage = "session busy"
 
 // commandSlots bounds concurrent command execution per capability. The slots are
 // kept separate so a readImage call cannot block a computerUse call.
@@ -26,14 +23,10 @@ type commandSlots struct {
 func newCommandSlots(cfg config.Config) *commandSlots {
 	return &commandSlots{
 		slots: map[string]chan struct{}{
-			computerUseCapabilityName: newSlotChannel(cfg.ComputerUseMaxInflight),
-			readImageCapabilityName:   newSlotChannel(cfg.ReadImageMaxInflight),
+			computerUseCapabilityName: make(chan struct{}, max(cfg.ComputerUseMaxInflight, 1)),
+			readImageCapabilityName:   make(chan struct{}, max(cfg.ReadImageMaxInflight, 1)),
 		},
 	}
-}
-
-func newSlotChannel(capacity int) chan struct{} {
-	return make(chan struct{}, max(capacity, 1))
 }
 
 // tryAcquire reserves a slot for the capability. Unknown capabilities are let
@@ -69,7 +62,7 @@ func (s *commandSlots) release(capability string) {
 	}
 }
 
-func newSessionHooks(cfg config.Config) workerbase.SessionHooks {
+func newSessionHooks(cfg config.Config, handlers commandHandlers) workerbase.SessionHooks {
 	// Shared across reconnects so per-capability concurrency caps continue to
 	// guard host executions that are still running when a stream drops.
 	slots := newCommandSlots(cfg)
@@ -85,7 +78,7 @@ func newSessionHooks(cfg config.Config) workerbase.SessionHooks {
 			)
 		},
 		HandleDispatch: func(ctx context.Context, outbound chan<- *registryv1.ConnectRequest, errCh chan<- error, dispatch *registryv1.CommandDispatch) bool {
-			return handleCommandDispatch(ctx, outbound, errCh, slots, dispatch, buildCommandResultWithContext)
+			return handleCommandDispatch(ctx, outbound, errCh, slots, dispatch, handlers.dispatch)
 		},
 	}
 }
@@ -100,7 +93,7 @@ func commandDispatchTextForLog(capability string, payload []byte) string {
 		}
 		return strings.TrimSpace(decoded.Command)
 	case readImageCapabilityName:
-		var decoded readImageRequest
+		var decoded workerbase.TerminalResourcePayload
 		if json.Unmarshal(payload, &decoded) != nil || strings.TrimSpace(decoded.FilePath) == "" {
 			return rawPayload
 		}
@@ -126,13 +119,10 @@ func handleCommandDispatch(
 		workerbase.ReportSessionErr(errCh, errors.New("command dispatch is required"))
 		return false
 	}
-	if executeFn == nil {
-		executeFn = buildCommandResultWithContext
-	}
 
 	capability := strings.ToLower(strings.TrimSpace(dispatch.GetCapability()))
 	if !commandExecSlots.tryAcquire(capability) {
-		busyReq := workerbase.CommandErrorResult(strings.TrimSpace(dispatch.GetCommandId()), sessionBusyErrorCode, sessionBusyErrorMessage)
+		busyReq := workerbase.CommandErrorResult(strings.TrimSpace(dispatch.GetCommandId()), workerbase.CodeSessionBusy, sessionBusyErrorMessage)
 		if workerbase.TryEnqueueRequest(ctx, outbound, busyReq) {
 			return true
 		}

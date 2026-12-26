@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,28 +12,6 @@ import (
 
 	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
-
-const (
-	terminalResourceCapabilityName     = workerbase.CapTerminalResource
-	terminalResourceCapabilityDeclared = workerbase.CapTerminalResourceDeclared
-	terminalResourceActionValidate     = workerbase.ActionValidate
-	terminalResourceActionRead         = workerbase.ActionRead
-	terminalResourceActionExport       = workerbase.ActionExport
-	terminalResourceCodeFileNotFound   = workerbase.CodeFileNotFound
-	terminalResourceCodePathIsDir      = workerbase.CodePathIsDir
-	terminalResourceCodeFileTooLarge   = workerbase.CodeFileTooLarge
-)
-
-type terminalResourceRequest = workerbase.TerminalResourcePayload
-type terminalResourceRunResult = workerbase.TerminalResourceResult
-
-type terminalResourceProbeResult struct {
-	Error    string `json:"error,omitempty"`
-	Message  string `json:"message,omitempty"`
-	MIMEType string `json:"mime_type,omitempty"`
-	Size     int64  `json:"size_bytes"`
-	Blob     string `json:"blob,omitempty"`
-}
 
 const terminalResourceProbeScript = `
 import argparse
@@ -95,86 +72,78 @@ print(json.dumps({
 }))
 `
 
-func (m *terminalSessionManager) ResolveResource(ctx context.Context, req terminalResourceRequest) (terminalResourceRunResult, error) {
+func (m *terminalSessionManager) ResolveResource(ctx context.Context, req workerbase.TerminalResourcePayload) (workerbase.TerminalResourceResult, error) {
 	if m == nil {
-		return terminalResourceRunResult{}, newTerminalExecError("execution_failed", terminalExecNotReadyMessage)
+		return workerbase.TerminalResourceResult{}, workerbase.NewCodedError("execution_failed", terminalExecNotReadyMessage)
 	}
 
-	sessionID := strings.TrimSpace(req.SessionID)
-	filePath := strings.TrimSpace(req.FilePath)
-	if sessionID == "" || filePath == "" {
-		return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "session_id and file_path are required")
-	}
-
-	action := workerbase.NormalizeResourceAction(req.Action)
-	if action == "" {
-		return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "action must be validate, read, or export")
-	}
-	signedURL := strings.TrimSpace(req.SignedURL)
-	if action == terminalResourceActionExport && signedURL == "" {
-		return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeInvalidPayload, "signed_url is required for export")
-	}
-
-	session, _, err := m.claimSession(sessionID, time.Time{}, false, "")
+	validated, err := workerbase.ValidateTerminalResourcePayload(req)
 	if err != nil {
-		return terminalResourceRunResult{}, err
+		return workerbase.TerminalResourceResult{}, err
+	}
+
+	session, _, err := m.claimSession(validated.SessionID, time.Time{}, false, "")
+	if err != nil {
+		return workerbase.TerminalResourceResult{}, err
 	}
 	if err := m.awaitSessionReady(ctx, session, false); err != nil {
-		return terminalResourceRunResult{}, err
+		return workerbase.TerminalResourceResult{}, err
 	}
 	containerName := session.containerName
 
-	resourceResult, err := m.resolveResourceInSession(ctx, sessionID, containerName, filePath, action, signedURL, req.Headers)
+	resourceResult, err := m.resolveResourceInSession(ctx, validated, containerName, req.Headers)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			m.releaseAndDestroySession(sessionID)
-			return terminalResourceRunResult{}, err
+			m.pool.ReleaseAndDestroy(validated.SessionID)
+			return workerbase.TerminalResourceResult{}, err
 		}
-		var terminalErr *terminalExecError
-		if errors.As(err, &terminalErr) && terminalErr.Code() == terminalExecCodeSessionNotFound {
-			m.releaseAndDestroySession(sessionID)
-			return terminalResourceRunResult{}, err
+		var coded *workerbase.CodedError
+		if errors.As(err, &coded) && coded.Code() == workerbase.CodeSessionNotFound {
+			m.pool.ReleaseAndDestroy(validated.SessionID)
+			return workerbase.TerminalResourceResult{}, err
 		}
-		m.releaseSession(sessionID)
-		return terminalResourceRunResult{}, err
+		m.pool.Release(validated.SessionID, nil)
+		return workerbase.TerminalResourceResult{}, err
 	}
 
-	if _, ok := m.releaseSession(sessionID); !ok {
-		return terminalResourceRunResult{}, newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
+	if !m.pool.Release(validated.SessionID, nil) {
+		return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(workerbase.CodeSessionNotFound, terminalExecNoSessionMessage)
 	}
 	return resourceResult, nil
 }
 
 func (m *terminalSessionManager) resolveResourceInSession(
 	ctx context.Context,
-	sessionID string,
+	req workerbase.ValidatedResourceRequest,
 	containerName string,
-	filePath string,
-	action string,
-	signedURL string,
 	headers map[string]string,
-) (terminalResourceRunResult, error) {
-	probeAction := action
-	if action == terminalResourceActionExport {
-		probeAction = terminalResourceActionValidate
+) (workerbase.TerminalResourceResult, error) {
+	probeAction := req.Action
+	if req.Action == workerbase.ActionExport {
+		probeAction = workerbase.ActionValidate
 	}
 
-	probe, err := probeTerminalResource(ctx, containerName, filePath, probeAction, m.outputLimitBytes)
+	probe, err := probeTerminalResource(ctx, containerName, req.FilePath, probeAction, m.outputLimitBytes)
 	if err != nil {
-		return terminalResourceRunResult{}, err
+		return workerbase.TerminalResourceResult{}, err
 	}
 
-	result := buildTerminalResourceResult(sessionID, filePath, probe)
-	if action == terminalResourceActionExport {
+	result := workerbase.TerminalResourceResult{
+		SessionID: req.SessionID,
+		FilePath:  req.FilePath,
+		MIMEType:  probe.MIMEType,
+		SizeBytes: probe.Size,
+	}
+	if req.Action == workerbase.ActionExport {
 		if m.exportMaxBytes > 0 && probe.Size > int64(m.exportMaxBytes) {
-			return terminalResourceRunResult{}, newTerminalExecError(terminalResourceCodeFileTooLarge, "file exceeds export limit")
+			return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(workerbase.CodeFileTooLarge, "file exceeds export limit")
 		}
-		if err := exportTerminalResource(ctx, containerName, filePath, signedURL, headers); err != nil {
-			return terminalResourceRunResult{}, err
+		if err := exportTerminalResource(ctx, containerName, req.FilePath, req.SignedURL, headers); err != nil {
+			return workerbase.TerminalResourceResult{}, err
 		}
 		return result, nil
 	}
-	if action != terminalResourceActionRead {
+	if req.Action != workerbase.ActionRead {
 		return result, nil
 	}
 
@@ -185,7 +154,7 @@ func (m *terminalSessionManager) resolveResourceInSession(
 	}
 	decoded, err := base64.StdEncoding.DecodeString(blobValue)
 	if err != nil {
-		return terminalResourceRunResult{}, fmt.Errorf("decode resource blob: %w", err)
+		return workerbase.TerminalResourceResult{}, fmt.Errorf("decode resource blob: %w", err)
 	}
 	result.Blob = decoded
 	return result, nil
@@ -197,33 +166,35 @@ func probeTerminalResource(
 	filePath string,
 	action string,
 	maxReadBytes int,
-) (terminalResourceProbeResult, error) {
+) (workerbase.ResourceProbe, error) {
 	execResult := runDockerCommand(ctx, terminalExecDockerResourceArgs(containerName, action, filePath, maxReadBytes)...)
 	if execResult.Err != nil {
-		return terminalResourceProbeResult{}, fmt.Errorf("docker exec failed: %w", execResult.Err)
+		return workerbase.ResourceProbe{}, fmt.Errorf("docker exec failed: %w", execResult.Err)
 	}
 	if isNoSuchContainerMessage(execResult.Stderr) {
-		return terminalResourceProbeResult{}, newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
+		return workerbase.ResourceProbe{}, workerbase.NewCodedError(workerbase.CodeSessionNotFound, terminalExecNoSessionMessage)
 	}
 
 	if execResult.ExitCode != 0 {
-		if probe, err := decodeTerminalResourceProbeOutput(execResult.Stdout); err == nil {
-			if code := strings.TrimSpace(probe.Error); code != "" {
-				return terminalResourceProbeResult{}, newTerminalExecError(code, workerbase.ResourceErrorMessage(code, probe.Message))
+		if _, err := workerbase.DecodeResourceProbe(execResult.Stdout); err != nil {
+			var coded *workerbase.CodedError
+			if errors.As(err, &coded) {
+				return workerbase.ResourceProbe{}, coded
 			}
 		}
-		return terminalResourceProbeResult{}, fmt.Errorf(
+		return workerbase.ResourceProbe{}, fmt.Errorf(
 			"docker exec failed: %s",
 			terminalResourceDockerFailureMessage("exit code", execResult.ExitCode, execResult.Stderr, execResult.Stdout),
 		)
 	}
 
-	probe, err := decodeTerminalResourceProbeOutput(execResult.Stdout)
+	probe, err := workerbase.DecodeResourceProbe(execResult.Stdout)
 	if err != nil {
-		return terminalResourceProbeResult{}, fmt.Errorf("invalid terminalResource result: %w", err)
-	}
-	if code := strings.TrimSpace(probe.Error); code != "" {
-		return terminalResourceProbeResult{}, newTerminalExecError(code, workerbase.ResourceErrorMessage(code, probe.Message))
+		var coded *workerbase.CodedError
+		if errors.As(err, &coded) {
+			return workerbase.ResourceProbe{}, coded
+		}
+		return workerbase.ResourceProbe{}, fmt.Errorf("invalid terminalResource result: %w", err)
 	}
 	return probe, nil
 }
@@ -245,7 +216,7 @@ func exportTerminalResource(ctx context.Context, containerName string, filePath 
 		return fmt.Errorf("docker cp failed: %w", copyResult.Err)
 	}
 	if isNoSuchContainerMessage(copyResult.Stderr) {
-		return newTerminalExecError(terminalExecCodeSessionNotFound, terminalExecNoSessionMessage)
+		return workerbase.NewCodedError(workerbase.CodeSessionNotFound, terminalExecNoSessionMessage)
 	}
 	if copyResult.ExitCode != 0 {
 		return fmt.Errorf(
@@ -254,19 +225,6 @@ func exportTerminalResource(ctx context.Context, containerName string, filePath 
 		)
 	}
 	return workerbase.PutFileToSignedURL(ctx, signedURL, tempPath, headers)
-}
-
-func buildTerminalResourceResult(sessionID string, filePath string, probe terminalResourceProbeResult) terminalResourceRunResult {
-	mimeType := strings.TrimSpace(probe.MIMEType)
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-	return terminalResourceRunResult{
-		SessionID: sessionID,
-		FilePath:  filePath,
-		MIMEType:  mimeType,
-		SizeBytes: probe.Size,
-	}
 }
 
 func terminalExecDockerResourceArgs(containerName string, action string, filePath string, maxReadBytes int) []string {
@@ -295,18 +253,6 @@ func terminalExecDockerCopyArgs(containerName string, filePath string, targetPat
 		containerName + ":" + filePath,
 		targetPath,
 	}
-}
-
-func decodeTerminalResourceProbeOutput(stdout string) (terminalResourceProbeResult, error) {
-	trimmed := strings.TrimSpace(stdout)
-	if trimmed == "" {
-		return terminalResourceProbeResult{}, errors.New("empty output")
-	}
-	var decoded terminalResourceProbeResult
-	if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
-		return terminalResourceProbeResult{}, err
-	}
-	return decoded, nil
 }
 
 func terminalResourceDockerFailureMessage(prefix string, value int, stderr string, stdout string) string {

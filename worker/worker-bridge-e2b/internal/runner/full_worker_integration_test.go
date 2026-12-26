@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -11,10 +10,9 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase/workerbasetest"
 	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 func TestIntegrationConsoleDispatchesAllCapabilitiesToE2B(t *testing.T) {
@@ -41,214 +39,162 @@ func TestIntegrationConsoleDispatchesAllCapabilitiesToE2B(t *testing.T) {
 	defer manager.Close()
 	python := newPythonExecRunner(backend, pythonTemplate, 120)
 
-	originalPython := runPythonExec
-	originalTerminal := runTerminalExec
-	originalResource := runTerminalResource
-	originalActiveSessions := activeSessionCountFn
-	runPythonExec = python.Execute
-	runTerminalExec = manager.Execute
-	runTerminalResource = manager.ResolveResource
-	activeSessionCountFn = manager.ActiveSessionCount
-	t.Cleanup(func() {
-		runPythonExec = originalPython
-		runTerminalExec = originalTerminal
-		runTerminalResource = originalResource
-		activeSessionCountFn = originalActiveSessions
+	var verifiedResults atomic.Int32
+	addr := workerbasetest.StartRegistry(t, func(stream workerbasetest.Stream) error {
+		if _, _, err := workerbasetest.Handshake(stream, &registryv1.ConnectAck{
+			SessionId:            "live-all-tools",
+			HeartbeatIntervalSec: 1,
+		}, true); err != nil {
+			return err
+		}
+		for {
+			frame, err := stream.Recv()
+			if err != nil {
+				return err
+			}
+			if frame.GetHeartbeat() != nil {
+				if err := workerbasetest.SendHeartbeatAck(stream, 1); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		deadline := time.Now().Add(90 * time.Second).UnixMilli()
+		for _, dispatch := range []*registryv1.CommandDispatch{
+			{
+				CommandId:      "live-echo",
+				Capability:     "echo",
+				PayloadJson:    []byte(`{"message":"echo-dispatch-live"}`),
+				DeadlineUnixMs: deadline,
+			},
+			{
+				CommandId:      "live-python",
+				Capability:     "pythonExec",
+				PayloadJson:    []byte(`{"code":"print(\"python-dispatch-live\")"}`),
+				DeadlineUnixMs: deadline,
+			},
+			{
+				CommandId:      "live-terminal",
+				Capability:     "terminalExec",
+				PayloadJson:    []byte(`{"command":"printf 'resource-dispatch-live' > /tmp/onlyboxes-dispatch-live.txt; printf 'terminal-dispatch-live'"}`),
+				DeadlineUnixMs: deadline,
+			},
+		} {
+			if err := workerbasetest.SendDispatch(stream, dispatch); err != nil {
+				return err
+			}
+		}
+
+		seen := map[string]bool{}
+		terminalSessionID := ""
+		for len(seen) < 3 {
+			frame, err := stream.Recv()
+			if err != nil {
+				return err
+			}
+			if frame.GetHeartbeat() != nil {
+				if err := workerbasetest.SendHeartbeatAck(stream, 1); err != nil {
+					return err
+				}
+				continue
+			}
+			result := frame.GetCommandResult()
+			if result == nil || result.GetError() != nil {
+				return workerbasetest.ErrInvalidArgument("tool failed: %#v", result)
+			}
+			switch result.GetCommandId() {
+			case "live-echo":
+				var decoded struct {
+					Message string `json:"message"`
+				}
+				if json.Unmarshal(result.GetPayloadJson(), &decoded) != nil || decoded.Message != "echo-dispatch-live" {
+					return workerbasetest.ErrInvalidArgument("invalid echo result")
+				}
+			case "live-python":
+				var decoded workerbase.PythonExecResult
+				if json.Unmarshal(result.GetPayloadJson(), &decoded) != nil ||
+					strings.TrimSpace(decoded.Output) != "python-dispatch-live" ||
+					decoded.ExitCode != 0 {
+					return workerbasetest.ErrInvalidArgument("invalid Python result")
+				}
+			case "live-terminal":
+				var decoded workerbase.TerminalExecResult
+				if json.Unmarshal(result.GetPayloadJson(), &decoded) != nil ||
+					decoded.Stdout != "terminal-dispatch-live" ||
+					decoded.SessionID == "" {
+					return workerbasetest.ErrInvalidArgument("invalid terminal result")
+				}
+				terminalSessionID = decoded.SessionID
+			default:
+				return workerbasetest.ErrInvalidArgument("unknown command result")
+			}
+			seen[result.GetCommandId()] = true
+		}
+		if terminalSessionID == "" {
+			return workerbasetest.ErrInvalidArgument("terminal session missing")
+		}
+		resourcePayload, _ := json.Marshal(workerbase.TerminalResourcePayload{
+			SessionID: terminalSessionID,
+			FilePath:  "/tmp/onlyboxes-dispatch-live.txt",
+			Action:    workerbase.ActionRead,
+		})
+		if err := workerbasetest.SendDispatch(stream, &registryv1.CommandDispatch{
+			CommandId:      "live-resource",
+			Capability:     "terminalResource",
+			PayloadJson:    resourcePayload,
+			DeadlineUnixMs: deadline,
+		}); err != nil {
+			return err
+		}
+		for {
+			frame, err := stream.Recv()
+			if err != nil {
+				return err
+			}
+			if frame.GetHeartbeat() != nil {
+				if err := workerbasetest.SendHeartbeatAck(stream, 1); err != nil {
+					return err
+				}
+				continue
+			}
+			result := frame.GetCommandResult()
+			if result == nil {
+				continue
+			}
+			if result.GetCommandId() != "live-resource" || result.GetError() != nil {
+				return workerbasetest.ErrInvalidArgument("resource failed: %#v", result)
+			}
+			var decoded workerbase.TerminalResourceResult
+			if json.Unmarshal(result.GetPayloadJson(), &decoded) != nil ||
+				string(decoded.Blob) != "resource-dispatch-live" {
+				return workerbasetest.ErrInvalidArgument("invalid resource result")
+			}
+			verifiedResults.Store(4)
+			return workerbasetest.ErrFailedPrecondition("live capability contract complete")
+		}
 	})
 
-	service := &liveAllCapabilityService{}
-	server := grpc.NewServer()
-	registryv1.RegisterWorkerRegistryServiceServer(server, service)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	deps := sessionDeps{
+		handlers: workerbase.TerminalHandlers{
+			PythonExec:       python.Execute,
+			TerminalExec:     manager.Execute,
+			TerminalResource: manager.ResolveResource,
+		},
+		activeSessions: manager.ActiveSessionCount,
 	}
-	t.Cleanup(func() {
-		server.Stop()
-		_ = listener.Close()
-	})
-	go func() { _ = server.Serve(listener) }()
-
 	cfg := consoleTestConfig()
-	cfg.ConsoleGRPCTarget = listener.Addr().String()
+	cfg.ConsoleGRPCTarget = addr
 	cfg.CallTimeout = 3 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if err := runSession(ctx, cfg); status.Code(err) != codes.FailedPrecondition {
+	if _, err := workerbase.RunSession(ctx, cfg.BaseConfig, newSessionHooks(cfg, deps)); !workerbasetest.IsFailedPrecondition(err) {
 		t.Fatalf("full worker session failed: %v", err)
 	}
-	if atomic.LoadInt32(&service.verifiedResults) != 4 {
-		t.Fatalf("expected four verified capability results, got %d", service.verifiedResults)
+	if verifiedResults.Load() != 4 {
+		t.Fatalf("expected four verified capability results, got %d", verifiedResults.Load())
 	}
 	manager.Close()
 	if backend.killCount() != 2 {
 		t.Fatalf("expected Python and terminal sandboxes to be cleaned up, kill_count=%d", backend.killCount())
 	}
-}
-
-type liveAllCapabilityService struct {
-	registryv1.UnimplementedWorkerRegistryServiceServer
-	verifiedResults int32
-}
-
-func (s *liveAllCapabilityService) Connect(stream grpc.BidiStreamingServer[registryv1.ConnectRequest, registryv1.ConnectResponse]) error {
-	first, err := stream.Recv()
-	if err != nil {
-		return err
-	}
-	if first.GetHello() == nil {
-		return status.Error(codes.InvalidArgument, "hello required")
-	}
-	if err := stream.Send(&registryv1.ConnectResponse{
-		Payload: &registryv1.ConnectResponse_ConnectAck{
-			ConnectAck: &registryv1.ConnectAck{SessionId: "live-all-tools", HeartbeatIntervalSec: 1},
-		},
-	}); err != nil {
-		return err
-	}
-	if err := acceptEmptyRecovery(stream); err != nil {
-		return err
-	}
-	if err := s.waitForHeartbeat(stream); err != nil {
-		return err
-	}
-	deadline := time.Now().Add(90 * time.Second).UnixMilli()
-	for _, dispatch := range []*registryv1.CommandDispatch{
-		{
-			CommandId:      "live-echo",
-			Capability:     "echo",
-			PayloadJson:    []byte(`{"message":"echo-dispatch-live"}`),
-			DeadlineUnixMs: deadline,
-		},
-		{
-			CommandId:      "live-python",
-			Capability:     "pythonExec",
-			PayloadJson:    []byte(`{"code":"print(\"python-dispatch-live\")"}`),
-			DeadlineUnixMs: deadline,
-		},
-		{
-			CommandId:      "live-terminal",
-			Capability:     "terminalExec",
-			PayloadJson:    []byte(`{"command":"printf 'resource-dispatch-live' > /tmp/onlyboxes-dispatch-live.txt; printf 'terminal-dispatch-live'"}`),
-			DeadlineUnixMs: deadline,
-		},
-	} {
-		if err := stream.Send(&registryv1.ConnectResponse{
-			Payload: &registryv1.ConnectResponse_CommandDispatch{CommandDispatch: dispatch},
-		}); err != nil {
-			return err
-		}
-	}
-
-	seen := map[string]bool{}
-	terminalSessionID := ""
-	for len(seen) < 3 {
-		frame, err := stream.Recv()
-		if err != nil {
-			return err
-		}
-		if heartbeat := frame.GetHeartbeat(); heartbeat != nil {
-			if err := s.sendHeartbeatAck(stream); err != nil {
-				return err
-			}
-			continue
-		}
-		result := frame.GetCommandResult()
-		if result == nil || result.GetError() != nil {
-			return status.Errorf(codes.InvalidArgument, "tool failed: %#v", result)
-		}
-		switch result.GetCommandId() {
-		case "live-echo":
-			var decoded struct {
-				Message string `json:"message"`
-			}
-			if json.Unmarshal(result.GetPayloadJson(), &decoded) != nil || decoded.Message != "echo-dispatch-live" {
-				return status.Error(codes.InvalidArgument, "invalid echo result")
-			}
-		case "live-python":
-			var decoded pythonExecRunResult
-			if json.Unmarshal(result.GetPayloadJson(), &decoded) != nil ||
-				strings.TrimSpace(decoded.Output) != "python-dispatch-live" ||
-				decoded.ExitCode != 0 {
-				return status.Error(codes.InvalidArgument, "invalid Python result")
-			}
-		case "live-terminal":
-			var decoded terminalExecRunResult
-			if json.Unmarshal(result.GetPayloadJson(), &decoded) != nil ||
-				decoded.Stdout != "terminal-dispatch-live" ||
-				decoded.SessionID == "" {
-				return status.Error(codes.InvalidArgument, "invalid terminal result")
-			}
-			terminalSessionID = decoded.SessionID
-		default:
-			return status.Error(codes.InvalidArgument, "unknown command result")
-		}
-		seen[result.GetCommandId()] = true
-	}
-	if terminalSessionID == "" {
-		return status.Error(codes.InvalidArgument, "terminal session missing")
-	}
-	resourcePayload, _ := json.Marshal(terminalResourceRequest{
-		SessionID: terminalSessionID,
-		FilePath:  "/tmp/onlyboxes-dispatch-live.txt",
-		Action:    terminalResourceActionRead,
-	})
-	if err := stream.Send(&registryv1.ConnectResponse{
-		Payload: &registryv1.ConnectResponse_CommandDispatch{
-			CommandDispatch: &registryv1.CommandDispatch{
-				CommandId:      "live-resource",
-				Capability:     "terminalResource",
-				PayloadJson:    resourcePayload,
-				DeadlineUnixMs: deadline,
-			},
-		},
-	}); err != nil {
-		return err
-	}
-	for {
-		frame, err := stream.Recv()
-		if err != nil {
-			return err
-		}
-		if frame.GetHeartbeat() != nil {
-			if err := s.sendHeartbeatAck(stream); err != nil {
-				return err
-			}
-			continue
-		}
-		result := frame.GetCommandResult()
-		if result == nil {
-			continue
-		}
-		if result.GetCommandId() != "live-resource" || result.GetError() != nil {
-			return status.Errorf(codes.InvalidArgument, "resource failed: %#v", result)
-		}
-		var decoded terminalResourceRunResult
-		if json.Unmarshal(result.GetPayloadJson(), &decoded) != nil ||
-			string(decoded.Blob) != "resource-dispatch-live" {
-			return status.Error(codes.InvalidArgument, "invalid resource result")
-		}
-		atomic.StoreInt32(&s.verifiedResults, 4)
-		return status.Error(codes.FailedPrecondition, "live capability contract complete")
-	}
-}
-
-func (s *liveAllCapabilityService) waitForHeartbeat(stream grpc.BidiStreamingServer[registryv1.ConnectRequest, registryv1.ConnectResponse]) error {
-	for {
-		frame, err := stream.Recv()
-		if err != nil {
-			return err
-		}
-		if frame.GetHeartbeat() != nil {
-			return s.sendHeartbeatAck(stream)
-		}
-	}
-}
-
-func (s *liveAllCapabilityService) sendHeartbeatAck(stream grpc.BidiStreamingServer[registryv1.ConnectRequest, registryv1.ConnectResponse]) error {
-	return stream.Send(&registryv1.ConnectResponse{
-		Payload: &registryv1.ConnectResponse_HeartbeatAck{
-			HeartbeatAck: &registryv1.HeartbeatAck{HeartbeatIntervalSec: 1},
-		},
-	})
 }

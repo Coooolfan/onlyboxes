@@ -27,9 +27,9 @@ func newPythonExecRunner(backend e2bBackend, template string, timeoutSec int) *p
 	}
 }
 
-func (r *pythonExecRunner) Execute(ctx context.Context, code string) (pythonExecRunResult, error) {
+func (r *pythonExecRunner) Execute(ctx context.Context, code string) (workerbase.PythonExecResult, error) {
 	if r == nil || r.backend == nil {
-		return pythonExecRunResult{}, errors.New("E2B python executor is unavailable")
+		return workerbase.PythonExecResult{}, errors.New("E2B python executor is unavailable")
 	}
 	timeoutSec := r.timeoutSec
 	if deadline, ok := ctx.Deadline(); ok {
@@ -41,9 +41,11 @@ func (r *pythonExecRunner) Execute(ctx context.Context, code string) (pythonExec
 	if timeoutSec <= 0 {
 		timeoutSec = 60
 	}
-	sandbox, err := r.backend.Create(ctx, r.template, timeoutSec)
+	sandbox, err := r.backend.CreateWithMetadata(ctx, r.template, timeoutSec, map[string]string{
+		terminalSessionWorkerMetadataKey: terminalSessionWorkerMetadata,
+	})
 	if err != nil {
-		return pythonExecRunResult{}, fmt.Errorf("create E2B python sandbox: %w", err)
+		return workerbase.PythonExecResult{}, fmt.Errorf("create E2B python sandbox: %w", err)
 	}
 	defer r.killSandbox(sandbox.ID)
 
@@ -51,9 +53,9 @@ func (r *pythonExecRunner) Execute(ctx context.Context, code string) (pythonExec
 	command := "printf '%s' '" + encoded + "' | base64 -d > /tmp/onlyboxes-pythonexec.py && uv run /tmp/onlyboxes-pythonexec.py"
 	result, err := r.backend.Run(ctx, sandbox, command, -1)
 	if err != nil {
-		return pythonExecRunResult{}, err
+		return workerbase.PythonExecResult{}, err
 	}
-	return pythonExecRunResult{
+	return workerbase.PythonExecResult{
 		Output:   result.Stdout,
 		Stderr:   result.Stderr,
 		ExitCode: result.ExitCode,

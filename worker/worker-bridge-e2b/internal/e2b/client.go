@@ -2,7 +2,9 @@ package e2b
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,17 +20,20 @@ import (
 	"strings"
 	"time"
 
-	"connectrpc.com/connect"
 	"github.com/onlyboxes/onlyboxes/api/uuidv4"
-	processv1 "github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b/process/v1"
-	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b/process/v1/processv1connect"
 )
 
 const (
 	envdPort                    = 49983
+	envdStartProcedure          = "/process.Process/Start"
+	envdSendSignalProcedure     = "/process.Process/SendSignal"
 	envdProcessCleanupTimeout   = 3 * time.Second
 	envdProcessTagCleanupGrace  = 250 * time.Millisecond
 	envdProcessCleanupRetryWait = 25 * time.Millisecond
+
+	connectFlagCompressed = 0x01
+	connectFlagEndStream  = 0x02
+	connectCodeNotFound   = "not_found"
 )
 
 type Config struct {
@@ -103,6 +108,29 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("E2B API returned %s: %s", e.Status, e.Message)
 }
 
+type connectError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *connectError) Error() string {
+	if e == nil {
+		return "connect error"
+	}
+	if e.Message != "" && e.Code != "" {
+		return e.Code + ": " + e.Message
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	return e.Code
+}
+
+func isConnectNotFound(err error) bool {
+	var cerr *connectError
+	return errors.As(err, &cerr) && cerr.Code == connectCodeNotFound
+}
+
 func NewClient(cfg Config) (*Client, error) {
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, errors.New("E2B API key is required")
@@ -139,10 +167,6 @@ func NewClient(cfg Config) (*Client, error) {
 		sandboxHTTP:           &http.Client{Transport: sandboxTransport},
 		restrictPublicTraffic: cfg.RestrictPublicTraffic,
 	}, nil
-}
-
-func (c *Client) Create(ctx context.Context, template string, timeoutSec int) (*Sandbox, error) {
-	return c.CreateWithMetadata(ctx, template, timeoutSec, map[string]string{"onlyboxes.worker": "worker-bridge-e2b"})
 }
 
 type sandboxResponse struct {
@@ -293,6 +317,46 @@ func (c *Client) Kill(ctx context.Context, sandboxID string) error {
 	return err
 }
 
+type envdStartRequest struct {
+	Process envdProcessConfig `json:"process"`
+	Tag     string            `json:"tag,omitempty"`
+	Stdin   *bool             `json:"stdin,omitempty"`
+}
+
+type envdProcessConfig struct {
+	Cmd  string            `json:"cmd"`
+	Args []string          `json:"args"`
+	Envs map[string]string `json:"envs"`
+}
+
+type envdStartResponse struct {
+	Event *struct {
+		Start *struct {
+			PID uint32 `json:"pid"`
+		} `json:"start"`
+		Data *struct {
+			Stdout []byte `json:"stdout"`
+			Stderr []byte `json:"stderr"`
+		} `json:"data"`
+		End *struct {
+			ExitCode      *int32 `json:"exitCode"`
+			ExitCodeSnake *int32 `json:"exit_code"`
+			Exited        bool   `json:"exited"`
+			Error         string `json:"error"`
+		} `json:"end"`
+	} `json:"event"`
+}
+
+type envdSendSignalRequest struct {
+	Process envdProcessSelector `json:"process"`
+	Signal  string              `json:"signal"`
+}
+
+type envdProcessSelector struct {
+	PID uint32 `json:"pid,omitempty"`
+	Tag string `json:"tag,omitempty"`
+}
+
 func (c *Client) Run(
 	ctx context.Context,
 	sandbox *Sandbox,
@@ -302,28 +366,51 @@ func (c *Client) Run(
 	if sandbox == nil || strings.TrimSpace(sandbox.ID) == "" {
 		return CommandResult{}, errors.New("sandbox is required")
 	}
-	baseURL := c.sandboxBaseURL(sandbox)
-	rpc := processv1connect.NewProcessClient(c.sandboxHTTP, baseURL, connect.WithProtoJSON())
 	stdin := false
 	tag := "onlyboxes-" + uuidv4.NewString()
-	req := connect.NewRequest(&processv1.StartRequest{
-		Process: &processv1.ProcessConfig{
+	payload, err := json.Marshal(envdStartRequest{
+		Process: envdProcessConfig{
 			Cmd:  "/bin/bash",
 			Args: []string{"-l", "-c", command},
 			Envs: map[string]string{},
 		},
-		Tag:   &tag,
+		Tag:   tag,
 		Stdin: &stdin,
 	})
-	c.applySandboxHeaders(req.Header(), sandbox)
-	req.Header().Set("Keepalive-Ping-Interval", "50")
-	stream, err := rpc.Start(ctx, req)
 	if err != nil {
-		if connect.CodeOf(err) == connect.CodeNotFound {
+		return CommandResult{}, fmt.Errorf("encode E2B command: %w", err)
+	}
+	var frame bytes.Buffer
+	frame.Grow(5 + len(payload))
+	frame.WriteByte(0)
+	var sizeBuf [4]byte
+	binary.BigEndian.PutUint32(sizeBuf[:], uint32(len(payload)))
+	frame.Write(sizeBuf[:])
+	frame.Write(payload)
+
+	endpoint := c.sandboxBaseURL(sandbox) + envdStartProcedure
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &frame)
+	if err != nil {
+		return CommandResult{}, fmt.Errorf("start E2B command: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/connect+json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	req.Header.Set("Keepalive-Ping-Interval", "50")
+	c.applySandboxHeaders(req.Header, sandbox)
+
+	resp, err := c.sandboxHTTP.Do(req)
+	if err != nil {
+		return CommandResult{}, fmt.Errorf("start E2B command: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		err := connectResponseError(resp)
+		resp.Body.Close()
+		if isConnectNotFound(err) {
 			return CommandResult{}, fmt.Errorf("%w: %v", ErrSandboxNotFound, err)
 		}
 		return CommandResult{}, fmt.Errorf("start E2B command: %w", err)
 	}
+
 	var pid uint32
 	ended := false
 	defer func() {
@@ -338,34 +425,60 @@ func (c *Client) Run(
 			runErr = fmt.Errorf("%w; stop incomplete E2B command: %v", runErr, err)
 		}
 	}()
+	defer resp.Body.Close()
+
 	var stdout, stderr limitedBuffer
 	stdout.limit = maxOutputBytes
 	stderr.limit = maxOutputBytes
-	for stream.Receive() {
-		event := stream.Msg().GetEvent()
+	for {
+		flags, msgBytes, err := readConnectFrame(resp.Body)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return CommandResult{}, fmt.Errorf("receive E2B command output: %w", err)
+		}
+		if flags&connectFlagEndStream != 0 {
+			var endStream struct {
+				Error *connectError `json:"error"`
+			}
+			if err := json.Unmarshal(msgBytes, &endStream); err != nil {
+				return CommandResult{}, fmt.Errorf("receive E2B command output: decode end stream: %w", err)
+			}
+			if endStream.Error != nil && (endStream.Error.Code != "" || endStream.Error.Message != "") {
+				if isConnectNotFound(endStream.Error) {
+					return CommandResult{}, fmt.Errorf("%w: %v", ErrSandboxNotFound, endStream.Error)
+				}
+				return CommandResult{}, fmt.Errorf("receive E2B command output: %w", endStream.Error)
+			}
+			break
+		}
+		var msg envdStartResponse
+		if err := json.Unmarshal(msgBytes, &msg); err != nil {
+			return CommandResult{}, fmt.Errorf("receive E2B command output: decode frame: %w", err)
+		}
+		event := msg.Event
 		if event == nil {
 			continue
 		}
-		if start := event.GetStart(); start != nil {
-			pid = start.GetPid()
+		if event.Start != nil {
+			pid = event.Start.PID
 		}
-		if data := event.GetData(); data != nil {
-			stdout.Write(data.GetStdout())
-			stderr.Write(data.GetStderr())
+		if event.Data != nil {
+			stdout.Write(event.Data.Stdout)
+			stderr.Write(event.Data.Stderr)
 		}
-		if end := event.GetEnd(); end != nil {
+		if event.End != nil {
 			ended = true
-			result.ExitCode = int(end.GetExitCode())
-			if end.GetError() != "" && result.ExitCode == 0 {
-				return CommandResult{}, fmt.Errorf("E2B command failed: %s", end.GetError())
+			if event.End.ExitCode != nil {
+				result.ExitCode = int(*event.End.ExitCode)
+			} else if event.End.ExitCodeSnake != nil {
+				result.ExitCode = int(*event.End.ExitCodeSnake)
+			}
+			if event.End.Error != "" && result.ExitCode == 0 {
+				return CommandResult{}, fmt.Errorf("E2B command failed: %s", event.End.Error)
 			}
 		}
-	}
-	if err := stream.Err(); err != nil {
-		if connect.CodeOf(err) == connect.CodeNotFound {
-			return CommandResult{}, fmt.Errorf("%w: %v", ErrSandboxNotFound, err)
-		}
-		return CommandResult{}, fmt.Errorf("receive E2B command output: %w", err)
 	}
 	if !ended {
 		return CommandResult{}, errors.New("E2B command ended without an end event")
@@ -377,34 +490,79 @@ func (c *Client) Run(
 	return result, nil
 }
 
+func readConnectFrame(r io.Reader) (byte, []byte, error) {
+	var header [5]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return 0, nil, err
+	}
+	flags := header[0]
+	length := binary.BigEndian.Uint32(header[1:5])
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return 0, nil, err
+	}
+	if flags&connectFlagCompressed != 0 {
+		gz, err := gzip.NewReader(bytes.NewReader(payload))
+		if err != nil {
+			return 0, nil, fmt.Errorf("decompress connect frame: %w", err)
+		}
+		decompressed, err := io.ReadAll(gz)
+		_ = gz.Close()
+		if err != nil {
+			return 0, nil, fmt.Errorf("decompress connect frame: %w", err)
+		}
+		payload = decompressed
+	}
+	return flags, payload, nil
+}
+
+func (c *Client) sendSignal(ctx context.Context, sandbox *Sandbox, selector envdProcessSelector, signal string) error {
+	payload, err := json.Marshal(envdSendSignalRequest{
+		Process: selector,
+		Signal:  signal,
+	})
+	if err != nil {
+		return err
+	}
+	endpoint := c.sandboxBaseURL(sandbox) + envdSendSignalProcedure
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connect-Protocol-Version", "1")
+	c.applySandboxHeaders(req.Header, sandbox)
+
+	resp, err := c.sandboxHTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return connectResponseError(resp)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
 func (c *Client) stopProcess(sandbox *Sandbox, pid uint32, tag string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), envdProcessCleanupTimeout)
 	defer cancel()
 
-	rpc := processv1connect.NewProcessClient(
-		c.sandboxHTTP,
-		c.sandboxBaseURL(sandbox),
-		connect.WithProtoJSON(),
-	)
-	selector := &processv1.ProcessSelector{}
+	var selector envdProcessSelector
 	if pid != 0 {
-		selector.Selector = &processv1.ProcessSelector_Pid{Pid: pid}
+		selector.PID = pid
 	} else {
-		selector.Selector = &processv1.ProcessSelector_Tag{Tag: tag}
+		selector.Tag = tag
 	}
-	req := connect.NewRequest(&processv1.SendSignalRequest{
-		Process: selector,
-		Signal:  processv1.Signal_SIGNAL_SIGKILL,
-	})
-	c.applySandboxHeaders(req.Header(), sandbox)
 
 	tagDeadline := time.Now().Add(envdProcessTagCleanupGrace)
 	for {
-		_, err := rpc.SendSignal(ctx, req)
-		if err == nil || (pid != 0 && connect.CodeOf(err) == connect.CodeNotFound) {
+		err := c.sendSignal(ctx, sandbox, selector, "SIGNAL_SIGKILL")
+		if err == nil || (pid != 0 && isConnectNotFound(err)) {
 			return nil
 		}
-		if pid != 0 || connect.CodeOf(err) != connect.CodeNotFound {
+		if pid != 0 || !isConnectNotFound(err) {
 			return err
 		}
 		if !time.Now().Before(tagDeadline) {
@@ -417,6 +575,26 @@ func (c *Client) stopProcess(sandbox *Sandbox, pid uint32, tag string) error {
 			return ctx.Err()
 		case <-timer.C:
 		}
+	}
+}
+
+func connectResponseError(resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var cerr connectError
+	if json.Unmarshal(body, &cerr) == nil && cerr.Code != "" {
+		return &cerr
+	}
+	message := strings.TrimSpace(string(body))
+	if message == "" {
+		message = resp.Status
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return &connectError{Code: connectCodeNotFound, Message: message}
+	}
+	return &HTTPError{
+		StatusCode: resp.StatusCode,
+		Status:     resp.Status,
+		Message:    message,
 	}
 }
 

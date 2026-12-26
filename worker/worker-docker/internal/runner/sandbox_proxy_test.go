@@ -90,10 +90,10 @@ func TestSandboxProxyHTTPPreservesApplicationRequestAndStripsInternalHeaders(t *
 	if string(responseBody) != "ok" {
 		t.Fatalf("unexpected response body %q", responseBody)
 	}
-	manager.mu.Lock()
-	inflight := session.inflight
+	manager.pool.Lock()
+	inflight := session.Inflight
 	leaseExpiry := session.leaseExpiresAt
-	manager.mu.Unlock()
+	manager.pool.Unlock()
 	if inflight != 0 {
 		t.Fatalf("proxy traffic changed terminal inflight count: %d", inflight)
 	}
@@ -442,10 +442,10 @@ func newProxyTestSession(t *testing.T, upstreamURL string, expiresAt time.Time) 
 	t.Cleanup(manager.Close)
 	session := readyTerminalSession("session-proxy", "container-proxy", expiresAt, 0)
 	session.containerIP = host
-	manager.mu.Lock()
-	manager.sessions[session.sessionID] = session
+	manager.pool.Lock()
+	manager.pool.PutLocked(session.sessionID, session)
 	manager.scheduleSessionLeaseTimerLocked(session)
-	manager.mu.Unlock()
+	manager.pool.Unlock()
 	return manager, session
 }
 

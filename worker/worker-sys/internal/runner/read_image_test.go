@@ -3,7 +3,6 @@ package runner
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +12,7 @@ import (
 	"testing"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 func TestReadImageExecutorValidateAndReadSuccessWithDirectoryAllowRule(t *testing.T) {
@@ -28,43 +28,32 @@ func TestReadImageExecutorValidateAndReadSuccessWithDirectoryAllowRule(t *testin
 	}
 
 	executor := newReadImageExecutor([]string{allowedDir})
-	validateResult, err := executor.Execute(context.Background(), readImageRequest{
+	validateResult, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  imagePath,
-		Action:    readImageActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
 	if err != nil {
 		t.Fatalf("validate failed: %v", err)
 	}
-	if validateResult.SessionID != readImageSessionComputerUse {
-		t.Fatalf("expected session_id=%q, got %q", readImageSessionComputerUse, validateResult.SessionID)
-	}
-	if validateResult.FilePath != filepath.Clean(imagePath) {
-		t.Fatalf("expected file_path=%q, got %q", filepath.Clean(imagePath), validateResult.FilePath)
-	}
-	if validateResult.MIMEType != "image/png" {
-		t.Fatalf("expected mime_type=image/png, got %q", validateResult.MIMEType)
-	}
-	if validateResult.SizeBytes != int64(len(content)) {
-		t.Fatalf("expected size=%d, got %d", len(content), validateResult.SizeBytes)
-	}
-	if len(validateResult.Blob) != 0 {
-		t.Fatalf("expected validate blob to be empty")
+	if validateResult.SessionID != readImageSessionComputerUse ||
+		validateResult.FilePath != filepath.Clean(imagePath) ||
+		validateResult.MIMEType != "image/png" ||
+		validateResult.SizeBytes != int64(len(content)) ||
+		len(validateResult.Blob) != 0 {
+		t.Fatalf("unexpected validate result: %#v", validateResult)
 	}
 
-	readResult, err := executor.Execute(context.Background(), readImageRequest{
+	readResult, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  imagePath,
-		Action:    readImageActionRead,
+		Action:    workerbase.ActionRead,
 	})
 	if err != nil {
 		t.Fatalf("read failed: %v", err)
 	}
-	if string(readResult.Blob) != string(content) {
-		t.Fatalf("unexpected blob content: %q", string(readResult.Blob))
-	}
-	if readResult.SizeBytes != int64(len(content)) {
-		t.Fatalf("expected read size=%d, got %d", len(content), readResult.SizeBytes)
+	if string(readResult.Blob) != string(content) || readResult.SizeBytes != int64(len(content)) {
+		t.Fatalf("unexpected read result: %#v", readResult)
 	}
 }
 
@@ -77,28 +66,22 @@ func TestReadImageExecutorValidateAndReadSuccessWithFileAllowRule(t *testing.T) 
 	}
 
 	executor := newReadImageExecutor([]string{imagePath})
-	validateResult, err := executor.Execute(context.Background(), readImageRequest{
+	validateResult, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  imagePath,
-		Action:    readImageActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
-	if err != nil {
-		t.Fatalf("validate failed: %v", err)
-	}
-	if validateResult.MIMEType != "image/png" {
-		t.Fatalf("expected mime_type=image/png, got %q", validateResult.MIMEType)
+	if err != nil || validateResult.MIMEType != "image/png" {
+		t.Fatalf("validate failed: res=%#v err=%v", validateResult, err)
 	}
 
-	readResult, err := executor.Execute(context.Background(), readImageRequest{
+	readResult, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  imagePath,
-		Action:    readImageActionRead,
+		Action:    workerbase.ActionRead,
 	})
-	if err != nil {
-		t.Fatalf("read failed: %v", err)
-	}
-	if string(readResult.Blob) != string(content) {
-		t.Fatalf("unexpected blob content: %q", string(readResult.Blob))
+	if err != nil || string(readResult.Blob) != string(content) {
+		t.Fatalf("read failed: res=%#v err=%v", readResult, err)
 	}
 }
 
@@ -127,40 +110,31 @@ func TestReadImageExecutorExportSuccess(t *testing.T) {
 	defer server.Close()
 
 	executor := newReadImageExecutor([]string{filePath})
-	result, err := executor.Execute(context.Background(), readImageRequest{
+	result, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  filePath,
-		Action:    readImageActionExport,
+		Action:    workerbase.ActionExport,
 		SignedURL: server.URL,
 	})
 	if err != nil {
 		t.Fatalf("export failed: %v", err)
 	}
-	if uploadedMethod != http.MethodPut {
-		t.Fatalf("expected PUT upload, got %q", uploadedMethod)
+	if uploadedMethod != http.MethodPut || uploadedLength != int64(len(content)) {
+		t.Fatalf("unexpected upload: method=%q length=%d", uploadedMethod, uploadedLength)
 	}
-	if uploadedLength != int64(len(content)) {
-		t.Fatalf("expected content-length=%d, got %d", len(content), uploadedLength)
-	}
-	if result.MIMEType != "image/png" {
-		t.Fatalf("expected mime_type=image/png, got %q", result.MIMEType)
-	}
-	if result.SizeBytes != int64(len(content)) {
-		t.Fatalf("expected size=%d, got %d", len(content), result.SizeBytes)
-	}
-	if len(result.Blob) != 0 {
-		t.Fatalf("expected export blob to be empty")
+	if result.MIMEType != "image/png" || result.SizeBytes != int64(len(content)) || len(result.Blob) != 0 {
+		t.Fatalf("unexpected export result: %#v", result)
 	}
 }
 
 func TestReadImageExecutorRejectsNonComputerUseSession(t *testing.T) {
 	executor := newReadImageExecutor([]string{t.TempDir()})
-	_, err := executor.Execute(context.Background(), readImageRequest{
+	_, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: "session-1",
 		FilePath:  "/tmp/a.png",
-		Action:    readImageActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
-	assertReadImageErrorCode(t, err, readImageCodeSessionNotFound)
+	assertCodedErrorCode(t, err, workerbase.CodeSessionNotFound)
 }
 
 func TestReadImageExecutorRejectsWhenAllowlistEmpty(t *testing.T) {
@@ -171,12 +145,12 @@ func TestReadImageExecutorRejectsWhenAllowlistEmpty(t *testing.T) {
 	}
 
 	executor := newReadImageExecutor(nil)
-	_, err := executor.Execute(context.Background(), readImageRequest{
+	_, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  imagePath,
-		Action:    readImageActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
-	assertReadImageErrorCode(t, err, readImageCodePathNotAllowed)
+	assertCodedErrorCode(t, err, readImageCodePathNotAllowed)
 }
 
 func TestReadImageExecutorRejectsPathOutsideAllowlist(t *testing.T) {
@@ -195,12 +169,12 @@ func TestReadImageExecutorRejectsPathOutsideAllowlist(t *testing.T) {
 	}
 
 	executor := newReadImageExecutor([]string{allowedDir})
-	_, err := executor.Execute(context.Background(), readImageRequest{
+	_, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  blockedFile,
-		Action:    readImageActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
-	assertReadImageErrorCode(t, err, readImageCodePathNotAllowed)
+	assertCodedErrorCode(t, err, readImageCodePathNotAllowed)
 }
 
 func TestReadImageExecutorRejectsTraversalOutsideAllowlist(t *testing.T) {
@@ -216,12 +190,12 @@ func TestReadImageExecutorRejectsTraversalOutsideAllowlist(t *testing.T) {
 
 	traversalPath := filepath.Join(allowedDir, "..", "outside.png")
 	executor := newReadImageExecutor([]string{allowedDir})
-	_, err := executor.Execute(context.Background(), readImageRequest{
+	_, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  traversalPath,
-		Action:    readImageActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
-	assertReadImageErrorCode(t, err, readImageCodePathNotAllowed)
+	assertCodedErrorCode(t, err, readImageCodePathNotAllowed)
 }
 
 func TestReadImageExecutorExportRejectsPathOutsideAllowlist(t *testing.T) {
@@ -240,13 +214,13 @@ func TestReadImageExecutorExportRejectsPathOutsideAllowlist(t *testing.T) {
 	}
 
 	executor := newReadImageExecutor([]string{allowedDir})
-	_, err := executor.Execute(context.Background(), readImageRequest{
+	_, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  blockedFile,
-		Action:    readImageActionExport,
+		Action:    workerbase.ActionExport,
 		SignedURL: "https://uploads.example.com/put",
 	})
-	assertReadImageErrorCode(t, err, readImageCodePathNotAllowed)
+	assertCodedErrorCode(t, err, readImageCodePathNotAllowed)
 }
 
 func TestReadImageExecutorRejectsSymlinkEscape(t *testing.T) {
@@ -265,12 +239,12 @@ func TestReadImageExecutorRejectsSymlinkEscape(t *testing.T) {
 	}
 
 	executor := newReadImageExecutor([]string{allowedDir})
-	_, err := executor.Execute(context.Background(), readImageRequest{
+	_, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  linkPath,
-		Action:    readImageActionRead,
+		Action:    workerbase.ActionRead,
 	})
-	assertReadImageErrorCode(t, err, readImageCodePathNotAllowed)
+	assertCodedErrorCode(t, err, readImageCodePathNotAllowed)
 }
 
 func TestReadImageExecutorRejectsDirectoryPath(t *testing.T) {
@@ -281,12 +255,12 @@ func TestReadImageExecutorRejectsDirectoryPath(t *testing.T) {
 	}
 
 	executor := newReadImageExecutor([]string{allowedDir})
-	_, err := executor.Execute(context.Background(), readImageRequest{
+	_, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  allowedDir,
-		Action:    readImageActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
-	assertReadImageErrorCode(t, err, readImageCodePathIsDirectory)
+	assertCodedErrorCode(t, err, workerbase.CodePathIsDir)
 }
 
 func TestReadImageExecutorMissingFileReturnsFileNotFound(t *testing.T) {
@@ -294,12 +268,12 @@ func TestReadImageExecutorMissingFileReturnsFileNotFound(t *testing.T) {
 	missingPath := filepath.Join(tmpDir, "missing.png")
 
 	executor := newReadImageExecutor([]string{missingPath})
-	_, err := executor.Execute(context.Background(), readImageRequest{
+	_, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  missingPath,
-		Action:    readImageActionRead,
+		Action:    workerbase.ActionRead,
 	})
-	assertReadImageErrorCode(t, err, readImageCodeFileNotFound)
+	assertCodedErrorCode(t, err, workerbase.CodeFileNotFound)
 }
 
 func TestReadImageEnsurePathBindingRejectsReplacedFileAfterOpen(t *testing.T) {
@@ -332,7 +306,7 @@ func TestReadImageEnsurePathBindingRejectsReplacedFileAfterOpen(t *testing.T) {
 	}
 
 	err = executor.ensureReadImagePathBinding(originalPath, openedInfo)
-	assertReadImageErrorCode(t, err, readImageCodePathNotAllowed)
+	assertCodedErrorCode(t, err, readImageCodePathNotAllowed)
 }
 
 func TestReadImageEnsurePathBindingRejectsSymlinkSwapAfterOpen(t *testing.T) {
@@ -365,7 +339,7 @@ func TestReadImageEnsurePathBindingRejectsSymlinkSwapAfterOpen(t *testing.T) {
 	}
 
 	err = executor.ensureReadImagePathBinding(originalPath, openedInfo)
-	assertReadImageErrorCode(t, err, readImageCodePathNotAllowed)
+	assertCodedErrorCode(t, err, readImageCodePathNotAllowed)
 }
 
 func TestReadImageExecutorMIMEExtensionPriority(t *testing.T) {
@@ -376,16 +350,13 @@ func TestReadImageExecutorMIMEExtensionPriority(t *testing.T) {
 	}
 
 	executor := newReadImageExecutor([]string{filePath})
-	result, err := executor.Execute(context.Background(), readImageRequest{
+	result, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  filePath,
-		Action:    readImageActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
-	if err != nil {
-		t.Fatalf("validate failed: %v", err)
-	}
-	if result.MIMEType != "image/png" {
-		t.Fatalf("expected extension-priority mime_type=image/png, got %q", result.MIMEType)
+	if err != nil || result.MIMEType != "image/png" {
+		t.Fatalf("validate failed: res=%#v err=%v", result, err)
 	}
 }
 
@@ -398,16 +369,13 @@ func TestReadImageExecutorMIMESniffFallback(t *testing.T) {
 	}
 
 	executor := newReadImageExecutor([]string{filePath})
-	result, err := executor.Execute(context.Background(), readImageRequest{
+	result, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  filePath,
-		Action:    readImageActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
-	if err != nil {
-		t.Fatalf("validate failed: %v", err)
-	}
-	if result.MIMEType != "image/png" {
-		t.Fatalf("expected sniff mime_type=image/png, got %q", result.MIMEType)
+	if err != nil || result.MIMEType != "image/png" {
+		t.Fatalf("validate failed: res=%#v err=%v", result, err)
 	}
 }
 
@@ -430,19 +398,13 @@ func TestDetectReadImageMIMEFromFileUsesFileHandle(t *testing.T) {
 	}
 
 	mimeType, err := detectReadImageMIMEFromFile(filePath, file)
-	if err != nil {
-		t.Fatalf("detect mime failed: %v", err)
-	}
-	if mimeType != "image/png" {
-		t.Fatalf("expected sniff mime_type=image/png, got %q", mimeType)
+	if err != nil || mimeType != "image/png" {
+		t.Fatalf("detect mime failed: mime=%q err=%v", mimeType, err)
 	}
 
 	content, err := io.ReadAll(file)
-	if err != nil {
-		t.Fatalf("read from opened fd failed: %v", err)
-	}
-	if string(content) != string(pngHeader) {
-		t.Fatalf("unexpected content from opened fd: %x", content)
+	if err != nil || string(content) != string(pngHeader) {
+		t.Fatalf("unexpected content from opened fd: %x err=%v", content, err)
 	}
 }
 
@@ -454,16 +416,13 @@ func TestReadImageExecutorMIMEFallbackToOctetStream(t *testing.T) {
 	}
 
 	executor := newReadImageExecutor([]string{filePath})
-	result, err := executor.Execute(context.Background(), readImageRequest{
+	result, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  filePath,
-		Action:    readImageActionValidate,
+		Action:    workerbase.ActionValidate,
 	})
-	if err != nil {
-		t.Fatalf("validate failed: %v", err)
-	}
-	if result.MIMEType != "application/octet-stream" {
-		t.Fatalf("expected fallback mime_type=application/octet-stream, got %q", result.MIMEType)
+	if err != nil || result.MIMEType != "application/octet-stream" {
+		t.Fatalf("validate failed: res=%#v err=%v", result, err)
 	}
 }
 
@@ -475,12 +434,12 @@ func TestReadImageExecutorExportRequiresSignedURL(t *testing.T) {
 	}
 
 	executor := newReadImageExecutor([]string{filePath})
-	_, err := executor.Execute(context.Background(), readImageRequest{
+	_, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  filePath,
-		Action:    readImageActionExport,
+		Action:    workerbase.ActionExport,
 	})
-	assertReadImageErrorCode(t, err, readImageCodeInvalidPayload)
+	assertCodedErrorCode(t, err, workerbase.CodeInvalidPayload)
 }
 
 func TestReadImageExecutorExportPropagatesUploadFailure(t *testing.T) {
@@ -490,148 +449,94 @@ func TestReadImageExecutorExportPropagatesUploadFailure(t *testing.T) {
 		t.Fatalf("write test file failed: %v", err)
 	}
 
-	originalHTTPPutFile := httpPutFile
-	httpPutFile = func(_ context.Context, signedURL string, uploadPath string) error {
-		if signedURL != "https://uploads.example.com/put" {
-			t.Fatalf("unexpected signed url: %q", signedURL)
-		}
-		if uploadPath != filepath.Clean(filePath) {
-			t.Fatalf("unexpected upload path: %q", uploadPath)
-		}
-		return errors.New("upload export file failed: boom")
-	}
-	t.Cleanup(func() {
-		httpPutFile = originalHTTPPutFile
-	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer server.Close()
 
 	executor := newReadImageExecutor([]string{filePath})
-	_, err := executor.Execute(context.Background(), readImageRequest{
+	_, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  filePath,
-		Action:    readImageActionExport,
-		SignedURL: "https://uploads.example.com/put",
+		Action:    workerbase.ActionExport,
+		SignedURL: server.URL,
 	})
-	if err == nil {
-		t.Fatalf("expected upload failure")
-	}
-	if !strings.Contains(err.Error(), "upload export file failed: boom") {
+	if err == nil || !strings.Contains(err.Error(), "upload export file failed: boom") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
-func TestBuildCommandResultReadImageMapsDomainError(t *testing.T) {
-	originalRunReadImage := runReadImage
-	t.Cleanup(func() {
-		runReadImage = originalRunReadImage
-	})
-
-	runReadImage = func(_ context.Context, _ readImageRequest) (readImageRunResult, error) {
-		return readImageRunResult{}, newReadImageError(readImageCodeFileNotFound, "file not found")
-	}
-
-	req := buildCommandResult(&registryv1.CommandDispatch{
-		CommandId:   "cmd-read-image-domain",
-		Capability:  readImageCapabilityDeclared,
-		PayloadJson: []byte(`{"session_id":"computerUse","file_path":"/tmp/a.png","action":"read"}`),
-	})
-	result := req.GetCommandResult()
-	if result == nil {
-		t.Fatalf("expected command_result payload")
-	}
-	if result.GetError() == nil {
-		t.Fatalf("expected command error")
-	}
-	if result.GetError().GetCode() != readImageCodeFileNotFound {
-		t.Fatalf("expected error code %q, got %q", readImageCodeFileNotFound, result.GetError().GetCode())
-	}
-}
-
-func TestBuildCommandResultReadImageSuccess(t *testing.T) {
-	originalRunReadImage := runReadImage
-	t.Cleanup(func() {
-		runReadImage = originalRunReadImage
-	})
-
-	runReadImage = func(_ context.Context, req readImageRequest) (readImageRunResult, error) {
-		if req.SessionID != readImageSessionComputerUse || req.FilePath != "/tmp/a.png" || req.Action != readImageActionRead {
-			t.Fatalf("unexpected readImage request: %#v", req)
+func TestCommandHandlersReadImageDispatch(t *testing.T) {
+	t.Run("domain_error", func(t *testing.T) {
+		handlers := commandHandlers{
+			readImage: func(_ context.Context, _ workerbase.TerminalResourcePayload) (workerbase.TerminalResourceResult, error) {
+				return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(workerbase.CodeFileNotFound, "file not found")
+			},
 		}
-		return readImageRunResult{
-			SessionID: readImageSessionComputerUse,
-			FilePath:  "/tmp/a.png",
-			MIMEType:  "image/png",
-			SizeBytes: 3,
-			Blob:      []byte("abc"),
-		}, nil
-	}
-
-	req := buildCommandResult(&registryv1.CommandDispatch{
-		CommandId:   "cmd-read-image-ok",
-		Capability:  readImageCapabilityDeclared,
-		PayloadJson: []byte(`{"session_id":"computerUse","file_path":"/tmp/a.png","action":"read"}`),
-	})
-	result := req.GetCommandResult()
-	if result == nil {
-		t.Fatalf("expected command_result payload")
-	}
-	if result.GetError() != nil {
-		t.Fatalf("expected success, got error %#v", result.GetError())
-	}
-
-	decoded := readImageRunResult{}
-	if err := json.Unmarshal(result.GetPayloadJson(), &decoded); err != nil {
-		t.Fatalf("invalid payload: %v", err)
-	}
-	if decoded.MIMEType != "image/png" || string(decoded.Blob) != "abc" {
-		t.Fatalf("unexpected readImage payload: %#v", decoded)
-	}
-}
-
-func TestBuildCommandResultReadImageExportPassesSignedURL(t *testing.T) {
-	originalRunReadImage := runReadImage
-	t.Cleanup(func() {
-		runReadImage = originalRunReadImage
-	})
-
-	runReadImage = func(_ context.Context, req readImageRequest) (readImageRunResult, error) {
-		if req.SessionID != readImageSessionComputerUse ||
-			req.FilePath != "/tmp/a.png" ||
-			req.Action != readImageActionExport ||
-			req.SignedURL != "https://uploads.example.com/put" {
-			t.Fatalf("unexpected readImage request: %#v", req)
+		req := handlers.dispatch(context.Background(), &registryv1.CommandDispatch{
+			CommandId:   "cmd-read-image-domain",
+			Capability:  readImageCapabilityDeclared,
+			PayloadJson: []byte(`{"session_id":"computerUse","file_path":"/tmp/a.png","action":"read"}`),
+		})
+		if code := req.GetCommandResult().GetError().GetCode(); code != workerbase.CodeFileNotFound {
+			t.Fatalf("expected error code %q, got %q", workerbase.CodeFileNotFound, code)
 		}
-		return readImageRunResult{
-			SessionID: readImageSessionComputerUse,
-			FilePath:  "/tmp/a.png",
-			MIMEType:  "image/png",
-			SizeBytes: 3,
-		}, nil
-	}
-
-	req := buildCommandResult(&registryv1.CommandDispatch{
-		CommandId:   "cmd-read-image-export",
-		Capability:  readImageCapabilityDeclared,
-		PayloadJson: []byte(`{"session_id":"computerUse","file_path":"/tmp/a.png","action":"export","signed_url":"https://uploads.example.com/put"}`),
 	})
-	result := req.GetCommandResult()
-	if result == nil {
-		t.Fatalf("expected command_result payload")
-	}
-	if result.GetError() != nil {
-		t.Fatalf("expected success, got error %#v", result.GetError())
-	}
-}
 
-func assertReadImageErrorCode(t *testing.T, err error, wantCode string) {
-	t.Helper()
-	if err == nil {
-		t.Fatalf("expected error with code %q, got nil", wantCode)
-	}
-	var readErr *readImageError
-	if !errors.As(err, &readErr) {
-		t.Fatalf("expected readImageError, got %T", err)
-	}
-	if readErr.Code() != wantCode {
-		t.Fatalf("expected error code %q, got %q", wantCode, readErr.Code())
-	}
+	t.Run("read_success", func(t *testing.T) {
+		handlers := commandHandlers{
+			readImage: func(_ context.Context, req workerbase.TerminalResourcePayload) (workerbase.TerminalResourceResult, error) {
+				if req.SessionID != readImageSessionComputerUse || req.FilePath != "/tmp/a.png" || req.Action != workerbase.ActionRead {
+					t.Fatalf("unexpected readImage request: %#v", req)
+				}
+				return workerbase.TerminalResourceResult{
+					SessionID: readImageSessionComputerUse,
+					FilePath:  "/tmp/a.png",
+					MIMEType:  "image/png",
+					SizeBytes: 3,
+					Blob:      []byte("abc"),
+				}, nil
+			},
+		}
+		req := handlers.dispatch(context.Background(), &registryv1.CommandDispatch{
+			CommandId:   "cmd-read-image-ok",
+			Capability:  readImageCapabilityDeclared,
+			PayloadJson: []byte(`{"session_id":"computerUse","file_path":"/tmp/a.png","action":"read"}`),
+		})
+		result := req.GetCommandResult()
+		if result == nil || result.GetError() != nil {
+			t.Fatalf("expected success, got %#v", result)
+		}
+		var decoded workerbase.TerminalResourceResult
+		if err := json.Unmarshal(result.GetPayloadJson(), &decoded); err != nil || decoded.MIMEType != "image/png" || string(decoded.Blob) != "abc" {
+			t.Fatalf("unexpected readImage payload: %#v err=%v", decoded, err)
+		}
+	})
+
+	t.Run("export_passes_signed_url", func(t *testing.T) {
+		handlers := commandHandlers{
+			readImage: func(_ context.Context, req workerbase.TerminalResourcePayload) (workerbase.TerminalResourceResult, error) {
+				if req.SessionID != readImageSessionComputerUse ||
+					req.FilePath != "/tmp/a.png" ||
+					req.Action != workerbase.ActionExport ||
+					req.SignedURL != "https://uploads.example.com/put" {
+					t.Fatalf("unexpected readImage request: %#v", req)
+				}
+				return workerbase.TerminalResourceResult{
+					SessionID: readImageSessionComputerUse,
+					FilePath:  "/tmp/a.png",
+					MIMEType:  "image/png",
+					SizeBytes: 3,
+				}, nil
+			},
+		}
+		req := handlers.dispatch(context.Background(), &registryv1.CommandDispatch{
+			CommandId:   "cmd-read-image-export",
+			Capability:  readImageCapabilityDeclared,
+			PayloadJson: []byte(`{"session_id":"computerUse","file_path":"/tmp/a.png","action":"export","signed_url":"https://uploads.example.com/put"}`),
+		})
+		if result := req.GetCommandResult(); result == nil || result.GetError() != nil {
+			t.Fatalf("expected success, got %#v", result)
+		}
+	})
 }

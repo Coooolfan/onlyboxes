@@ -7,6 +7,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 	"github.com/onlyboxes/onlyboxes/worker/worker-bridge-e2b/internal/e2b"
 )
 
@@ -14,7 +15,7 @@ func TestE2BTerminalRecoveryMetadataUsesFullHashWithoutSessionID(t *testing.T) {
 	sessionID := "owner-secret:session-secret"
 	metadata := terminalSessionMetadata(sessionID)
 	hash := metadata[terminalSessionMetadataKey]
-	if len(hash) != 64 || strings.Contains(hash, "owner-secret") || hash != terminalSessionIDHash(sessionID) {
+	if len(hash) != 64 || strings.Contains(hash, "owner-secret") || hash != workerbase.SessionIDHash(sessionID) {
 		t.Fatalf("metadata exposed or did not deterministically map the session: %#v", metadata)
 	}
 	if metadata[terminalSessionSchemaKey] != terminalSessionSchemaVersion ||
@@ -45,7 +46,7 @@ func TestE2BTerminalRecoveryUsesMetadataAndFreshConnection(t *testing.T) {
 		},
 	}
 	manager := newTestTerminalManager(backend, 1)
-	manager.preserveOnClose = true
+	manager.pool.SetPreserveOnClose(true)
 	defer manager.Close()
 
 	lease := time.Now().Add(10 * time.Minute).Truncate(time.Millisecond)
@@ -62,11 +63,11 @@ func TestE2BTerminalRecoveryUsesMetadataAndFreshConnection(t *testing.T) {
 	if connectedID != "sandbox-a" || connectedTimeout < 599 || connectedTimeout > 601 {
 		t.Fatalf("unexpected reconnect: id=%q timeout=%d", connectedID, connectedTimeout)
 	}
-	manager.mu.Lock()
-	recovered := manager.sessions[sessionID]
-	manager.mu.Unlock()
+	manager.pool.Lock()
+	recovered, _ := manager.pool.GetLocked(sessionID)
+	manager.pool.Unlock()
 	if recovered == nil || recovered.sandbox.AccessToken != "fresh-token" ||
-		!recovered.confirmedLeaseExpiresAt.Equal(lease) || recovered.inflight != 0 {
+		!recovered.confirmedLeaseExpiresAt.Equal(lease) || recovered.Inflight != 0 {
 		t.Fatalf("unexpected recovered session: %#v", recovered)
 	}
 }
@@ -151,7 +152,7 @@ func TestE2BTerminalCreationAddsRecoveryMetadata(t *testing.T) {
 	manager := newTestTerminalManager(backend, 1)
 	defer manager.Close()
 
-	result, err := manager.Execute(context.Background(), terminalExecRequest{
+	result, err := manager.Execute(context.Background(), workerbase.TerminalExecPayload{
 		Command:         "pwd",
 		SessionID:       "owner-a:session-create",
 		CreateIfMissing: true,
@@ -161,7 +162,7 @@ func TestE2BTerminalCreationAddsRecoveryMetadata(t *testing.T) {
 		t.Fatalf("create terminal session: %v", err)
 	}
 	if !result.Created || metadata[terminalSessionWorkerMetadataKey] != terminalSessionWorkerMetadata ||
-		metadata[terminalSessionMetadataKey] != terminalSessionIDHash("owner-a:session-create") ||
+		metadata[terminalSessionMetadataKey] != workerbase.SessionIDHash("owner-a:session-create") ||
 		metadata[terminalSessionSchemaKey] != terminalSessionSchemaVersion {
 		t.Fatalf("unexpected recovery metadata: %#v", metadata)
 	}
