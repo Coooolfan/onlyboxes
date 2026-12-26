@@ -108,7 +108,7 @@ export function getSeoForPath(pathname: string): PageSeoData {
     }
   }
 
-  return notFoundSeo(normalizedPathname === '/404' ? '/404' : normalizedPathname)
+  return notFoundSeo(normalizedPathname)
 }
 
 function upsertHeadTag<K extends 'meta' | 'link'>(

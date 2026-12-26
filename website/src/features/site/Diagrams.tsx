@@ -1,24 +1,25 @@
 import { useState } from 'react'
-import architectureDarkUrl from '../../../../static/architecture-dark.svg?url'
-import architectureUrl from '../../../../static/architecture.svg?url'
-import architectureZhCnDarkUrl from '../../../../static/architecture.zh-CN-dark.svg?url'
-import architectureZhCnUrl from '../../../../static/architecture.zh-CN.svg?url'
-import storageDarkUrl from '../../../../static/persistent-storage-arch-dark.svg?url'
-import storageUrl from '../../../../static/persistent-storage-arch.svg?url'
-import storageZhCnDarkUrl from '../../../../static/persistent-storage-arch.zh-CN-dark.svg?url'
-import storageZhCnUrl from '../../../../static/persistent-storage-arch.zh-CN.svg?url'
-import dockerDarkUrl from '../../../../static/public-preview-seq-docker-dark.svg?url'
-import dockerUrl from '../../../../static/public-preview-seq-docker.svg?url'
-import dockerZhCnDarkUrl from '../../../../static/public-preview-seq-docker.zh-CN-dark.svg?url'
-import dockerZhCnUrl from '../../../../static/public-preview-seq-docker.zh-CN.svg?url'
-import e2bDarkUrl from '../../../../static/public-preview-seq-e2b-dark.svg?url'
-import e2bUrl from '../../../../static/public-preview-seq-e2b.svg?url'
-import e2bZhCnDarkUrl from '../../../../static/public-preview-seq-e2b.zh-CN-dark.svg?url'
-import e2bZhCnUrl from '../../../../static/public-preview-seq-e2b.zh-CN.svg?url'
 import type { DocsLocale } from '../docs/registry'
 import { useSiteContext } from './SiteContext'
 
 type ThemedUrls = Record<DocsLocale, { light: string; dark: string }>
+
+const diagramAssets = import.meta.glob<string>(
+  '../../../../static/{architecture,persistent-storage-arch,public-preview-seq-}*.svg',
+  { eager: true, query: '?url', import: 'default' },
+)
+
+function themedUrls(base: string): ThemedUrls {
+  const url = (suffix: string) => {
+    const asset = diagramAssets[`../../../../static/${base}${suffix}.svg`]
+    if (!asset) throw new Error(`Missing diagram asset: ${base}${suffix}.svg`)
+    return asset
+  }
+  return {
+    en: { light: url(''), dark: url('-dark') },
+    'zh-CN': { light: url('.zh-CN'), dark: url('.zh-CN-dark') },
+  }
+}
 
 interface ThemedDiagramProps {
   urls: ThemedUrls
@@ -44,31 +45,12 @@ function ThemedDiagram({ urls, alt, width, height, className = '', eager = false
   )
 }
 
-const architectureUrls: ThemedUrls = {
-  en: { light: architectureUrl, dark: architectureDarkUrl },
-  'zh-CN': { light: architectureZhCnUrl, dark: architectureZhCnDarkUrl },
-}
-
-const storageUrls: ThemedUrls = {
-  en: { light: storageUrl, dark: storageDarkUrl },
-  'zh-CN': { light: storageZhCnUrl, dark: storageZhCnDarkUrl },
-}
+const architectureUrls = themedUrls('architecture')
+const storageUrls = themedUrls('persistent-storage-arch')
 
 const previewFlows = {
-  docker: {
-    label: 'Docker / Boxlite',
-    urls: {
-      en: { light: dockerUrl, dark: dockerDarkUrl },
-      'zh-CN': { light: dockerZhCnUrl, dark: dockerZhCnDarkUrl },
-    },
-  },
-  e2b: {
-    label: 'E2B',
-    urls: {
-      en: { light: e2bUrl, dark: e2bDarkUrl },
-      'zh-CN': { light: e2bZhCnUrl, dark: e2bZhCnDarkUrl },
-    },
-  },
+  docker: { label: 'Docker / Boxlite', urls: themedUrls('public-preview-seq-docker') },
+  e2b: { label: 'E2B', urls: themedUrls('public-preview-seq-e2b') },
 } as const
 
 export function ArchitectureDiagram({ className, eager }: { className?: string; eager?: boolean }) {

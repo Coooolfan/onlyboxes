@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import { Github, Languages, List, Moon, Sun, X } from 'lucide-react'
 import {
+  type DocEntry,
   type DocsLocale,
   docsLocaleLabels,
   getAlternateDocHref,
-  getDocEntry,
   getDocHref,
   getOtherDocsLocale,
   listLocaleSections,
@@ -73,15 +73,7 @@ function useTableOfContents(key: string) {
   return items
 }
 
-function areSameIds(left: string[], right: string[]) {
-  if (left.length !== right.length) {
-    return false
-  }
-
-  return left.every((value, index) => value === right[index])
-}
-
-function useVisibleTocItems(items: TocItem[], key: string) {
+function useVisibleTocItems(items: TocItem[]) {
   const [activeIds, setActiveIds] = useState<string[]>([])
 
   useEffect(() => {
@@ -122,7 +114,11 @@ function useVisibleTocItems(items: TocItem[], key: string) {
         return sectionBottom > viewportTop && sectionTop < viewportBottom ? [heading.id] : []
       })
 
-      setActiveIds((current) => (areSameIds(current, nextActiveIds) ? current : nextActiveIds))
+      setActiveIds((current) =>
+        current.length === nextActiveIds.length && current.every((value, index) => value === nextActiveIds[index])
+          ? current
+          : nextActiveIds,
+      )
     }
 
     const scheduleUpdate = () => {
@@ -139,7 +135,7 @@ function useVisibleTocItems(items: TocItem[], key: string) {
       window.removeEventListener('scroll', scheduleUpdate)
       window.removeEventListener('resize', scheduleUpdate)
     }
-  }, [items, key])
+  }, [items])
 
   return activeIds
 }
@@ -317,15 +313,12 @@ function DocsTableOfContents({
   )
 }
 
-export function DocsPage({ locale }: { locale: DocsLocale }) {
-  const params = useParams()
-  const currentSlug = (params['*'] ?? '').replace(/^\/+|\/+$/g, '')
-  const entry = getDocEntry(locale, currentSlug)
+export function DocsPage({ entry }: { entry: DocEntry }) {
+  const { locale, meta: { slug: currentSlug, title }, Component: CurrentDoc } = entry
   const copy = docsCopy[locale]
   const [isMenuOpen, setIsMenuOpen] = useState(false)
-  const tocKey = `${locale}:${currentSlug}:${entry?.meta.title ?? '404'}`
-  const tocItems = useTableOfContents(tocKey)
-  const activeTocItems = useVisibleTocItems(tocItems, tocKey)
+  const tocItems = useTableOfContents(`${locale}:${currentSlug}:${title}`)
+  const activeTocItems = useVisibleTocItems(tocItems)
   const targetLocale = getOtherDocsLocale(locale)
 
   const { isDark, setIsDark, setLocale: setSiteLocale } = useSiteContext()
@@ -339,7 +332,6 @@ export function DocsPage({ locale }: { locale: DocsLocale }) {
   }, [locale, currentSlug])
 
   useEffect(() => {
-    if (!entry) return
     const { hash } = window.location
     if (!hash) return
     const frame = requestAnimationFrame(() => {
@@ -349,12 +341,7 @@ export function DocsPage({ locale }: { locale: DocsLocale }) {
     return () => cancelAnimationFrame(frame)
   }, [entry])
 
-  if (!entry) {
-    return null
-  }
-
-  const alternateHref = getAlternateDocHref(locale, entry.meta.slug)
-  const CurrentDoc = entry.Component
+  const alternateHref = getAlternateDocHref(locale, currentSlug)
 
   const headerBtnClass = `inline-flex items-center gap-2 rounded px-3 py-2 text-sm font-medium transition-colors duration-300 ${
     isDark

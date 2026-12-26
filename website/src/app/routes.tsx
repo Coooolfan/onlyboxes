@@ -13,11 +13,12 @@ function LocaleDocsPage() {
     return <SiteNotFoundPage />
   }
 
-  if (getDocEntry(locale, slug) === null) {
+  const entry = getDocEntry(locale, slug)
+  if (entry === null) {
     return <Navigate replace to="/404" />
   }
 
-  return <DocsPage locale={locale} />
+  return <DocsPage entry={entry} />
 }
 
 export function WebsiteRoutes() {

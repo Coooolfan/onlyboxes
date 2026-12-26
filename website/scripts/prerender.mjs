@@ -4,116 +4,52 @@ import { pathToFileURL } from 'node:url'
 
 const rootDir = path.resolve(import.meta.dirname, '..')
 const distDir = path.join(rootDir, 'dist')
-const manifestPath = path.join(distDir, '.vite', 'manifest.json')
-const serverEntryPath = path.join(distDir, 'server', 'entry-server.js')
+const template = fs.readFileSync(path.join(distDir, 'index.html'), 'utf8')
+const serverEntry = await import(pathToFileURL(path.join(distDir, 'server', 'entry-server.js')).href)
 
-const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
-const serverEntry = await import(pathToFileURL(serverEntryPath).href)
-
-function escapeHtml(value) {
-  return value
+function escapeMarkup(value) {
+  return String(value)
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;')
 }
 
-function ensurePosixPath(value) {
-  return value.split(path.sep).join('/')
-}
-
-function findClientEntry() {
-  const entries = Object.entries(manifest).filter(([, chunk]) => chunk.isEntry)
-
-  const preferred = entries.find(([key, chunk]) => key === 'index.html' || key === 'src/main.tsx' || chunk.src === 'src/main.tsx')
-
-  if (preferred) {
-    return preferred[1]
-  }
-
-  if (entries.length === 0) {
-    throw new Error('Unable to locate client entry in manifest')
-  }
-
-  return entries[0][1]
-}
-
-function collectCssFiles(chunk, seen = new Set()) {
-  const cssFiles = new Set(chunk.css ?? [])
-
-  for (const imported of chunk.imports ?? []) {
-    if (seen.has(imported)) {
-      continue
-    }
-
-    seen.add(imported)
-    const importedChunk = manifest[imported]
-
-    if (!importedChunk) {
-      continue
-    }
-
-    for (const cssFile of collectCssFiles(importedChunk, seen)) {
-      cssFiles.add(cssFile)
-    }
-  }
-
-  return cssFiles
-}
-
-function renderHead(seo, clientEntry) {
-  const cssLinks = [...collectCssFiles(clientEntry)]
-    .map((href) => `<link rel="stylesheet" href="/${escapeHtml(ensurePosixPath(href))}">`)
-    .join('\n    ')
-
-  const alternateLinks = seo.alternates
-    .map((alternate) => `<link data-ob-seo="alternate" rel="alternate" hreflang="${escapeHtml(alternate.hrefLang)}" href="${escapeHtml(alternate.href)}">`)
-    .join('\n    ')
-
-  const robotsMeta = seo.robots ? `<meta data-ob-seo="robots" name="robots" content="${escapeHtml(seo.robots)}">` : ''
-
+function renderSeoHead(seo) {
   return [
-    '<meta charset="UTF-8">',
-    '<link rel="icon" type="image/png" href="/favicon.png">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
-    `<title>${escapeHtml(seo.title)}</title>`,
-    `<meta data-ob-seo="description" name="description" content="${escapeHtml(seo.description)}">`,
-    `<link data-ob-seo="canonical" rel="canonical" href="${escapeHtml(seo.canonical)}">`,
-    robotsMeta,
-    alternateLinks,
-    cssLinks,
+    `<title>${escapeMarkup(seo.title)}</title>`,
+    `<meta data-ob-seo="description" name="description" content="${escapeMarkup(seo.description)}">`,
+    `<link data-ob-seo="canonical" rel="canonical" href="${escapeMarkup(seo.canonical)}">`,
+    seo.robots ? `<meta data-ob-seo="robots" name="robots" content="${escapeMarkup(seo.robots)}">` : '',
+    ...seo.alternates.map(
+      (alt) => `<link data-ob-seo="alternate" rel="alternate" hreflang="${escapeMarkup(alt.hrefLang)}" href="${escapeMarkup(alt.href)}">`,
+    ),
   ].filter(Boolean).join('\n    ')
 }
 
-function renderDocument({ appHtml, seo }, clientEntry) {
-  return `<!doctype html>
-<html lang="${escapeHtml(seo.lang)}">
-  <head>
-    ${renderHead(seo, clientEntry)}
-  </head>
-  <body>
-    <div id="root">${appHtml}</div>
-    <script type="module" crossorigin src="/${escapeHtml(ensurePosixPath(clientEntry.file))}"></script>
-  </body>
-</html>
-`
+function renderDocument({ appHtml, seo }) {
+  return template
+    .replace(/<html lang="[^"]*">/, () => `<html lang="${escapeMarkup(seo.lang)}">`)
+    .replace(/<title>[\s\S]*?<\/title>/, () => renderSeoHead(seo))
+    .replace('<div id="root"></div>', () => `<div id="root">${appHtml}</div>`)
 }
 
 function renderRedirectDocument(page) {
   return `<!doctype html>
-<html lang="${escapeHtml(page.seo.lang)}">
+<html lang="${escapeMarkup(page.seo.lang)}">
   <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>${escapeHtml(page.seo.title)}</title>
-    <meta data-ob-seo="description" name="description" content="${escapeHtml(page.seo.description)}">
-    <meta data-ob-seo="robots" name="robots" content="${escapeHtml(page.seo.robots ?? 'noindex')}">
-    <link data-ob-seo="canonical" rel="canonical" href="${escapeHtml(page.seo.canonical)}">
-    <meta http-equiv="refresh" content="0; url=${escapeHtml(page.redirectTo)}">
+    <title>${escapeMarkup(page.seo.title)}</title>
+    <meta data-ob-seo="description" name="description" content="${escapeMarkup(page.seo.description)}">
+    <meta data-ob-seo="robots" name="robots" content="${escapeMarkup(page.seo.robots ?? 'noindex')}">
+    <link data-ob-seo="canonical" rel="canonical" href="${escapeMarkup(page.seo.canonical)}">
+    <meta http-equiv="refresh" content="0; url=${escapeMarkup(page.redirectTo)}">
     <script>window.location.replace(${JSON.stringify(page.redirectTo)})</script>
   </head>
   <body>
-    <p>Redirecting to <a href="${escapeHtml(page.redirectTo)}">${escapeHtml(page.redirectTo)}</a>...</p>
+    <p>Redirecting to <a href="${escapeMarkup(page.redirectTo)}">${escapeMarkup(page.redirectTo)}</a>...</p>
   </body>
 </html>
 `
@@ -136,16 +72,6 @@ function writeHtmlFile(targetFile, html) {
   fs.writeFileSync(targetFile, html)
 }
 
-const clientEntry = findClientEntry()
-function escapeXml(value) {
-  return String(value)
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&apos;')
-}
-
 const pages = serverEntry.getPrerenderPages()
 const sitemapEntries = []
 
@@ -158,13 +84,13 @@ for (const page of pages) {
   }
 
   const renderedPage = serverEntry.renderPage(page.pathname)
-  writeHtmlFile(outputFile, renderDocument(renderedPage, clientEntry))
+  writeHtmlFile(outputFile, renderDocument(renderedPage))
 
   if (page.pathname !== '/404' && !renderedPage.seo.robots?.includes('noindex')) {
     sitemapEntries.push([
       '  <url>',
-      `    <loc>${escapeXml(renderedPage.seo.canonical)}</loc>`,
-      ...renderedPage.seo.alternates.map((alt) => `    <xhtml:link rel="alternate" hreflang="${escapeXml(alt.hrefLang)}" href="${escapeXml(alt.href)}"/>`),
+      `    <loc>${escapeMarkup(renderedPage.seo.canonical)}</loc>`,
+      ...renderedPage.seo.alternates.map((alt) => `    <xhtml:link rel="alternate" hreflang="${escapeMarkup(alt.hrefLang)}" href="${escapeMarkup(alt.href)}"/>`),
       '  </url>',
     ].join('\n'))
   }

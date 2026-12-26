@@ -33,51 +33,21 @@ const mdxPlugin = mdx({
 
 mdxPlugin.enforce = 'pre'
 
-const SHARED_PUBLIC_ASSETS: ReadonlyArray<{
-  publicPath: string
-  sourcePath: string
-}> = [
-  { publicPath: 'install.py', sourcePath: '../scripts/install.py' },
-  { publicPath: 'install.sh', sourcePath: '../scripts/install.sh' },
-  { publicPath: 'docs-assets/claude-code-demo.jpg', sourcePath: '../static/claude-code-demo.jpg' },
-  { publicPath: 'docs-assets/quickstart-login.png', sourcePath: '../static/docs/quickstart-login.png' },
-  {
-    publicPath: 'docs-assets/quickstart-token-modal.png',
-    sourcePath: '../static/docs/quickstart-token-modal.png',
-  },
-  {
-    publicPath: 'docs-assets/quickstart-worker-created-modal.jpg',
-    sourcePath: '../static/docs/quickstart-worker-created-modal.jpg',
-  },
-  {
-    publicPath: 'docs-assets/quickstart-worker-startup-tool.jpg',
-    sourcePath: '../static/docs/quickstart-worker-startup-tool.jpg',
-  },
-  {
-    publicPath: 'docs-assets/quickstart-workers-page.png',
-    sourcePath: '../static/docs/quickstart-workers-page.png',
-  },
+const SHARED_PUBLIC_ASSETS: ReadonlyArray<readonly [publicPath: string, sourcePath: string]> = [
+  ['install.py', '../scripts/install.py'],
+  ['install.sh', '../scripts/install.sh'],
+  ['docs-assets/claude-code-demo.jpg', '../static/claude-code-demo.jpg'],
+  ['docs-assets/quickstart-login.png', '../static/docs/quickstart-login.png'],
+  ['docs-assets/quickstart-token-modal.png', '../static/docs/quickstart-token-modal.png'],
+  ['docs-assets/quickstart-worker-created-modal.jpg', '../static/docs/quickstart-worker-created-modal.jpg'],
+  ['docs-assets/quickstart-worker-startup-tool.jpg', '../static/docs/quickstart-worker-startup-tool.jpg'],
+  ['docs-assets/quickstart-workers-page.png', '../static/docs/quickstart-workers-page.png'],
 ]
 
 function syncSharedPublicAssetsPlugin(): Plugin {
   let rootDir = import.meta.dirname
   let publicDir = path.resolve(import.meta.dirname, 'public')
   let enabled = true
-
-  function syncAssets() {
-    if (!enabled) {
-      return
-    }
-    for (const asset of SHARED_PUBLIC_ASSETS) {
-      const sourceFile = path.resolve(rootDir, asset.sourcePath)
-      if (!fs.existsSync(sourceFile) || !fs.statSync(sourceFile).isFile()) {
-        throw new Error(`Missing shared public asset source: ${sourceFile}`)
-      }
-      const targetFile = path.join(publicDir, ...asset.publicPath.split('/'))
-      fs.mkdirSync(path.dirname(targetFile), { recursive: true })
-      fs.copyFileSync(sourceFile, targetFile)
-    }
-  }
 
   return {
     name: 'sync-shared-public-assets',
@@ -87,58 +57,25 @@ function syncSharedPublicAssetsPlugin(): Plugin {
       enabled = !config.build.ssr && config.mode !== 'test'
     },
     buildStart() {
-      syncAssets()
-    },
-  }
-}
-
-function previewDirectoryRedirectPlugin(): Plugin {
-  let outDir = path.resolve(import.meta.dirname, 'dist')
-
-  return {
-    name: 'preview-directory-redirect',
-    configResolved(config) {
-      outDir = path.resolve(config.root, config.build.outDir)
-    },
-    configurePreviewServer(server) {
-      server.middlewares.use((req, res, next) => {
-        if (!req.url || (req.method !== 'GET' && req.method !== 'HEAD')) {
-          next()
-          return
+      if (!enabled) return
+      for (const [publicPath, sourcePath] of SHARED_PUBLIC_ASSETS) {
+        const sourceFile = path.resolve(rootDir, sourcePath)
+        if (!fs.existsSync(sourceFile) || !fs.statSync(sourceFile).isFile()) {
+          throw new Error(`Missing shared public asset source: ${sourceFile}`)
         }
-
-        const requestUrl = new URL(req.url, 'http://localhost')
-        const pathname = requestUrl.pathname
-
-        if (pathname === '/' || pathname.endsWith('/') || path.extname(pathname)) {
-          next()
-          return
-        }
-
-        const targetIndex = path.join(outDir, pathname.replace(/^\//, ''), 'index.html')
-
-        if (!fs.existsSync(targetIndex)) {
-          next()
-          return
-        }
-
-        res.statusCode = 308
-        res.setHeader('Location', `${pathname}/${requestUrl.search}`)
-        res.end()
-      })
+        const targetFile = path.join(publicDir, ...publicPath.split('/'))
+        fs.mkdirSync(path.dirname(targetFile), { recursive: true })
+        fs.copyFileSync(sourceFile, targetFile)
+      }
     },
   }
 }
 
 // https://vite.dev/config/
 export default defineConfig({
-  build: {
-    manifest: true,
-  },
   plugins: [
     mdxPlugin,
     syncSharedPublicAssetsPlugin(),
-    previewDirectoryRedirectPlugin(),
     react({
       include: /\.(mdx|js|jsx|ts|tsx)$/,
     }),

@@ -41,10 +41,6 @@ function normalizeSlug(slug: string) {
   return slug.replace(/^\/+|\/+$/g, '')
 }
 
-function withTrailingSlash(pathname: string) {
-  return pathname.endsWith('/') ? pathname : `${pathname}/`
-}
-
 function createEntries() {
   const entries: DocEntry[] = []
   const seen = new Set<string>()
@@ -99,12 +95,12 @@ export function getOtherDocsLocale(locale: DocsLocale): DocsLocale {
 }
 
 export function getDocsRootHref(locale: DocsLocale) {
-  return withTrailingSlash(`/${locale}/docs`)
+  return `/${locale}/docs/`
 }
 
 export function getDocHref(locale: DocsLocale, slug: string) {
   const normalizedSlug = normalizeSlug(slug)
-  return normalizedSlug ? withTrailingSlash(`/${locale}/docs/${normalizedSlug}`) : getDocsRootHref(locale)
+  return normalizedSlug ? `/${locale}/docs/${normalizedSlug}/` : getDocsRootHref(locale)
 }
 
 export function listLocaleDocs(locale: DocsLocale) {

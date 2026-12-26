@@ -1,31 +1,28 @@
 import { fireEvent, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mockClipboard } from '../../../test/clipboard'
 import { CopyButton } from '../CopyButton'
 
 describe('CopyButton', () => {
-  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  let restoreClipboard: (() => void) | undefined
 
   afterEach(() => {
     vi.restoreAllMocks()
-    if (originalClipboard) {
-      Object.defineProperty(navigator, 'clipboard', originalClipboard)
-    } else {
-      Reflect.deleteProperty(navigator, 'clipboard')
-    }
+    restoreClipboard?.()
+    restoreClipboard = undefined
   })
 
   it('does not schedule a reset timer if unmounted while clipboard write is pending', async () => {
     let resolveWrite!: () => void
-    const writeText = vi.fn(
-      () =>
-        new Promise<void>((resolve) => {
-          resolveWrite = resolve
-        }),
+    const clipboard = mockClipboard(
+      vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveWrite = resolve
+          }),
+      ),
     )
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { writeText },
-    })
+    restoreClipboard = clipboard.restore
 
     const setTimeoutSpy = vi.spyOn(window, 'setTimeout')
     const view = render(
@@ -33,7 +30,7 @@ describe('CopyButton', () => {
     )
 
     fireEvent.click(view.getByRole('button', { name: 'Copy command' }))
-    expect(writeText).toHaveBeenCalledWith('hello')
+    expect(clipboard.writeText).toHaveBeenCalledWith('hello')
 
     view.unmount()
     resolveWrite()

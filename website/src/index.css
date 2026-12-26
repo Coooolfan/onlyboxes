@@ -87,12 +87,7 @@ pre ::selection {
   --ob-docs-scrollbar: rgba(23, 23, 23, 0.14);
   --ob-docs-scrollbar-hover: rgba(23, 23, 23, 0.28);
   --ob-pre-selection: rgba(9, 105, 218, 0.22);
-  --ob-blockquote-bg: #fafafa;
-  --ob-blockquote-border: #e5e5e5;
-  --ob-blockquote-text: #525252;
-  --ob-table-header-bg: #fafafa;
-  --ob-table-border: #e5e5e5;
-  --ob-table-text: #525252;
+  --ob-surface: #fafafa;
 }
 
 /* Docs theme tokens — dark */
@@ -110,12 +105,7 @@ pre ::selection {
   --ob-docs-scrollbar: rgba(255, 255, 255, 0.14);
   --ob-docs-scrollbar-hover: rgba(255, 255, 255, 0.28);
   --ob-pre-selection: rgba(255, 255, 255, 0.2);
-  --ob-blockquote-bg: #141414;
-  --ob-blockquote-border: #262626;
-  --ob-blockquote-text: #a3a3a3;
-  --ob-table-header-bg: #141414;
-  --ob-table-border: #262626;
-  --ob-table-text: #a3a3a3;
+  --ob-surface: #141414;
 }
 
 /* Shiki emits both token palettes at build time; the docs theme selects one. */
