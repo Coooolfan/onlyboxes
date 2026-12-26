@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { consumePrefill, setPrefill } from '@/composables/useWorkerStartupPrefill'
+import { consumePrefill, setPrefill } from '@/composables/useWorkerStartupTool'
 
 describe('useWorkerStartupPrefill', () => {
   it('returns null when no data has been set', () => {

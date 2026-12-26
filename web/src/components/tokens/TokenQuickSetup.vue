@@ -3,20 +3,76 @@ import { computed, ref } from 'vue'
 
 import CopyButton from '@/components/ui/CopyButton.vue'
 import { useCopyFeedback } from '@/composables/useCopyFeedback'
-import type { MCPSnippet, MCPSnippetKey } from '@/composables/useMCPSnippets'
+
+type MCPSnippetKey = 'claude-code' | 'http-header' | 'mcp-json'
+
+interface MCPSnippet {
+  key: MCPSnippetKey
+  label: string
+  kind: 'Command' | 'Parameter'
+  value: string
+}
+
+const fallbackConsoleOrigin = 'http://127.0.0.1:8089'
 
 const props = defineProps<{
-  snippets: MCPSnippet[]
+  token: string
 }>()
 
 const activeKey = ref<MCPSnippetKey>('claude-code')
 const copyFeedback = useCopyFeedback({ fallbackErrorMessage: 'Failed to copy template.' })
 
+const snippets = computed<MCPSnippet[]>(() => {
+  const tokenValue = props.token.trim()
+  if (!tokenValue) {
+    return []
+  }
+
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : fallbackConsoleOrigin
+  const mcpURL = new URL('/mcp', origin).toString()
+  const authorizationHeader = `Authorization: Bearer ${tokenValue}`
+
+  return [
+    {
+      key: 'claude-code',
+      label: 'claude code',
+      kind: 'Command',
+      value: `claude mcp add --transport http onlyboxes "${mcpURL}" --header "${authorizationHeader}"`,
+    },
+    {
+      key: 'http-header',
+      label: 'http header',
+      kind: 'Parameter',
+      value: authorizationHeader,
+    },
+    {
+      key: 'mcp-json',
+      label: 'mcp json',
+      kind: 'Parameter',
+      value: JSON.stringify(
+        {
+          mcpServers: {
+            onlyboxes: {
+              url: mcpURL,
+              headers: { Authorization: `Bearer ${tokenValue}` },
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    },
+  ]
+})
+
 const activeSnippet = computed<MCPSnippet | null>(() => {
-  if (props.snippets.length === 0) {
+  if (snippets.value.length === 0) {
     return null
   }
-  return props.snippets.find((snippet) => snippet.key === activeKey.value) ?? props.snippets[0]!
+  return snippets.value.find((snippet) => snippet.key === activeKey.value) ?? snippets.value[0]!
 })
 
 function selectSnippet(key: MCPSnippetKey): void {
@@ -61,7 +117,7 @@ function selectSnippet(key: MCPSnippetKey): void {
       class="grid gap-2.5 rounded-default border border-stroke bg-surface-soft p-3"
     >
       <code
-        class="ui-code-block token-usage-value block rounded-default border p-3 font-mono text-xs leading-[1.55] break-all whitespace-pre-wrap"
+        class="token-usage-value block rounded-default border border-code-border bg-code-bg p-3 font-mono text-xs leading-[1.55] text-code-fg break-all whitespace-pre-wrap"
         >{{ activeSnippet.value }}</code
       >
       <div class="flex justify-end">

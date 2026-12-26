@@ -83,13 +83,13 @@ const isCommandMode = computed(() => previewMode.value === 'command')
       <code
         v-if="isCommandMode"
         data-testid="startup-command-preview"
-        class="ui-code-block block rounded-default border p-4 font-mono text-[13px] leading-[1.6] break-all whitespace-pre-wrap"
+        class="block rounded-default border border-code-border bg-code-bg p-4 font-mono text-[13px] leading-[1.6] text-code-fg break-all whitespace-pre-wrap"
         >{{ commandText }}</code
       >
       <code
         v-else
         data-testid="config-file-preview"
-        class="ui-code-block block rounded-default border p-4 font-mono text-[13px] leading-[1.6] break-all whitespace-pre-wrap"
+        class="block rounded-default border border-code-border bg-code-bg p-4 font-mono text-[13px] leading-[1.6] text-code-fg break-all whitespace-pre-wrap"
         >{{ configTomlText || 'config.toml is not available for this startup preset.' }}</code
       >
 

@@ -4,17 +4,27 @@ import { onBeforeRouteLeave } from 'vue-router'
 
 import PageHeader from '@/components/layout/PageHeader.vue'
 import AppAlert from '@/components/ui/AppAlert.vue'
+import AppField from '@/components/ui/AppField.vue'
+import AppInput from '@/components/ui/AppInput.vue'
+import WorkerAdvancedSection from '@/components/worker-tool/WorkerAdvancedSection.vue'
 import WorkerCommandPreviewPanel, {
   type PreviewMode,
 } from '@/components/worker-tool/WorkerCommandPreviewPanel.vue'
+import WorkerCoreConfigFields from '@/components/worker-tool/WorkerCoreConfigFields.vue'
+import WorkerFieldGrid from '@/components/worker-tool/WorkerFieldGrid.vue'
 import WorkerProfileSelector from '@/components/worker-tool/WorkerProfileSelector.vue'
-import WorkerSandboxConfigForm from '@/components/worker-tool/WorkerSandboxConfigForm.vue'
 import WorkerSysConfigForm from '@/components/worker-tool/WorkerSysConfigForm.vue'
+import {
+  boxliteAdvancedFields,
+  dockerAdvancedFields,
+} from '@/components/worker-tool/workerFieldSpecs'
 import { useCopyFeedback } from '@/composables/useCopyFeedback'
-import { useCallTimeoutSync, useTerminalLeaseClamp } from '@/composables/useWorkerConfigConstraints'
-import { consumePrefill } from '@/composables/useWorkerStartupPrefill'
-import { useWorkerStartupTool } from '@/composables/useWorkerStartupTool'
-import { downloadTextFile } from '@/utils/download'
+import {
+  consumePrefill,
+  useCallTimeoutSync,
+  useTerminalLeaseClamp,
+  useWorkerStartupTool,
+} from '@/composables/useWorkerStartupTool'
 
 const leavePromptMessage =
   'WORKER_ID and WORKER_SECRET are already filled in. This is the last time the key will be visible. Please confirm you have saved them before leaving this page.'
@@ -54,7 +64,19 @@ function downloadConfigFile(): void {
   if (!canDownloadConfigFile.value) {
     return
   }
-  downloadTextFile('config.toml', configTomlText.value, 'application/toml')
+  if (typeof document === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    throw new Error('File download is unavailable in this environment.')
+  }
+  const blob = new Blob([configTomlText.value], { type: 'application/toml;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = 'config.toml'
+  anchor.style.display = 'none'
+  document.body.appendChild(anchor)
+  anchor.click()
+  document.body.removeChild(anchor)
+  URL.revokeObjectURL(url)
 }
 
 function handleBeforeUnload(event: BeforeUnloadEvent): void {
@@ -106,22 +128,48 @@ onBeforeUnmount(() => {
 
         <div class="h-px bg-stroke/80"></div>
 
-        <WorkerSandboxConfigForm
-          v-if="workerKind === 'worker-docker'"
-          key="docker"
-          kind="docker"
-          :config="workerDockerConfig"
-          :auto-call-timeout-sec="dockerAutoCallTimeoutSec"
-          :show-prefilled-credential-hint="hasPrefilledCredentials"
-        />
-        <WorkerSandboxConfigForm
-          v-else-if="workerKind === 'worker-boxlite'"
-          key="boxlite"
-          kind="boxlite"
-          :config="workerBoxliteConfig"
-          :auto-call-timeout-sec="boxliteAutoCallTimeoutSec"
-          :show-prefilled-credential-hint="hasPrefilledCredentials"
-        />
+        <div v-if="workerKind === 'worker-docker'" key="docker" class="grid gap-4">
+          <h2 class="m-0 text-base font-semibold">Core Configuration</h2>
+
+          <WorkerCoreConfigFields
+            :config="workerDockerConfig"
+            :auto-call-timeout-sec="dockerAutoCallTimeoutSec"
+            :show-prefilled-credential-hint="hasPrefilledCredentials"
+            binary-path-placeholder="./onlyboxes-worker-docker"
+          />
+
+          <WorkerAdvancedSection test-id="docker-advanced-section">
+            <WorkerFieldGrid :config="workerDockerConfig" :fields="dockerAdvancedFields" />
+          </WorkerAdvancedSection>
+        </div>
+
+        <div v-else-if="workerKind === 'worker-boxlite'" key="boxlite" class="grid gap-4">
+          <h2 class="m-0 text-base font-semibold">Core Configuration</h2>
+
+          <WorkerCoreConfigFields
+            :config="workerBoxliteConfig"
+            :auto-call-timeout-sec="boxliteAutoCallTimeoutSec"
+            :show-prefilled-credential-hint="hasPrefilledCredentials"
+            binary-path-placeholder="./onlyboxes-worker-boxlite"
+          >
+            <AppField
+              label="WORKER_BOXLITE_HOME"
+              hint="Optional home directory for local Boxlite state."
+              span
+            >
+              <AppInput
+                v-model="workerBoxliteConfig.boxliteHome"
+                trim
+                placeholder="/var/lib/onlyboxes/boxlite"
+              />
+            </AppField>
+          </WorkerCoreConfigFields>
+
+          <WorkerAdvancedSection test-id="boxlite-advanced-section">
+            <WorkerFieldGrid :config="workerBoxliteConfig" :fields="boxliteAdvancedFields" />
+          </WorkerAdvancedSection>
+        </div>
+
         <WorkerSysConfigForm
           v-else
           :config="workerSysConfig"

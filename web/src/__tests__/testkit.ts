@@ -1,9 +1,58 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { vi } from 'vitest'
 
 import App from '../App.vue'
 import router from '../router'
+
+if (typeof HTMLDialogElement !== 'undefined') {
+  if (!HTMLDialogElement.prototype.showModal) {
+    HTMLDialogElement.prototype.showModal = function showModal() {
+      this.setAttribute('open', '')
+    }
+  }
+  if (!HTMLDialogElement.prototype.close) {
+    HTMLDialogElement.prototype.close = function close() {
+      this.removeAttribute('open')
+    }
+  }
+}
+
+if (typeof HTMLElement !== 'undefined' && !HTMLElement.prototype.showPopover) {
+  const openPopovers = new WeakSet<HTMLElement>()
+  const dispatchToggle = (
+    el: HTMLElement,
+    oldState: 'open' | 'closed',
+    newState: 'open' | 'closed',
+  ) => {
+    const event = new Event('toggle')
+    Object.assign(event, { oldState, newState })
+    el.dispatchEvent(event)
+  }
+  HTMLElement.prototype.showPopover = function showPopover() {
+    if (openPopovers.has(this)) {
+      return
+    }
+    openPopovers.add(this)
+    dispatchToggle(this, 'closed', 'open')
+  }
+  HTMLElement.prototype.hidePopover = function hidePopover() {
+    if (!openPopovers.has(this)) {
+      return
+    }
+    openPopovers.delete(this)
+    dispatchToggle(this, 'open', 'closed')
+  }
+  HTMLElement.prototype.togglePopover = function togglePopover(force?: boolean) {
+    const shouldOpen = force ?? !openPopovers.has(this)
+    if (shouldOpen) {
+      this.showPopover()
+    } else {
+      this.hidePopover()
+    }
+    return openPopovers.has(this)
+  }
+}
 
 export const adminSessionPayload = {
   authenticated: true,
@@ -159,6 +208,77 @@ export function stubFetch(handler: FetchRouteHandler) {
   return fetchMock
 }
 
+export function stubWorkersFetch(overrides?: {
+  session?: unknown
+  workers?: unknown
+  inflight?: unknown
+  extra?: FetchRouteHandler
+}) {
+  return stubFetch((url, method, init) => {
+    const extraResult = overrides?.extra?.(url, method, init)
+    if (extraResult !== undefined) return extraResult
+    if (url === '/api/v1/auth/session') {
+      return jsonResponse(overrides?.session ?? adminSessionPayload)
+    }
+    if (url.startsWith('/api/v1/workers/stats')) return jsonResponse(statsPayload)
+    if (url.startsWith('/api/v1/workers/inflight')) {
+      return jsonResponse(overrides?.inflight ?? inflightPayload)
+    }
+    if (url.startsWith('/api/v1/workers?')) {
+      return jsonResponse(overrides?.workers ?? workersPayload)
+    }
+  })
+}
+
+export function stubClipboard() {
+  const writeText = vi.fn(async (_text: string) => {})
+  Object.defineProperty(window.navigator, 'clipboard', {
+    value: { writeText },
+    configurable: true,
+  })
+  return writeText
+}
+
+export function findBodyButton(match: string | ((text: string) => boolean)): HTMLButtonElement {
+  const predicate = typeof match === 'string' ? (text: string) => text === match : match
+  const button = Array.from(document.body.querySelectorAll('button')).find((b) =>
+    predicate((b.textContent ?? '').trim()),
+  )
+  if (!button) {
+    throw new Error(`button not found in document.body: ${String(match)}`)
+  }
+  return button
+}
+
+export async function clickBodyButton(
+  match: string | ((text: string) => boolean),
+): Promise<HTMLButtonElement> {
+  const button = findBodyButton(match)
+  button.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  await flushPromises()
+  await flushPromises()
+  return button
+}
+
+export async function setInputValue(input: HTMLInputElement, value: string): Promise<void> {
+  input.value = value
+  input.dispatchEvent(new window.Event('input', { bubbles: true }))
+  input.dispatchEvent(new window.Event('change', { bubbles: true }))
+  await flushPromises()
+}
+
+export async function openUserMenuItem(wrapper: VueWrapper, label: string): Promise<void> {
+  await wrapper.get('header.h-16 .relative > button').trigger('click')
+  await flushPromises()
+  const button = wrapper.findAll('button').find((item) => item.text() === label)
+  if (!button) {
+    throw new Error(`user menu item not found: ${label}`)
+  }
+  await button.trigger('click')
+  await flushPromises()
+  await flushPromises()
+}
+
 export async function mountApp(path: string, options: { skipLoginBounce?: boolean } = {}) {
   const pinia = createPinia()
   setActivePinia(pinia)
@@ -189,13 +309,14 @@ export async function confirmDestructiveAction() {
   throw new Error('confirm dialog did not appear')
 }
 
-export async function waitForRoute(path: string, maxAttempts = 30) {
-  for (let i = 0; i < maxAttempts; i += 1) {
+export async function waitForRoute(path: string, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
     if (router.currentRoute.value.path === path) {
       return
     }
     await flushPromises()
-    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    await new Promise<void>((resolve) => setTimeout(resolve, 5))
   }
 }
 

@@ -1,9 +1,9 @@
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, watch, type ComputedRef } from 'vue'
 
-import { derivedCallTimeoutSec } from '@/composables/useWorkerConfigConstraints'
 import type {
   StartupCommandBuildResult,
   WorkerBoxliteStartupConfig,
+  WorkerCallTimeoutMode,
   WorkerDockerStartupConfig,
   WorkerSandboxStartupConfig,
   WorkerStartupBaseConfig,
@@ -25,18 +25,113 @@ const defaultSandboxMemoryMib = 256
 const defaultSandboxCpus = 1
 const defaultSandboxMaxProcesses = 128
 const defaultTerminalExportMaxBytes = 0
-const defaultTemporaryProbeNodeName = 'Temporary Probe'
+
+export interface WorkerStartupPrefill {
+  workerKind: WorkerStartupKind
+  workerID: string
+  workerSecret: string
+  consoleGRPCTarget?: string
+}
+
+let pendingPrefill: WorkerStartupPrefill | null = null
+
+export function setPrefill(data: WorkerStartupPrefill): void {
+  pendingPrefill = data
+}
+
+export function consumePrefill(): WorkerStartupPrefill | null {
+  const data = pendingPrefill
+  pendingPrefill = null
+  return data
+}
+
+interface CallTimeoutConfig {
+  callTimeoutMode: WorkerCallTimeoutMode
+  callTimeoutSec: number
+  heartbeatIntervalSec: number
+}
+
+interface TerminalLeaseConfig {
+  terminalLeaseMinSec: number
+  terminalLeaseMaxSec: number
+  terminalLeaseDefaultSec: number
+}
+
+/** Mirrors the worker-side default: ceil(2.5 x heartbeat interval). */
+function derivedCallTimeoutSec(heartbeatIntervalSec: number): number {
+  const heartbeat = parsePositiveInt(heartbeatIntervalSec, defaultHeartbeatIntervalSec).value
+  return Math.floor((heartbeat * 5 + 1) / 2)
+}
+
+/**
+ * Keeps `callTimeoutSec` in sync with the heartbeat interval while the field is in
+ * auto mode, and exposes the derived value for display.
+ */
+export function useCallTimeoutSync(config: CallTimeoutConfig): ComputedRef<number> {
+  const autoTimeout = computed(() => derivedCallTimeoutSec(config.heartbeatIntervalSec))
+
+  watch(
+    () => [config.callTimeoutMode, autoTimeout.value] as const,
+    ([mode, timeout]) => {
+      if (mode === 'auto') {
+        config.callTimeoutSec = timeout
+      }
+    },
+    { immediate: true },
+  )
+
+  return autoTimeout
+}
+
+/**
+ * Enforces `min <= default <= max` for terminal lease durations as the user edits
+ * any of the three inputs.
+ */
+export function useTerminalLeaseClamp(config: TerminalLeaseConfig): void {
+  watch(
+    () =>
+      [
+        config.terminalLeaseMinSec,
+        config.terminalLeaseMaxSec,
+        config.terminalLeaseDefaultSec,
+      ] as const,
+    ([min, max, current]) => {
+      const normalizedMin = Number.isFinite(min) ? Math.floor(min) : Number.NaN
+      const normalizedMax = Number.isFinite(max) ? Math.floor(max) : Number.NaN
+      if (normalizedMin <= 0 || normalizedMax <= 0) {
+        return
+      }
+
+      if (normalizedMax < normalizedMin) {
+        config.terminalLeaseMaxSec = normalizedMin
+        return
+      }
+
+      const normalizedDefault = Number.isFinite(current) ? Math.floor(current) : Number.NaN
+      if (!Number.isFinite(normalizedDefault)) {
+        return
+      }
+      if (normalizedDefault < normalizedMin) {
+        config.terminalLeaseDefaultSec = normalizedMin
+        return
+      }
+      if (normalizedDefault > normalizedMax) {
+        config.terminalLeaseDefaultSec = normalizedMax
+      }
+    },
+  )
+}
+
+type EnvEntryValue = string | number | boolean | string[]
 
 type BuildState = {
-  envEntries: Array<[string, string]>
-  labelEntries: Array<[string, string]>
+  envEntries: Array<[string, EnvEntryValue]>
   errors: string[]
   warnings: string[]
 }
 
 const emptyBuildState = (): BuildState => ({
   envEntries: [],
-  labelEntries: [],
   errors: [],
   warnings: [],
 })
@@ -97,63 +192,19 @@ function parseUniqueLineValues(input: string): string[] {
   return result
 }
 
-function parseLabelsCSV(input: string): {
-  value: string
-  entries: Array<[string, string]>
-  invalidCount: number
-} {
-  if (input.trim() === '') {
-    return { value: '', entries: [], invalidCount: 0 }
-  }
-
-  const entries: Array<[string, string]> = []
-  const entryIndexByKey = new Map<string, number>()
-  let invalidCount = 0
-
-  for (const rawLine of input.split('\n')) {
-    const line = rawLine.trim()
-    if (line === '') {
-      continue
-    }
-    const sep = line.indexOf('=')
-    const key = sep > 0 ? line.slice(0, sep).trim() : ''
-    if (!key) {
-      invalidCount += 1
-      continue
-    }
-    const value = line.slice(sep + 1).trim()
-    const existing = entryIndexByKey.get(key)
-    if (existing === undefined) {
-      entryIndexByKey.set(key, entries.length)
-      entries.push([key, value])
-    } else {
-      entries[existing] = [key, value]
-    }
-  }
-
-  return {
-    value: entries.map(([k, v]) => `${k}=${v}`).join(','),
-    entries,
-    invalidCount,
-  }
+function formatEnvValue(value: EnvEntryValue): string {
+  return Array.isArray(value) ? JSON.stringify(value) : String(value)
 }
 
-function formatMultilineCommand(envEntries: Array<[string, string]>, binaryPath: string): string {
+function formatMultilineCommand(
+  envEntries: Array<[string, EnvEntryValue]>,
+  binaryPath: string,
+): string {
   return [
-    ...envEntries.map(([key, value]) => `${key}=${shellQuote(value)} \\`),
+    ...envEntries.map(([key, value]) => `${key}=${shellQuote(formatEnvValue(value))} \\`),
     shellQuote(binaryPath),
   ].join('\n')
 }
-
-const numericEnvKeySuffixes = [
-  '_SEC',
-  '_PCT',
-  '_BYTES',
-  '_MIB',
-  '_CPUS',
-  '_MAX_PROCESSES',
-  '_MAX_INFLIGHT',
-]
 
 function tomlString(value: string): string {
   const escaped = value
@@ -165,51 +216,30 @@ function tomlString(value: string): string {
   return `"${escaped}"`
 }
 
-function tomlValue(envKey: string, value: string): string {
-  if (value === 'true' || value === 'false') {
-    return value
+function tomlValue(value: EnvEntryValue): string {
+  if (typeof value === 'boolean' || typeof value === 'number') {
+    return String(value)
   }
-  if (numericEnvKeySuffixes.some((s) => envKey.endsWith(s)) && /^\d+(\.\d+)?$/.test(value)) {
-    return value
-  }
-  if (value.startsWith('[')) {
-    try {
-      const parsed: unknown = JSON.parse(value)
-      if (Array.isArray(parsed)) {
-        return `[${parsed.map((item) => tomlString(String(item))).join(', ')}]`
-      }
-    } catch {
-      // fall through to the string form
-    }
+  if (Array.isArray(value)) {
+    return `[${value.map(tomlString).join(', ')}]`
   }
   return tomlString(value)
 }
 
-function formatConfigToml(
-  envEntries: Array<[string, string]>,
-  labelEntries: Array<[string, string]>,
-): string {
-  const lines = envEntries
-    .filter(([key]) => key !== 'WORKER_LABELS')
-    .map(
-      ([key, value]) => `${key.replace(/^WORKER_/, '').toLowerCase()} = ${tomlValue(key, value)}`,
-    )
-
-  if (labelEntries.length > 0) {
-    lines.push('', '[labels]')
-    for (const [key, value] of labelEntries) {
-      const tableKey = /^[A-Za-z0-9_-]+$/.test(key) ? key : tomlString(key)
-      lines.push(`${tableKey} = ${tomlString(value)}`)
-    }
+function formatConfigToml(envEntries: Array<[string, EnvEntryValue]>): string {
+  if (envEntries.length === 0) {
+    return ''
   }
-
-  return lines.length > 0 ? `${lines.join('\n')}\n` : ''
+  const lines = envEntries.map(
+    ([key, value]) => `${key.replace(/^WORKER_/, '').toLowerCase()} = ${tomlValue(value)}`,
+  )
+  return `${lines.join('\n')}\n`
 }
 
 function buildResult(state: BuildState, binaryPath: string): StartupCommandBuildResult {
   return {
     command: formatMultilineCommand(state.envEntries, binaryPath),
-    configToml: formatConfigToml(state.envEntries, state.labelEntries),
+    configToml: formatConfigToml(state.envEntries),
     errors: state.errors,
     warnings: state.warnings,
   }
@@ -255,18 +285,11 @@ function appendCommonEnv(state: BuildState, config: WorkerStartupBaseConfig): vo
   const workerSecret = config.workerSecret.trim()
   const consoleGRPCTarget = config.consoleGRPCTarget.trim()
   const nodeName = config.nodeName.trim()
-  const labels = parseLabelsCSV(config.labelsText)
-  state.labelEntries = labels.entries
 
   if (!workerID) state.errors.push('WORKER_ID is required.')
   if (!workerSecret) state.errors.push('WORKER_SECRET is required.')
   if (!consoleGRPCTarget) state.errors.push('WORKER_CONSOLE_GRPC_TARGET is required.')
   if (!config.binaryPath.trim()) state.errors.push('Binary path is required.')
-  if (labels.invalidCount > 0) {
-    state.warnings.push(
-      `Ignored ${labels.invalidCount} invalid WORKER_LABELS line(s). Expected "key=value".`,
-    )
-  }
 
   const heartbeatSec = checkNumeric(
     state,
@@ -294,18 +317,17 @@ function appendCommonEnv(state: BuildState, config: WorkerStartupBaseConfig): vo
   }
 
   state.envEntries.push(['WORKER_CONSOLE_GRPC_TARGET', consoleGRPCTarget])
-  if (config.consoleInsecure) state.envEntries.push(['WORKER_CONSOLE_INSECURE', 'true'])
+  if (config.consoleInsecure) state.envEntries.push(['WORKER_CONSOLE_INSECURE', true])
   state.envEntries.push(
     ['WORKER_ID', workerID],
     ['WORKER_SECRET', workerSecret],
-    ['WORKER_HEARTBEAT_INTERVAL_SEC', String(heartbeatSec)],
-    ['WORKER_HEARTBEAT_JITTER_PCT', String(heartbeatJitter)],
+    ['WORKER_HEARTBEAT_INTERVAL_SEC', heartbeatSec],
+    ['WORKER_HEARTBEAT_JITTER_PCT', heartbeatJitter],
   )
   if (config.callTimeoutMode === 'manual') {
-    state.envEntries.push(['WORKER_CALL_TIMEOUT_SEC', String(callTimeoutManual.value)])
+    state.envEntries.push(['WORKER_CALL_TIMEOUT_SEC', callTimeoutManual.value])
   }
   if (nodeName) state.envEntries.push(['WORKER_NODE_NAME', nodeName])
-  if (labels.value) state.envEntries.push(['WORKER_LABELS', labels.value])
 }
 
 function createBaseStartupConfig(binaryPath: string): WorkerStartupBaseConfig {
@@ -320,7 +342,6 @@ function createBaseStartupConfig(binaryPath: string): WorkerStartupBaseConfig {
     callTimeoutSec: derivedCallTimeoutSec(defaultHeartbeatIntervalSec),
     binaryPath,
     nodeName: '',
-    labelsText: '',
   }
 }
 
@@ -371,6 +392,21 @@ export function createDefaultWorkerBoxliteStartupConfig(): WorkerBoxliteStartupC
   }
 }
 
+type NumericFieldCheck = readonly [
+  envKey: string,
+  raw: number,
+  fallback: number,
+  parse: (v: number, fb: number) => { value: number; valid: boolean },
+  constraint: string,
+]
+
+function appendNumericChecks(state: BuildState, checks: ReadonlyArray<NumericFieldCheck>): void {
+  for (const [envKey, raw, fallback, parse, constraint] of checks) {
+    const value = checkNumeric(state, parse(raw, fallback), `${envKey} must be a ${constraint}.`)
+    state.envEntries.push([envKey, value])
+  }
+}
+
 function buildSandboxStartupCommand(
   config: WorkerSandboxStartupConfig,
   spec: {
@@ -378,7 +414,7 @@ function buildSandboxStartupCommand(
     pythonImage: string
     terminalImage: string
     integerCpus: boolean
-    extraPrefixEnv?: Array<[string, string]>
+    extraPrefixEnv?: Array<[string, EnvEntryValue]>
   },
 ): StartupCommandBuildResult {
   const state = emptyBuildState()
@@ -392,38 +428,56 @@ function buildSandboxStartupCommand(
   if (!terminalImage) state.errors.push(`${terminalImageKey} is required.`)
 
   const parseCpu = spec.integerCpus ? parsePositiveInt : parsePositiveNumber
-  const cpuUnit = spec.integerCpus ? 'integer' : 'number'
+  const cpuConstraint = spec.integerCpus ? 'positive integer' : 'positive number'
 
-  const pythonMem = checkNumeric(
-    state,
-    parsePositiveInt(config.pythonExecMemoryMib, defaultSandboxMemoryMib),
-    'WORKER_PYTHON_EXEC_MEMORY_MIB must be a positive integer.',
-  )
-  const pythonCpus = checkNumeric(
-    state,
-    parseCpu(config.pythonExecCpus, defaultSandboxCpus),
-    `WORKER_PYTHON_EXEC_CPUS must be a positive ${cpuUnit}.`,
-  )
-  const pythonProcs = checkNumeric(
-    state,
-    parsePositiveInt(config.pythonExecMaxProcesses, defaultSandboxMaxProcesses),
-    'WORKER_PYTHON_EXEC_MAX_PROCESSES must be a positive integer.',
-  )
-  const terminalMem = checkNumeric(
-    state,
-    parsePositiveInt(config.terminalExecMemoryMib, defaultSandboxMemoryMib),
-    'WORKER_TERMINAL_EXEC_MEMORY_MIB must be a positive integer.',
-  )
-  const terminalCpus = checkNumeric(
-    state,
-    parseCpu(config.terminalExecCpus, defaultSandboxCpus),
-    `WORKER_TERMINAL_EXEC_CPUS must be a positive ${cpuUnit}.`,
-  )
-  const terminalProcs = checkNumeric(
-    state,
-    parsePositiveInt(config.terminalExecMaxProcesses, defaultSandboxMaxProcesses),
-    'WORKER_TERMINAL_EXEC_MAX_PROCESSES must be a positive integer.',
-  )
+  if (spec.extraPrefixEnv) {
+    state.envEntries.push(...spec.extraPrefixEnv)
+  }
+
+  state.envEntries.push([pythonImageKey, pythonImage])
+  appendNumericChecks(state, [
+    [
+      'WORKER_PYTHON_EXEC_MEMORY_MIB',
+      config.pythonExecMemoryMib,
+      defaultSandboxMemoryMib,
+      parsePositiveInt,
+      'positive integer',
+    ],
+    ['WORKER_PYTHON_EXEC_CPUS', config.pythonExecCpus, defaultSandboxCpus, parseCpu, cpuConstraint],
+    [
+      'WORKER_PYTHON_EXEC_MAX_PROCESSES',
+      config.pythonExecMaxProcesses,
+      defaultSandboxMaxProcesses,
+      parsePositiveInt,
+      'positive integer',
+    ],
+  ])
+
+  state.envEntries.push([terminalImageKey, terminalImage])
+  appendNumericChecks(state, [
+    [
+      'WORKER_TERMINAL_EXEC_MEMORY_MIB',
+      config.terminalExecMemoryMib,
+      defaultSandboxMemoryMib,
+      parsePositiveInt,
+      'positive integer',
+    ],
+    [
+      'WORKER_TERMINAL_EXEC_CPUS',
+      config.terminalExecCpus,
+      defaultSandboxCpus,
+      parseCpu,
+      cpuConstraint,
+    ],
+    [
+      'WORKER_TERMINAL_EXEC_MAX_PROCESSES',
+      config.terminalExecMaxProcesses,
+      defaultSandboxMaxProcesses,
+      parsePositiveInt,
+      'positive integer',
+    ],
+  ])
+
   const leaseMin = checkNumeric(
     state,
     parsePositiveInt(config.terminalLeaseMinSec, defaultTerminalLeaseMinSec),
@@ -446,35 +500,28 @@ function buildSandboxStartupCommand(
     'WORKER_TERMINAL_LEASE_DEFAULT_SEC must be a positive integer.',
   )
   const leaseDefault = Math.max(leaseMin, Math.min(leaseMax, leaseDefaultRaw))
-  const outputLimit = checkNumeric(
-    state,
-    parsePositiveInt(config.terminalOutputLimitBytes, defaultOutputLimitBytes),
-    'WORKER_TERMINAL_OUTPUT_LIMIT_BYTES must be a positive integer.',
-  )
-  const exportMax = checkNumeric(
-    state,
-    parseNonNegativeInt(config.terminalExportMaxBytes, defaultTerminalExportMaxBytes),
-    'WORKER_TERMINAL_EXPORT_MAX_BYTES must be a non-negative integer.',
+  state.envEntries.push(
+    ['WORKER_TERMINAL_LEASE_MIN_SEC', leaseMin],
+    ['WORKER_TERMINAL_LEASE_MAX_SEC', leaseMax],
+    ['WORKER_TERMINAL_LEASE_DEFAULT_SEC', leaseDefault],
   )
 
-  if (spec.extraPrefixEnv) {
-    state.envEntries.push(...spec.extraPrefixEnv)
-  }
-  state.envEntries.push(
-    [pythonImageKey, pythonImage],
-    ['WORKER_PYTHON_EXEC_MEMORY_MIB', String(pythonMem)],
-    ['WORKER_PYTHON_EXEC_CPUS', String(pythonCpus)],
-    ['WORKER_PYTHON_EXEC_MAX_PROCESSES', String(pythonProcs)],
-    [terminalImageKey, terminalImage],
-    ['WORKER_TERMINAL_EXEC_MEMORY_MIB', String(terminalMem)],
-    ['WORKER_TERMINAL_EXEC_CPUS', String(terminalCpus)],
-    ['WORKER_TERMINAL_EXEC_MAX_PROCESSES', String(terminalProcs)],
-    ['WORKER_TERMINAL_LEASE_MIN_SEC', String(leaseMin)],
-    ['WORKER_TERMINAL_LEASE_MAX_SEC', String(leaseMax)],
-    ['WORKER_TERMINAL_LEASE_DEFAULT_SEC', String(leaseDefault)],
-    ['WORKER_TERMINAL_OUTPUT_LIMIT_BYTES', String(outputLimit)],
-    ['WORKER_TERMINAL_EXPORT_MAX_BYTES', String(exportMax)],
-  )
+  appendNumericChecks(state, [
+    [
+      'WORKER_TERMINAL_OUTPUT_LIMIT_BYTES',
+      config.terminalOutputLimitBytes,
+      defaultOutputLimitBytes,
+      parsePositiveInt,
+      'positive integer',
+    ],
+    [
+      'WORKER_TERMINAL_EXPORT_MAX_BYTES',
+      config.terminalExportMaxBytes,
+      defaultTerminalExportMaxBytes,
+      parseNonNegativeInt,
+      'non-negative integer',
+    ],
+  ])
 
   return buildResult(state, config.binaryPath.trim())
 }
@@ -543,42 +590,17 @@ export function buildWorkerSysStartupCommand(
   }
 
   state.envEntries.push(
-    ['WORKER_COMPUTER_USE_OUTPUT_LIMIT_BYTES', String(outputLimit)],
+    ['WORKER_COMPUTER_USE_OUTPUT_LIMIT_BYTES', outputLimit],
     ['WORKER_COMPUTER_USE_COMMAND_WHITELIST_MODE', whitelistMode],
   )
   if (whitelistMode !== 'allow_all' && whitelistEntries.length > 0) {
-    state.envEntries.push([
-      'WORKER_COMPUTER_USE_COMMAND_WHITELIST',
-      JSON.stringify(whitelistEntries),
-    ])
+    state.envEntries.push(['WORKER_COMPUTER_USE_COMMAND_WHITELIST', whitelistEntries])
   }
   if (readImageAllowedPaths.length > 0) {
-    state.envEntries.push([
-      'WORKER_READ_IMAGE_ALLOWED_PATHS',
-      JSON.stringify(readImageAllowedPaths),
-    ])
+    state.envEntries.push(['WORKER_READ_IMAGE_ALLOWED_PATHS', readImageAllowedPaths])
   }
 
   return buildResult(state, config.binaryPath.trim())
-}
-
-export function getCurrentSiteTemporaryProbeValues(): { origin: string; grpcTarget: string } {
-  if (typeof window === 'undefined') {
-    return { origin: '', grpcTarget: ':50051' }
-  }
-  return { origin: window.location.origin, grpcTarget: `${window.location.hostname}:50051` }
-}
-
-export function applyTemporaryProbePreset(config: WorkerSysStartupConfig): void {
-  const { origin, grpcTarget } = getCurrentSiteTemporaryProbeValues()
-  config.startupPreset = 'temporary-probe'
-  config.consoleGRPCTarget = grpcTarget
-  config.consoleInsecure = true
-  config.nodeName = defaultTemporaryProbeNodeName
-  config.computerUseCommandWhitelistMode = 'allow_all'
-  config.computerUseCommandWhitelistText = ''
-  config.readImageAllowedPathsText = '/'
-  config.temporaryProbeInstallerOrigin = origin
 }
 
 export interface WorkerStartupToolInitialValues {
@@ -634,7 +656,11 @@ export function useWorkerStartupTool(initial?: WorkerStartupToolInitialValues) {
 
   function selectTemporaryProbePreset(): void {
     workerKind.value = 'worker-sys'
-    applyTemporaryProbePreset(workerSysConfig)
+    const hasWindow = typeof window !== 'undefined'
+    workerSysConfig.startupPreset = 'temporary-probe'
+    workerSysConfig.consoleGRPCTarget = hasWindow ? `${window.location.hostname}:50051` : ':50051'
+    workerSysConfig.consoleInsecure = true
+    workerSysConfig.temporaryProbeInstallerOrigin = hasWindow ? window.location.origin : ''
   }
 
   return {

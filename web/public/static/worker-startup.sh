@@ -22,21 +22,51 @@ Accepted options:
 EOF
 }
 
+require_arg() {
+  if [[ "$2" -lt 2 ]]; then
+    echo "missing value for $1" >&2
+    usage
+    exit 2
+  fi
+}
+
+http_client() {
+  if command -v curl >/dev/null 2>&1; then
+    printf 'curl'
+  elif command -v wget >/dev/null 2>&1; then
+    printf 'wget'
+  else
+    echo "curl or wget is required" >&2
+    return 1
+  fi
+}
+
+download_file() {
+  local url="$1"
+  local output="$2"
+  case "$(http_client)" in
+    curl) curl -fL --retry 3 --connect-timeout 15 -o "${output}" "${url}" ;;
+    wget) wget -O "${output}" "${url}" ;;
+  esac
+}
+
 # /releases/latest redirects to /releases/tag/<tag>. Reading the redirect target
 # keeps this off api.github.com, which allows only 60 unauthenticated requests
 # per hour per IP and is routinely exhausted behind shared egress.
 resolve_latest_tag() {
   local url="https://github.com/${REPO}/releases/latest"
   local location=""
-  if command -v curl >/dev/null 2>&1; then
-    location="$(curl -fsS -o /dev/null -w '%{redirect_url}' --retry 3 --connect-timeout 15 "${url}" 2>/dev/null || true)"
-  elif command -v wget >/dev/null 2>&1; then
-    location="$(wget -q -S --spider --max-redirect=0 "${url}" 2>&1 \
-      | sed -nE 's|^[[:space:]]*[Ll]ocation:[[:space:]]*(.*)$|\1|p' | head -n 1 | tr -d '\r')"
-  else
-    echo "curl or wget is required to resolve the latest release tag" >&2
-    return 1
-  fi
+  local client=""
+  client="$(http_client)" || return 1
+  case "${client}" in
+    curl)
+      location="$(curl -fsS -o /dev/null -w '%{redirect_url}' --retry 3 --connect-timeout 15 "${url}" 2>/dev/null || true)"
+      ;;
+    wget)
+      location="$(wget -q -S --spider --max-redirect=0 "${url}" 2>&1 \
+        | sed -nE 's|^[[:space:]]*[Ll]ocation:[[:space:]]*(.*)$|\1|p' | head -n 1 | tr -d '\r')"
+      ;;
+  esac
 
   local resolved="${location##*/tag/}"
   if [[ -z "${resolved}" || "${resolved}" == "${location}" ]]; then
@@ -50,22 +80,22 @@ resolve_latest_tag() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --node-id)
-      [[ $# -ge 2 ]] || { echo "missing value for --node-id" >&2; usage; exit 2; }
+      require_arg "$1" $#
       node_id="$2"
       shift 2
       ;;
     --worker-secret)
-      [[ $# -ge 2 ]] || { echo "missing value for --worker-secret" >&2; usage; exit 2; }
+      require_arg "$1" $#
       worker_secret="$2"
       shift 2
       ;;
     --grpc-target)
-      [[ $# -ge 2 ]] || { echo "missing value for --grpc-target" >&2; usage; exit 2; }
+      require_arg "$1" $#
       grpc_target="$2"
       shift 2
       ;;
     --console-insecure)
-      [[ $# -ge 2 ]] || { echo "missing value for --console-insecure" >&2; usage; exit 2; }
+      require_arg "$1" $#
       case "$2" in
         true|false) console_insecure="$2" ;;
         *) echo "--console-insecure expects 'true' or 'false', got: $2" >&2; usage; exit 2 ;;
@@ -73,7 +103,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --tag)
-      [[ $# -ge 2 ]] || { echo "missing value for --tag" >&2; usage; exit 2; }
+      require_arg "$1" $#
       tag="$2"
       shift 2
       ;;
@@ -142,14 +172,7 @@ if [[ -f "${local_asset_zip}" ]]; then
   cp "${local_asset_zip}" "${runtime_asset_zip}"
 else
   echo "Downloading ${download_url}" >&2
-  if command -v curl >/dev/null 2>&1; then
-    curl -fL --retry 3 --connect-timeout 15 -o "${runtime_asset_zip}" "${download_url}"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -O "${runtime_asset_zip}" "${download_url}"
-  else
-    echo "curl or wget is required" >&2
-    exit 1
-  fi
+  download_file "${download_url}" "${runtime_asset_zip}"
 fi
 
 if command -v unzip >/dev/null 2>&1; then

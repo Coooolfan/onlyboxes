@@ -10,7 +10,6 @@ import WorkerStatsGrid from '@/components/workers/WorkerStatsGrid.vue'
 import WorkerTypeSelectModal from '@/components/workers/WorkerTypeSelectModal.vue'
 import WorkersTable from '@/components/workers/WorkersTable.vue'
 import WorkersToolbar from '@/components/workers/WorkersToolbar.vue'
-import { useRefreshedAtText } from '@/composables/useRefreshedAtText'
 import { useWorkersRouteSync } from '@/composables/useWorkersRouteSync'
 import { useAuthStore } from '@/stores/auth'
 import { useWorkersStore } from '@/stores/workers'
@@ -23,8 +22,6 @@ const routeSync = useWorkersRouteSync()
 const createdWorkerPayload = ref<WorkerStartupCommandResponse | null>(null)
 const showWorkerTypeModal = ref(false)
 const showDetails = ref(false)
-
-const refreshedAtText = useRefreshedAtText(computed(() => workersStore.refreshedAt))
 
 const createButtonText = computed(() => {
   if (workersStore.creatingWorker) {
@@ -83,7 +80,7 @@ onBeforeUnmount(() => {
       eyebrow="Onlyboxes / Worker Registry"
       title="Execution Node Control Panel"
       :loading="workersStore.loading"
-      :refreshed-at-text="refreshedAtText"
+      :refreshed-at="workersStore.refreshedAt"
       @refresh="workersStore.loadDashboard"
     >
       <template #subtitle>

@@ -4,38 +4,20 @@ import { flushPromises } from '@vue/test-utils'
 
 import router from '../router'
 import {
-  adminSessionPayload,
   confirmDestructiveAction,
   inflightPayload,
   jsonResponse,
   memberSessionPayload,
   mountApp,
   noContentResponse,
-  statsPayload,
-  stubFetch,
+  openUserMenuItem,
+  setInputValue,
+  stubClipboard,
+  stubWorkersFetch,
   unauthorizedResponse,
   waitForRoute,
   workersPayload,
 } from './testkit'
-
-function stubWorkersFetch(overrides?: {
-  session?: unknown
-  workers?: unknown
-  inflight?: unknown
-  extra?: (url: string, method: string, init?: RequestInit) => unknown | undefined
-}) {
-  return stubFetch((url, method, init) => {
-    const extraResult = overrides?.extra?.(url, method, init)
-    if (extraResult !== undefined) return extraResult
-    if (url === '/api/v1/auth/session')
-      return jsonResponse(overrides?.session ?? adminSessionPayload)
-    if (url.startsWith('/api/v1/workers/stats')) return jsonResponse(statsPayload)
-    if (url.startsWith('/api/v1/workers/inflight'))
-      return jsonResponse(overrides?.inflight ?? inflightPayload)
-    if (url.startsWith('/api/v1/workers?'))
-      return jsonResponse(overrides?.workers ?? workersPayload)
-  })
-}
 
 describe('Workers Page', () => {
   beforeEach(() => vi.restoreAllMocks())
@@ -56,28 +38,20 @@ describe('Workers Page', () => {
 
   it('logs out and returns to login panel', async () => {
     let authenticated = true
-    const fetchMock = stubFetch((url) => {
-      if (url === '/api/v1/auth/logout') {
-        authenticated = false
-        return noContentResponse()
-      }
-      if (!authenticated) return unauthorizedResponse()
-      if (url === '/api/v1/auth/session') return jsonResponse(adminSessionPayload)
-      if (url.startsWith('/api/v1/workers/stats')) return jsonResponse(statsPayload)
-      if (url.startsWith('/api/v1/workers/inflight')) return jsonResponse(inflightPayload)
-      if (url.startsWith('/api/v1/workers?')) return jsonResponse(workersPayload)
+    const fetchMock = stubWorkersFetch({
+      extra: (url) => {
+        if (url === '/api/v1/auth/logout') {
+          authenticated = false
+          return noContentResponse()
+        }
+        if (!authenticated) return unauthorizedResponse()
+      },
     })
 
     const wrapper = await mountApp('/workers')
     expect(wrapper.text()).toContain('version: v0.1.0')
 
-    await wrapper.get('header.h-16 .relative > button').trigger('click')
-    await flushPromises()
-    const logoutBtn = wrapper.findAll('button').find((button) => button.text() === 'Logout')
-    expect(logoutBtn).toBeTruthy()
-    await logoutBtn?.trigger('click')
-    await flushPromises()
-    await flushPromises()
+    await openUserMenuItem(wrapper, 'Logout')
     await waitForRoute('/login')
 
     expect(router.currentRoute.value.path).toBe('/login')
@@ -109,11 +83,7 @@ describe('Workers Page', () => {
   })
 
   it('adds worker and shows modal before manual copy', async () => {
-    const writeText = vi.fn(async () => {})
-    Object.defineProperty(window.navigator, 'clipboard', {
-      value: { writeText },
-      configurable: true,
-    })
+    const writeText = stubClipboard()
 
     const fetchMock = stubWorkersFetch({
       extra: (url, method, init) => {
@@ -168,10 +138,8 @@ describe('Workers Page', () => {
       expect(startupToolBtn?.textContent?.trim()).toContain('Open in Startup Tool')
 
       startupToolBtn!.click()
-      await router.push('/tools/worker-startup')
-      await flushPromises()
-      await flushPromises()
       await waitForRoute('/tools/worker-startup')
+      await flushPromises()
 
       expect(router.currentRoute.value.path).toBe('/tools/worker-startup')
       expect(wrapper.get('[data-testid="prefilled-credentials-notice"]').text()).toContain(
@@ -370,22 +338,14 @@ describe('Workers Page', () => {
 
     const wrapper = await mountApp('/workers')
     try {
-      await wrapper.get('header.h-16 .relative > button').trigger('click')
-      await flushPromises()
-      const changePasswordBtn = wrapper
-        .findAll('button')
-        .find((b) => b.text() === 'Change Password')
-      await changePasswordBtn?.trigger('click')
-      await flushPromises()
+      await openUserMenuItem(wrapper, 'Change Password')
 
       expect(document.body.querySelector('.password-modal')).toBeTruthy()
       const currentInput = document.body.querySelector<HTMLInputElement>('#current-password')!
       const newInput = document.body.querySelector<HTMLInputElement>('#new-password')!
       const form = document.body.querySelector<HTMLFormElement>('form.password-form')!
-      currentInput.value = 'password-test'
-      currentInput.dispatchEvent(new Event('input', { bubbles: true }))
-      newInput.value = 'password-next'
-      newInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await setInputValue(currentInput, 'password-test')
+      await setInputValue(newInput, 'password-next')
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
       await flushPromises()
 

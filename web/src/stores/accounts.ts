@@ -43,10 +43,9 @@ export const useAccountsStore = defineStore('accounts', () => {
         if (isStale()) {
           return
         }
-        accounts.value = payload.items ?? []
-        total.value = payload.total ?? 0
-        const serverPage = typeof payload.page === 'number' ? Math.floor(payload.page) : page.value
-        page.value = Math.min(Math.max(1, serverPage), totalPages.value)
+        accounts.value = payload.items
+        total.value = payload.total
+        page.value = Math.min(Math.max(1, Math.floor(payload.page)), totalPages.value)
         refreshedAt.value = new Date()
       },
     )
@@ -93,7 +92,6 @@ export const useAccountsStore = defineStore('accounts', () => {
   }
 
   return {
-    accountPageSize,
     loading,
     errorMessage,
     accounts,

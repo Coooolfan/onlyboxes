@@ -6,10 +6,21 @@ import AppButton from '@/components/ui/AppButton.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import DefinitionRow from '@/components/ui/DefinitionRow.vue'
-import { setPrefill } from '@/composables/useWorkerStartupPrefill'
-import { maskSecret } from '@/utils/secret'
+import { setPrefill } from '@/composables/useWorkerStartupTool'
 import type { WorkerStartupKind } from '@/types/worker-startup-tool'
 import type { WorkerStartupCommandResponse, WorkerType } from '@/types/workers'
+
+const MASKED_MIDDLE = '*'.repeat(12)
+
+function maskSecret(secret: string): string {
+  const trimmed = secret.trim()
+  if (!trimmed) {
+    return 'Unavailable'
+  }
+  return trimmed.length <= 8
+    ? MASKED_MIDDLE
+    : `${trimmed.slice(0, 4)}${MASKED_MIDDLE}${trimmed.slice(-4)}`
+}
 
 const workerTypeToStartupKind: Record<WorkerType, WorkerStartupKind> = {
   normal: 'worker-docker',

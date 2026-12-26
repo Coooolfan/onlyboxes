@@ -4,12 +4,16 @@ import { flushPromises } from '@vue/test-utils'
 
 import router from '../router'
 import {
+  clickBodyButton,
   confirmDestructiveAction,
   defaultTokensPayload,
+  findBodyButton,
   jsonResponse,
   memberSessionPayload,
   mountApp,
   noContentResponse,
+  setInputValue,
+  stubClipboard,
   stubFetch,
   unauthorizedResponse,
   waitForRoute,
@@ -20,11 +24,7 @@ describe('Tokens Page', () => {
   afterEach(() => vi.unstubAllGlobals())
 
   it('supports token CRUD on /tokens page', async () => {
-    const writeText = vi.fn(async (_text: string) => {})
-    Object.defineProperty(window.navigator, 'clipboard', {
-      value: { writeText },
-      configurable: true,
-    })
+    const writeText = stubClipboard()
 
     let tokens = defaultTokensPayload().items
     stubFetch((url, method) => {
@@ -68,58 +68,35 @@ describe('Tokens Page', () => {
 
       const nameInput = document.body.querySelector<HTMLInputElement>('.token-modal input')
       expect(nameInput).toBeTruthy()
-      nameInput!.value = 'ci-staging'
-      nameInput!.dispatchEvent(new window.Event('input', { bubbles: true }))
-      nameInput!.dispatchEvent(new window.Event('change', { bubbles: true }))
-      await flushPromises()
+      await setInputValue(nameInput!, 'ci-staging')
 
-      const findDocBtn = (match: (text: string) => boolean) =>
-        Array.from(document.body.querySelectorAll('button')).find((b) =>
-          match((b.textContent ?? '').trim()),
-        )
-
-      const createTokenBtn = findDocBtn((t) => t === 'Create Token')
-      expect(createTokenBtn).toBeTruthy()
-      expect((createTokenBtn as HTMLButtonElement).disabled).toBe(false)
-      createTokenBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-      await flushPromises()
-      await flushPromises()
+      expect(findBodyButton('Create Token').disabled).toBe(false)
+      await clickBodyButton('Create Token')
 
       expect(document.body.textContent ?? '').toContain('obx_plaintext_once')
       expect(document.body.textContent ?? '').toContain('claude code')
       expect(document.body.textContent ?? '').toContain('http header')
       expect(document.body.textContent ?? '').toContain('mcp json')
 
-      findDocBtn((t) => t.includes('http header'))!.dispatchEvent(
-        new MouseEvent('click', { bubbles: true }),
-      )
-      await flushPromises()
+      await clickBodyButton((t) => t.includes('http header'))
       const httpHeaderValue = document.body.querySelector('.token-usage-value')?.textContent ?? ''
       expect(httpHeaderValue).toContain('Authorization: Bearer obx_plaintext_once')
       expect(httpHeaderValue).not.toContain('X-Onlyboxes-Token')
 
-      findDocBtn((t) => t.includes('mcp json'))!.dispatchEvent(
-        new MouseEvent('click', { bubbles: true }),
-      )
-      await flushPromises()
+      await clickBodyButton((t) => t.includes('mcp json'))
       const mcpJSONValue = document.body.querySelector('.token-usage-value')?.textContent ?? ''
       expect(mcpJSONValue).toContain('"Authorization": "Bearer obx_plaintext_once"')
       expect(mcpJSONValue).not.toContain('X-Onlyboxes-Token')
 
-      findDocBtn((t) => t.includes('claude code'))!.dispatchEvent(
-        new MouseEvent('click', { bubbles: true }),
-      )
-      await flushPromises()
-      findDocBtn((t) => t === 'Copy')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-      await flushPromises()
+      await clickBodyButton((t) => t.includes('claude code'))
+      await clickBodyButton('Copy')
       expect(writeText).toHaveBeenCalledTimes(1)
       const copiedClaudeCommand = String(writeText.mock.calls[0]?.[0] ?? '')
       expect(copiedClaudeCommand).toContain('claude mcp add --transport http onlyboxes')
       expect(copiedClaudeCommand).toContain('Authorization: Bearer obx_plaintext_once')
       expect(copiedClaudeCommand).not.toContain('X-Onlyboxes-Token')
 
-      findDocBtn((t) => t === 'Done')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-      await flushPromises()
+      await clickBodyButton('Done')
 
       expect(wrapper.text()).toContain('ci-staging')
       expect(wrapper.text()).toContain('ci-prod')

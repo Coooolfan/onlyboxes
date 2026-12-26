@@ -1,5 +1,5 @@
 import { defaultConsoleRepoURL, defaultConsoleVersion } from '@/constants/console'
-import { parseAPIError, requestJSON, requestVoid } from '@/services/http'
+import { isUnauthorizedError, request, requestJSON, requestVoid } from '@/services/http'
 import type {
   AccountListItem,
   AccountListResponse,
@@ -54,27 +54,23 @@ function parseAccountListItem(payload: unknown): AccountListItem {
 }
 
 export async function loginAPI(username: string, password: string): Promise<ConsoleSessionPayload> {
-  const response = await fetch('/api/v1/auth/login', {
-    method: 'POST',
-    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-    credentials: 'same-origin',
-    body: JSON.stringify({ username, password }),
-  })
-  if (response.status === 401) {
-    throw new InvalidCredentialsError()
+  try {
+    return parseSessionPayload(
+      await requestJSON('/api/v1/auth/login', {
+        method: 'POST',
+        json: { username, password },
+      }),
+    )
+  } catch (error) {
+    if (isUnauthorizedError(error)) {
+      throw new InvalidCredentialsError()
+    }
+    throw error
   }
-  if (!response.ok) {
-    throw new Error(await parseAPIError(response))
-  }
-  return parseSessionPayload(await response.json())
 }
 
 export async function logoutAPI(): Promise<void> {
-  await fetch('/api/v1/auth/logout', {
-    method: 'POST',
-    headers: { Accept: 'application/json' },
-    credentials: 'same-origin',
-  })
+  await request('/api/v1/auth/logout', { method: 'POST' })
 }
 
 export async function probeSessionAPI(): Promise<ConsoleSessionPayload> {

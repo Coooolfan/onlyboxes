@@ -1,3 +1,6 @@
+import router from '@/router'
+import { useAuthStore } from '@/stores/auth'
+
 export interface ResettableStore {
   teardown: () => void
   reset: () => void
@@ -18,5 +21,16 @@ export function clearFeatureStores(): void {
     const store = useStore()
     store.teardown()
     store.reset()
+  }
+}
+
+export async function redirectToLogin(): Promise<void> {
+  useAuthStore().clearSession()
+
+  if (router.currentRoute.value.path !== '/login') {
+    await router.replace({
+      path: '/login',
+      query: { redirect: router.currentRoute.value.fullPath },
+    })
   }
 }

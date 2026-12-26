@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { flushPromises } from '@vue/test-utils'
-
 import router from '../router'
 import {
+  clickBodyButton,
   confirmDestructiveAction,
   defaultAPIKeysPayload,
   defaultTokensPayload,
@@ -11,6 +10,9 @@ import {
   memberSessionPayload,
   mountApp,
   noContentResponse,
+  openUserMenuItem,
+  setInputValue,
+  stubClipboard,
   stubFetch,
   unauthorizedResponse,
   waitForRoute,
@@ -18,20 +20,11 @@ import {
 import { useAPIKeysStore } from '@/stores/apiKeys'
 
 describe('API Keys Modal', () => {
-  beforeEach(() => {
-    vi.restoreAllMocks()
-  })
-
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
+  beforeEach(() => vi.restoreAllMocks())
+  afterEach(() => vi.unstubAllGlobals())
 
   it('supports api key create, copy, delete, and logout reset', async () => {
-    const writeText = vi.fn(async (_text: string) => {})
-    Object.defineProperty(window.navigator, 'clipboard', {
-      value: { writeText },
-      configurable: true,
-    })
+    const writeText = stubClipboard()
 
     let authenticated = true
     let apiKeys = defaultAPIKeysPayload().items
@@ -76,64 +69,22 @@ describe('API Keys Modal', () => {
     try {
       await waitForRoute('/tokens', 30)
 
-      await wrapper.get('header.h-16 .relative > button').trigger('click')
-      await flushPromises()
-      const apiKeysButton = wrapper.findAll('button').find((button) => button.text() === 'API Keys')
-      expect(apiKeysButton).toBeTruthy()
-      await apiKeysButton?.trigger('click')
-      await flushPromises()
-      await flushPromises()
-
+      await openUserMenuItem(wrapper, 'API Keys')
       expect(document.body.textContent ?? '').toContain('ci-prod')
 
-      const newKeyButton = Array.from(document.body.querySelectorAll('button')).find(
-        (button) => (button.textContent ?? '').trim() === 'New API Key',
-      )
-      expect(newKeyButton).toBeTruthy()
-      newKeyButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-      await flushPromises()
-
+      await clickBodyButton('New API Key')
       const nameInput = document.body.querySelector<HTMLInputElement>('.api-keys-modal input')
       expect(nameInput).toBeTruthy()
-      nameInput!.value = 'ci-staging'
-      nameInput!.dispatchEvent(new window.Event('input', { bubbles: true }))
-      nameInput!.dispatchEvent(new window.Event('change', { bubbles: true }))
-      await flushPromises()
+      await setInputValue(nameInput!, 'ci-staging')
 
-      const createButton = Array.from(document.body.querySelectorAll('button')).find(
-        (button) => (button.textContent ?? '').trim() === 'Create API Key',
-      )
-      expect(createButton).toBeTruthy()
-      createButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-      await flushPromises()
-      await flushPromises()
-
+      await clickBodyButton('Create API Key')
       expect(document.body.textContent ?? '').toContain('obxk_plaintext_once')
 
-      const copyButton = Array.from(document.body.querySelectorAll('button')).find(
-        (button) => (button.textContent ?? '').trim() === 'Copy Key',
-      )
-      expect(copyButton).toBeTruthy()
-      copyButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-      await flushPromises()
+      await clickBodyButton('Copy Key')
       expect(writeText).toHaveBeenCalledWith('obxk_plaintext_once')
 
-      const closeButton = Array.from(document.body.querySelectorAll('button')).find(
-        (button) => (button.textContent ?? '').trim() === 'Close',
-      )
-      expect(closeButton).toBeTruthy()
-      closeButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-      await flushPromises()
-
-      await wrapper.get('header.h-16 .relative > button').trigger('click')
-      await flushPromises()
-      const apiKeysButtonAgain = wrapper
-        .findAll('button')
-        .find((button) => button.text() === 'API Keys')
-      await apiKeysButtonAgain?.trigger('click')
-      await flushPromises()
-      await flushPromises()
-
+      await clickBodyButton('Close')
+      await openUserMenuItem(wrapper, 'API Keys')
       expect(document.body.textContent ?? '').not.toContain('obxk_plaintext_once')
       expect(document.body.textContent ?? '').toContain('ci-staging')
 
@@ -141,26 +92,14 @@ describe('API Keys Modal', () => {
       expect(deleteButton).toBeTruthy()
       deleteButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
       await confirmDestructiveAction()
-
       expect(document.body.textContent ?? '').not.toContain('ci-prod')
 
-      const modalCloseButton = Array.from(document.body.querySelectorAll('button')).find(
-        (button) => (button.textContent ?? '').trim() === 'Close',
-      )
-      modalCloseButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-      await flushPromises()
-
-      await wrapper.get('header.h-16 .relative > button').trigger('click')
-      await flushPromises()
-      const logoutButton = wrapper.findAll('button').find((button) => button.text() === 'Logout')
-      expect(logoutButton).toBeTruthy()
-      await logoutButton?.trigger('click')
-      await flushPromises()
-      await flushPromises()
+      await clickBodyButton('Close')
+      await openUserMenuItem(wrapper, 'Logout')
       await waitForRoute('/login', 40)
 
       expect(router.currentRoute.value.path).toBe('/login')
-      expect(useAPIKeysStore().apiKeys).toEqual([])
+      expect(useAPIKeysStore().items).toEqual([])
     } finally {
       wrapper.unmount()
     }
@@ -180,28 +119,11 @@ describe('API Keys Modal', () => {
     try {
       await waitForRoute('/tokens', 30)
 
-      await wrapper.get('header.h-16 .relative > button').trigger('click')
-      await flushPromises()
-      const apiKeysButton = wrapper.findAll('button').find((button) => button.text() === 'API Keys')
-      await apiKeysButton?.trigger('click')
-      await flushPromises()
-      await flushPromises()
-
-      const closeButton = Array.from(document.body.querySelectorAll('button')).find(
-        (button) => (button.textContent ?? '').trim() === 'Close',
-      )
-      closeButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-      await flushPromises()
+      await openUserMenuItem(wrapper, 'API Keys')
+      await clickBodyButton('Close')
 
       forceUnauthorized = true
-      await wrapper.get('header.h-16 .relative > button').trigger('click')
-      await flushPromises()
-      const apiKeysButtonAgain = wrapper
-        .findAll('button')
-        .find((button) => button.text() === 'API Keys')
-      await apiKeysButtonAgain?.trigger('click')
-      await flushPromises()
-      await flushPromises()
+      await openUserMenuItem(wrapper, 'API Keys')
       await waitForRoute('/login', 40)
 
       expect(router.currentRoute.value.path).toBe('/login')

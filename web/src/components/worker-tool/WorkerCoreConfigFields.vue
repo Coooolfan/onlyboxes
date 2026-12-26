@@ -30,7 +30,7 @@ const callTimeoutOptions = [
         <span>WORKER_ID</span>
         <AppBadge
           v-if="showPrefilledCredentialHint"
-          tone="warning"
+          tone="stale"
           pill
           data-testid="worker-id-prefilled-hint"
         >
@@ -50,7 +50,7 @@ const callTimeoutOptions = [
         <span>WORKER_SECRET</span>
         <AppBadge
           v-if="showPrefilledCredentialHint"
-          tone="warning"
+          tone="stale"
           pill
           data-testid="worker-secret-prefilled-hint"
         >

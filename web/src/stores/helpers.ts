@@ -1,8 +1,9 @@
-import type { Ref } from 'vue'
+import { ref, type Ref } from 'vue'
+import { defineStore } from 'pinia'
 
 import { requestConfirm, type ConfirmRequest } from '@/composables/useConfirm'
 import { isUnauthorizedError } from '@/services/http'
-import { redirectToLogin } from '@/stores/auth-redirect'
+import { redirectToLogin, registerFeatureStore } from '@/stores/session'
 import { createRequestGuard, isAbortError, toErrorMessage } from '@/utils/async'
 
 export async function runGuardedLoad(
@@ -34,32 +35,21 @@ export async function runGuardedLoad(
   }
 }
 
-export async function runNamedCreate<T>(
-  name: string,
-  creating: Ref<boolean>,
+export async function runStoreAction<T>(
   errorMessage: Ref<string>,
-  messages: { inProgress: string; fallback: string },
-  task: (trimmedName: string) => Promise<T>,
-): Promise<T> {
-  if (creating.value) {
-    throw new Error(messages.inProgress)
-  }
-  const trimmedName = name.trim()
-  if (!trimmedName) {
-    throw new Error('name is required')
-  }
-
-  creating.value = true
+  fallbackError: string,
+  action: () => Promise<T>,
+): Promise<T | null> {
   errorMessage.value = ''
   try {
-    return await task(trimmedName)
+    return await action()
   } catch (error) {
     if (isUnauthorizedError(error)) {
       await redirectToLogin()
+      return null
     }
-    throw error instanceof Error ? error : new Error(messages.fallback)
-  } finally {
-    creating.value = false
+    errorMessage.value = toErrorMessage(error, fallbackError)
+    return null
   }
 }
 
@@ -79,18 +69,137 @@ export async function runConfirmedDelete(
   }
 
   deletingID.value = id
-  errorMessage.value = ''
   try {
-    await action()
-  } catch (error) {
-    if (isUnauthorizedError(error)) {
-      await redirectToLogin()
-      return
-    }
-    errorMessage.value = toErrorMessage(error, fallbackError)
+    await runStoreAction(errorMessage, fallbackError, action)
   } finally {
     if (deletingID.value === id) {
       deletingID.value = ''
     }
   }
+}
+
+export interface CredentialStoreOptions<TItem extends { id: string; name: string }, TCreated> {
+  id: string
+  fetchList: (signal: AbortSignal) => Promise<{ items: TItem[] }>
+  createItem: (input: { name: string }) => Promise<TCreated>
+  deleteItem: (id: string) => Promise<void>
+  messages: {
+    loadFailed: string
+    createInProgress: string
+    createFailed: string
+    deleteFailed: string
+  }
+  confirmDelete: {
+    title: string
+    message: string
+    confirmLabel: string
+  }
+}
+
+export function defineCredentialStore<TItem extends { id: string; name: string }, TCreated>(
+  options: CredentialStoreOptions<TItem, TCreated>,
+) {
+  const useStore = defineStore(options.id, () => {
+    const loading = ref(false)
+    const errorMessage = ref('')
+    const items = ref<TItem[]>([]) as Ref<TItem[]>
+    const refreshedAt = ref<Date | null>(null)
+    const creating = ref(false)
+    const deletingID = ref('')
+
+    const requests = createRequestGuard()
+
+    function reset(): void {
+      items.value = []
+      loading.value = false
+      errorMessage.value = ''
+      refreshedAt.value = null
+      creating.value = false
+      deletingID.value = ''
+    }
+
+    async function load(): Promise<void> {
+      await runGuardedLoad(
+        requests,
+        loading,
+        errorMessage,
+        options.messages.loadFailed,
+        async (signal, isStale) => {
+          const payload = await options.fetchList(signal)
+          if (!isStale()) {
+            items.value = payload.items
+            refreshedAt.value = new Date()
+          }
+        },
+      )
+    }
+
+    async function create(name: string): Promise<TCreated> {
+      if (creating.value) {
+        throw new Error(options.messages.createInProgress)
+      }
+      const trimmedName = name.trim()
+      if (!trimmedName) {
+        throw new Error('name is required')
+      }
+
+      creating.value = true
+      errorMessage.value = ''
+      try {
+        const created = await options.createItem({ name: trimmedName })
+        await load()
+        return created
+      } catch (error) {
+        if (isUnauthorizedError(error)) {
+          await redirectToLogin()
+        }
+        throw error instanceof Error ? error : new Error(options.messages.createFailed)
+      } finally {
+        creating.value = false
+      }
+    }
+
+    async function remove(id: string): Promise<void> {
+      const target = items.value.find((item) => item.id === id)
+      await runConfirmedDelete(
+        id,
+        deletingID,
+        errorMessage,
+        {
+          title: options.confirmDelete.title,
+          message: options.confirmDelete.message,
+          detail: target ? `${target.name} (${id})` : id,
+          confirmLabel: options.confirmDelete.confirmLabel,
+          destructive: true,
+        },
+        options.messages.deleteFailed,
+        async () => {
+          await options.deleteItem(id)
+          await load()
+        },
+      )
+    }
+
+    function teardown(): void {
+      requests.abort()
+      loading.value = false
+    }
+
+    return {
+      loading,
+      errorMessage,
+      items,
+      refreshedAt,
+      creating,
+      deletingID,
+      load,
+      create,
+      remove,
+      teardown,
+      reset,
+    }
+  })
+
+  registerFeatureStore(useStore)
+  return useStore
 }

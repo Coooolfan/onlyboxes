@@ -99,10 +99,14 @@ export async function createTrustedTokenAPI(
     method: 'POST',
     json: { name: input.name },
   })
+  const token = payload.token?.trim() ?? ''
+  if (!token) {
+    throw new Error('API returned empty token value.')
+  }
   return {
     id: payload.id ?? '',
     name: payload.name ?? '',
-    token: payload.token ?? '',
+    token,
     token_masked: payload.token_masked ?? '',
     created_at: payload.created_at ?? '',
     updated_at: payload.updated_at ?? '',
@@ -123,10 +127,14 @@ export async function createAPIKeyAPI(input: APIKeyCreateInput): Promise<APIKeyC
     method: 'POST',
     json: { name: input.name },
   })
+  const key = payload.key?.trim() ?? ''
+  if (!key) {
+    throw new Error('API returned empty api key value.')
+  }
   return {
     id: payload.id ?? '',
     name: payload.name ?? '',
-    key: payload.key ?? '',
+    key,
     key_masked: payload.key_masked ?? '',
     created_at: payload.created_at ?? '',
     updated_at: payload.updated_at ?? '',

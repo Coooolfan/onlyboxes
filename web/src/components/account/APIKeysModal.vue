@@ -38,7 +38,7 @@ const dialogTitle = computed(() => {
   }
 })
 
-const canSubmit = computed(() => name.value.trim() !== '' && !apiKeysStore.creatingAPIKey)
+const canSubmit = computed(() => name.value.trim() !== '' && !apiKeysStore.creating)
 
 function clearSensitiveKey(): void {
   createdAPIKey.value = null
@@ -67,7 +67,7 @@ async function submit(): Promise<void> {
 
   formError.value = ''
   try {
-    createdAPIKey.value = await apiKeysStore.createAPIKey(name.value)
+    createdAPIKey.value = await apiKeysStore.create(name.value)
     stage.value = 'create-success'
   } catch (error) {
     formError.value = toErrorMessage(error, 'Failed to create API key.')
@@ -75,7 +75,7 @@ async function submit(): Promise<void> {
 }
 
 onMounted(() => {
-  void apiKeysStore.loadAPIKeys()
+  void apiKeysStore.load()
 })
 
 onBeforeUnmount(() => {
@@ -100,7 +100,7 @@ onBeforeUnmount(() => {
       <div
         class="flex items-center justify-between gap-4 max-[700px]:flex-col max-[700px]:items-start"
       >
-        <p class="m-0 text-sm text-secondary">Total: {{ apiKeysStore.apiKeys.length }}</p>
+        <p class="m-0 text-sm text-secondary">Total: {{ apiKeysStore.items.length }}</p>
         <AppButton
           variant="primary"
           size="sm"
@@ -120,16 +120,15 @@ onBeforeUnmount(() => {
       </p>
 
       <AppEmptyState
-        v-else-if="apiKeysStore.apiKeys.length === 0"
+        v-else-if="apiKeysStore.items.length === 0"
         icon="key"
-        dashed
         title="No API keys created yet"
         description="Create a key to authenticate dashboard automation with a Bearer token."
       />
 
       <ul v-else class="m-0 grid list-none gap-3 p-0">
         <li
-          v-for="item in apiKeysStore.apiKeys"
+          v-for="item in apiKeysStore.items"
           :key="item.id"
           class="rounded-lg border border-stroke bg-surface-soft/40 px-4 py-4 transition-[border-color] duration-200 hover:border-stroke-hover"
         >
@@ -150,10 +149,10 @@ onBeforeUnmount(() => {
                 variant="danger"
                 size="sm"
                 icon="trash"
-                :loading="apiKeysStore.deletingAPIKeyID === item.id"
-                @click="apiKeysStore.deleteAPIKey(item.id)"
+                :loading="apiKeysStore.deletingID === item.id"
+                @click="apiKeysStore.remove(item.id)"
               >
-                {{ apiKeysStore.deletingAPIKeyID === item.id ? 'Deleting...' : 'Delete' }}
+                {{ apiKeysStore.deletingID === item.id ? 'Deleting...' : 'Delete' }}
               </AppButton>
             </div>
           </div>
@@ -168,7 +167,7 @@ onBeforeUnmount(() => {
 
       <form id="create-api-key-form" class="grid gap-4" @submit.prevent="submit">
         <AppField label="Name">
-          <AppInput v-model="name" :maxlength="64" autocomplete="off" required data-autofocus />
+          <AppInput v-model="name" :maxlength="64" autocomplete="off" required autofocus />
         </AppField>
 
         <AppAlert v-if="formError" tone="error" with-icon>{{ formError }}</AppAlert>
@@ -183,7 +182,7 @@ onBeforeUnmount(() => {
       <div class="grid gap-3 rounded-default border border-stroke bg-surface-soft/40 px-4 py-4">
         <DefinitionRow label="Name" :value="createdAPIKey?.name" label-width="64px" :code="false" />
         <code
-          class="ui-code-block api-key-value block rounded-default border p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap"
+          class="block rounded-default border border-code-border bg-code-bg p-3 font-mono text-xs leading-relaxed text-code-fg break-all whitespace-pre-wrap"
           >{{ createdAPIKey?.key }}</code
         >
         <div class="flex justify-end">
@@ -199,7 +198,7 @@ onBeforeUnmount(() => {
 
     <template #footer>
       <template v-if="stage === 'create-form'">
-        <AppButton size="sm" :disabled="apiKeysStore.creatingAPIKey" @click="returnToList">
+        <AppButton size="sm" :disabled="apiKeysStore.creating" @click="returnToList">
           Cancel
         </AppButton>
         <AppButton
@@ -207,9 +206,9 @@ onBeforeUnmount(() => {
           size="sm"
           type="submit"
           form="create-api-key-form"
-          :loading="apiKeysStore.creatingAPIKey"
+          :loading="apiKeysStore.creating"
         >
-          {{ apiKeysStore.creatingAPIKey ? 'Creating...' : 'Create API Key' }}
+          {{ apiKeysStore.creating ? 'Creating...' : 'Create API Key' }}
         </AppButton>
       </template>
       <template v-else-if="stage === 'create-success'">

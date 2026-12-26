@@ -9,7 +9,7 @@ export function isUnauthorizedError(error: unknown): error is UnauthorizedError 
   return error instanceof UnauthorizedError
 }
 
-export async function parseAPIError(response: Response): Promise<string> {
+async function parseAPIError(response: Response): Promise<string> {
   try {
     const payload = (await response.json()) as { error?: string }
     if (typeof payload.error === 'string' && payload.error.trim() !== '') {

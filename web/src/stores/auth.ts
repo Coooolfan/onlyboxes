@@ -3,10 +3,10 @@ import { defineStore } from 'pinia'
 import { defaultConsoleRepoURL, defaultConsoleVersion } from '@/constants/console'
 import { loginAPI, logoutAPI, probeSessionAPI } from '@/services/auth.api'
 import { isUnauthorizedError } from '@/services/http'
-import type { AccountProfile, AuthState, ConsoleSessionPayload } from '@/types/auth'
+import { clearFeatureStores } from '@/stores/session'
+import type { AccountProfile, ConsoleSessionPayload } from '@/types/auth'
 
 interface AuthStoreState {
-  authState: AuthState
   bootstrapped: boolean
   bootstrapPromise: Promise<void> | null
   currentAccount: AccountProfile | null
@@ -17,7 +17,6 @@ interface AuthStoreState {
 
 export const useAuthStore = defineStore('auth', {
   state: (): AuthStoreState => ({
-    authState: 'loading',
     bootstrapped: false,
     bootstrapPromise: null,
     currentAccount: null,
@@ -26,7 +25,7 @@ export const useAuthStore = defineStore('auth', {
     consoleRepoURL: defaultConsoleRepoURL,
   }),
   getters: {
-    isAuthenticated: (state) => state.authState === 'authenticated',
+    isAuthenticated: (state) => state.currentAccount !== null,
     isAdmin: (state) => state.currentAccount?.is_admin === true,
     homePath(): string {
       return this.isAdmin ? '/workers' : '/tokens'
@@ -34,7 +33,6 @@ export const useAuthStore = defineStore('auth', {
   },
   actions: {
     applySession(payload: ConsoleSessionPayload): void {
-      this.authState = 'authenticated'
       this.currentAccount = payload.account
       this.registrationEnabled = payload.registration_enabled
       this.consoleVersion = payload.console_version
@@ -47,8 +45,8 @@ export const useAuthStore = defineStore('auth', {
       this.registrationEnabled = false
       this.consoleVersion = defaultConsoleVersion
       this.consoleRepoURL = defaultConsoleRepoURL
-      this.authState = 'unauthenticated'
       this.bootstrapped = true
+      clearFeatureStores()
     },
 
     async bootstrap(): Promise<void> {

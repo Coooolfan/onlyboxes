@@ -6,14 +6,12 @@ defineProps<{
   title: string
   description?: string
   icon?: IconName
-  dashed?: boolean
 }>()
 </script>
 
 <template>
   <div
-    class="grid justify-items-center gap-2 rounded-default border border-stroke bg-surface-soft px-6 py-10 text-center text-secondary"
-    :class="dashed ? 'border-dashed' : ''"
+    class="grid justify-items-center gap-2 rounded-default border border-dashed border-stroke bg-surface-soft px-6 py-10 text-center text-secondary"
   >
     <AppIcon v-if="icon" :name="icon" :size="22" class="text-tertiary" />
     <p class="m-0 text-sm font-medium text-primary">{{ title }}</p>

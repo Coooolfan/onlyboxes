@@ -4,7 +4,6 @@ export interface ConfirmRequest {
   title: string
   message: string
   confirmLabel?: string
-  cancelLabel?: string
   /** Renders the confirm action in the destructive style. */
   destructive?: boolean
   /** Optional monospace detail line, e.g. the resource identifier. */

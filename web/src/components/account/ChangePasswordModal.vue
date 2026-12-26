@@ -8,7 +8,7 @@ import AppInput from '@/components/ui/AppInput.vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import { changePasswordAPI } from '@/services/auth.api'
 import { isUnauthorizedError } from '@/services/http'
-import { redirectToLogin } from '@/stores/auth-redirect'
+import { redirectToLogin } from '@/stores/session'
 import { toErrorMessage } from '@/utils/async'
 
 const emit = defineEmits<{ close: [] }>()
@@ -44,7 +44,8 @@ async function submit(): Promise<void> {
     successMessage.value = 'Password updated successfully.'
   } catch (error) {
     if (isUnauthorizedError(error)) {
-      await redirectToLogin(() => emit('close'))
+      emit('close')
+      await redirectToLogin()
       return
     }
     errorMessage.value = toErrorMessage(error, 'Failed to change password.')
@@ -70,7 +71,7 @@ async function submit(): Promise<void> {
           type="password"
           autocomplete="current-password"
           required
-          data-autofocus
+          autofocus
         />
       </AppField>
 

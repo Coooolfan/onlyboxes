@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 
 import AppAlert from '@/components/ui/AppAlert.vue'
 import AppButton from '@/components/ui/AppButton.vue'
+import { resolveSafeRedirect } from '@/router'
 import { isInvalidCredentialsError } from '@/services/auth.api'
 import { useAuthStore } from '@/stores/auth'
 import { toErrorMessage } from '@/utils/async'
@@ -19,14 +20,6 @@ const submitting = ref(false)
 
 const canSubmit = computed(() => username.value.trim() !== '' && password.value !== '')
 
-function resolveRedirect(): string {
-  const redirect = route.query.redirect
-  if (typeof redirect === 'string' && redirect.startsWith('/')) {
-    return redirect
-  }
-  return authStore.homePath
-}
-
 async function submitLogin(): Promise<void> {
   if (submitting.value) {
     return
@@ -41,7 +34,7 @@ async function submitLogin(): Promise<void> {
   submitting.value = true
   try {
     await authStore.login(username.value, password.value)
-    await router.replace(resolveRedirect())
+    await router.replace(resolveSafeRedirect(route.query.redirect, authStore.homePath))
   } catch (error) {
     errorMessage.value = isInvalidCredentialsError(error)
       ? 'Invalid username or password.'

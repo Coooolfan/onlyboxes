@@ -1,7 +1,6 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 
-import { isUnauthorizedError } from '@/services/http'
 import {
   createWorkerAPI,
   deleteWorkerAPI,
@@ -9,11 +8,10 @@ import {
   fetchWorkersAPI,
   fetchWorkerStatsAPI,
 } from '@/services/workers.api'
-import { redirectToLogin } from '@/stores/auth-redirect'
 import { useAuthStore } from '@/stores/auth'
-import { runConfirmedDelete, runGuardedLoad } from '@/stores/helpers'
+import { runConfirmedDelete, runGuardedLoad, runStoreAction } from '@/stores/helpers'
 import { registerFeatureStore } from '@/stores/session'
-import { createRequestGuard, toErrorMessage } from '@/utils/async'
+import { createRequestGuard } from '@/utils/async'
 import type {
   WorkerInflightResponse,
   WorkerListResponse,
@@ -58,7 +56,7 @@ export const useWorkersStore = defineStore('workers', () => {
   const offlineWorkers = computed(() => dashboardStats.value.offline)
   const staleWorkers = computed(() => dashboardStats.value.stale)
   const activeSessions = computed(() =>
-    inflightData.value.workers.reduce((sum, worker) => sum + (worker.active_session_count ?? 0), 0),
+    inflightData.value.workers.reduce((sum, worker) => sum + worker.active_session_count, 0),
   )
   const staleWorkersLabel = computed(() => `Heartbeat > ${dashboardStats.value.stale_after_sec}s`)
 
@@ -128,15 +126,13 @@ export const useWorkersStore = defineStore('workers', () => {
 
   function previousPage(): void {
     if (page.value > 1) {
-      page.value -= 1
-      void loadDashboard()
+      setPage(page.value - 1)
     }
   }
 
   function nextPage(): void {
     if (page.value < totalPages.value) {
-      page.value += 1
-      void loadDashboard()
+      setPage(page.value + 1)
     }
   }
 
@@ -146,19 +142,13 @@ export const useWorkersStore = defineStore('workers', () => {
     if (creatingWorker.value) {
       return null
     }
-    errorMessage.value = ''
     creatingWorker.value = true
     try {
-      const payload = await createWorkerAPI(workerType)
-      await loadDashboard()
-      return payload
-    } catch (error) {
-      if (isUnauthorizedError(error)) {
-        await redirectToLogin()
-        return null
-      }
-      errorMessage.value = toErrorMessage(error, 'Failed to create worker.')
-      return null
+      return await runStoreAction(errorMessage, 'Failed to create worker.', async () => {
+        const payload = await createWorkerAPI(workerType)
+        await loadDashboard()
+        return payload
+      })
     } finally {
       creatingWorker.value = false
     }
@@ -242,8 +232,6 @@ export const useWorkersStore = defineStore('workers', () => {
     refreshedAt,
     creatingWorker,
     deletingNodeID,
-    dashboardStats,
-    currentList,
     inflightData,
     totalWorkers,
     onlineWorkers,
@@ -262,7 +250,6 @@ export const useWorkersStore = defineStore('workers', () => {
     createWorker,
     deleteWorker,
     startAutoRefresh,
-    stopAutoRefresh,
     onPageVisibilityChange,
     teardown,
     reset,

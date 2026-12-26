@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import router from '../router'
-import { setPrefill } from '../composables/useWorkerStartupPrefill'
+import { setPrefill } from '../composables/useWorkerStartupTool'
 import { jsonResponse, memberSessionPayload, mountApp, settleUI, stubFetch } from './testkit'
 
 const mountTool = () => mountApp('/tools/worker-startup', { skipLoginBounce: true })

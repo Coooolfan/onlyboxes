@@ -39,14 +39,12 @@ describe('worker startup tool command builder', () => {
     expect(result.command).toContain("'./onlyboxes-worker-docker'")
   })
 
-  it('renders a config.toml with typed values and a labels table', () => {
+  it('renders a config.toml with typed values', () => {
     const config = createDefaultWorkerDockerStartupConfig()
     config.workerID = 'node-docker-1'
     config.workerSecret = 'secret-docker-1'
     config.consoleInsecure = true
     config.nodeName = 'edge-1'
-    config.labelsText =
-      'region=cn\nowner=team-a\napp.kubernetes.io/name=demo\ndescription=gpu,shared'
     config.pythonExecMemoryMib = 512
 
     const result = buildWorkerDockerStartupCommand(config)
@@ -59,13 +57,6 @@ describe('worker startup tool command builder', () => {
     expect(result.configToml).toContain('heartbeat_interval_sec = 5')
     expect(result.configToml).toContain('python_exec_memory_mib = 512')
     expect(result.configToml).toContain('node_name = "edge-1"')
-    expect(result.configToml).toContain('[labels]')
-    expect(result.configToml).toContain('region = "cn"')
-    expect(result.configToml).toContain('owner = "team-a"')
-    expect(result.configToml).toContain('"app.kubernetes.io/name" = "demo"')
-    expect(result.configToml).toContain('description = "gpu,shared"')
-    expect(result.configToml).not.toContain('app.kubernetes.io/name = "demo"')
-    expect(result.configToml).not.toContain('labels = ')
   })
 
   it('renders worker-sys list values as config.toml arrays', () => {

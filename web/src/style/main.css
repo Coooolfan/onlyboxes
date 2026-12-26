@@ -125,19 +125,26 @@
    Base elements
    ========================================================================== */
 
+html,
+body {
+  background: var(--color-bg);
+}
+
 html {
   min-height: 100%;
-  background: var(--color-bg);
 }
 
 body {
   min-height: 100vh;
-  background: var(--color-bg);
   color: var(--color-primary);
   font-family: var(--font-sans);
   transition:
     background-color var(--duration-base) ease,
     color var(--duration-base) ease;
+}
+
+body:has(dialog[open]) {
+  overflow: hidden;
 }
 
 #app {
@@ -211,20 +218,7 @@ summary::-webkit-details-marker {
   color: var(--color-tertiary);
 }
 
-.ui-code-inline {
-  background: var(--color-surface-soft);
-  color: var(--color-primary);
-  border-color: var(--color-stroke);
-}
-
-.ui-code-block {
-  background: var(--color-code-bg);
-  color: var(--color-code-fg);
-  border-color: var(--color-code-border);
-}
-
-.ui-code-inline::selection,
-.ui-code-block::selection {
+code::selection {
   background: var(--color-selection-code-bg);
   color: var(--color-selection-code-fg);
 }
@@ -270,40 +264,68 @@ tbody tr:last-child .ui-td {
   animation-delay: var(--ui-rise-delay, 0ms);
 }
 
-.modal-enter-active,
-.modal-leave-active {
-  transition: opacity var(--duration-base) var(--ease-standard);
-}
-
-.modal-enter-active .ui-modal-panel,
-.modal-leave-active .ui-modal-panel {
+dialog.ui-modal {
+  opacity: 1;
+  transform: translateY(0) scale(1);
   transition:
     opacity var(--duration-base) var(--ease-standard),
     transform var(--duration-base) var(--ease-standard);
 }
 
-.modal-enter-from,
-.modal-leave-to {
-  opacity: 0;
+dialog.ui-modal::backdrop {
+  background: var(--color-overlay);
+  backdrop-filter: blur(10px);
+  opacity: 1;
+  transition: opacity var(--duration-base) var(--ease-standard);
 }
 
-.modal-enter-from .ui-modal-panel,
-.modal-leave-to .ui-modal-panel {
-  opacity: 0;
-  transform: translateY(12px) scale(0.98);
+@starting-style {
+  dialog.ui-modal[open] {
+    opacity: 0;
+    transform: translateY(12px) scale(0.98);
+  }
+
+  dialog.ui-modal[open]::backdrop {
+    opacity: 0;
+  }
 }
 
-.menu-enter-active,
-.menu-leave-active {
+.user-menu-trigger {
+  anchor-name: --user-menu-trigger;
+}
+
+.user-menu-popover {
+  position: fixed;
+  inset: auto;
+  top: 3.75rem;
+  right: 2rem;
+  margin: 0;
+  opacity: 1;
+  transform: translateY(0) scale(1);
   transition:
     opacity var(--duration-fast) var(--ease-standard),
     transform var(--duration-fast) var(--ease-standard);
 }
 
-.menu-enter-from,
-.menu-leave-to {
-  opacity: 0;
-  transform: translateY(-4px) scale(0.97);
+@media (max-width: 620px) {
+  .user-menu-popover {
+    right: 1.25rem;
+  }
+}
+
+@supports (top: anchor(bottom)) {
+  .user-menu-popover {
+    position-anchor: --user-menu-trigger;
+    top: calc(anchor(bottom) + 0.5rem);
+    right: anchor(right);
+  }
+}
+
+@starting-style {
+  .user-menu-popover:popover-open {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
 }
 
 @keyframes rise-in {
@@ -388,7 +410,8 @@ tbody tr:last-child .ui-td {
 }
 
 ::view-transition-old(page-content) {
-  animation-name: page-fade-out;
+  animation-name: fade-in;
+  animation-direction: reverse;
 }
 
 ::view-transition-new(page-content) {
@@ -425,7 +448,7 @@ tbody tr:last-child .ui-td {
 }
 
 ::view-transition-new(nav-active) {
-  animation-name: nav-label-fade-in;
+  animation-name: fade-in;
   animation-duration: 320ms;
   animation-timing-function: var(--ease-emphasized);
 }
@@ -435,23 +458,13 @@ tbody tr:last-child .ui-td {
   animation-duration: 220ms;
 }
 
-@keyframes nav-label-fade-in {
+@keyframes fade-in {
   from {
     opacity: 0;
   }
 
   to {
     opacity: 1;
-  }
-}
-
-@keyframes page-fade-out {
-  from {
-    opacity: 1;
-  }
-
-  to {
-    opacity: 0;
   }
 }
 

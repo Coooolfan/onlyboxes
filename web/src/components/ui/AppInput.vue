@@ -11,15 +11,6 @@ const props = withDefaults(
   defineProps<{
     modelValue: string | number
     type?: InputType
-    placeholder?: string
-    disabled?: boolean
-    required?: boolean
-    autocomplete?: string
-    spellcheck?: boolean
-    maxlength?: number
-    min?: number | string
-    max?: number | string
-    step?: number | string
     /** Trims surrounding whitespace on input for text-like fields. */
     trim?: boolean
     /** Adds a show/hide toggle for password fields. */
@@ -29,8 +20,6 @@ const props = withDefaults(
   }>(),
   {
     type: 'text',
-    disabled: false,
-    required: false,
     trim: false,
     revealable: false,
   },
@@ -62,15 +51,6 @@ function handleInput(event: Event): void {
     <input
       :value="modelValue"
       :type="resolvedType"
-      :placeholder="placeholder"
-      :disabled="disabled"
-      :required="required"
-      :autocomplete="autocomplete"
-      :spellcheck="spellcheck"
-      :maxlength="maxlength"
-      :min="min"
-      :max="max"
-      :step="step"
       class="ui-input h-9 min-w-0 flex-1 rounded-md border px-3 text-sm disabled:cursor-not-allowed disabled:opacity-70"
       :style="width ? { flex: '0 0 auto', width } : undefined"
       v-bind="$attrs"

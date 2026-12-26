@@ -58,13 +58,7 @@ async function submit(): Promise<void> {
   >
     <form id="create-account-form" class="account-form grid gap-4" @submit.prevent="submit">
       <AppField label="Username">
-        <AppInput
-          v-model="username"
-          autocomplete="off"
-          :spellcheck="false"
-          required
-          data-autofocus
-        />
+        <AppInput v-model="username" autocomplete="off" :spellcheck="false" required autofocus />
       </AppField>
 
       <AppField label="Password">

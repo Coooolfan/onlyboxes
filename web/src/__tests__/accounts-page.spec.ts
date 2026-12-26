@@ -10,6 +10,7 @@ import {
   jsonResponse,
   mountApp,
   noContentResponse,
+  setInputValue,
   stubFetch,
   unauthorizedResponse,
   waitForRoute,
@@ -91,10 +92,8 @@ describe('Accounts Page', () => {
       const form = document.body.querySelector<HTMLFormElement>('.account-modal form.account-form')
       expect(nameInput && passwordInput && form).toBeTruthy()
 
-      nameInput!.value = 'member-new'
-      nameInput!.dispatchEvent(new Event('input', { bubbles: true }))
-      passwordInput!.value = 'member-pass'
-      passwordInput!.dispatchEvent(new Event('input', { bubbles: true }))
+      await setInputValue(nameInput!, 'member-new')
+      await setInputValue(passwordInput!, 'member-pass')
       form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
       await flushPromises()
 
@@ -122,7 +121,6 @@ describe('Accounts Page', () => {
     })
 
     const wrapper = await mountApp('/accounts')
-    expect(wrapper.find('#create-account-username').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('Create Account')
     wrapper.unmount()
   })

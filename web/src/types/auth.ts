@@ -1,5 +1,3 @@
-export type AuthState = 'loading' | 'unauthenticated' | 'authenticated'
-
 export interface AccountProfile {
   account_id: string
   username: string
