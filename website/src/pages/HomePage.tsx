@@ -105,7 +105,7 @@ function HomePage() {
   return (
     <div
       className={`relative flex min-h-screen flex-col overflow-hidden font-sans ${
-        isDark ? 'bg-black text-white selection:bg-neutral-800' : 'bg-white text-black selection:bg-neutral-200'
+        isDark ? 'bg-neutral-950 text-white selection:bg-neutral-800' : 'bg-white text-black selection:bg-neutral-200'
       } transition-colors duration-300`}
     >
       <header
