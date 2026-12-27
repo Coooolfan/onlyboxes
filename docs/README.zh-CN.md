@@ -23,6 +23,8 @@ Onlyboxes 是一个面向个人与小型团队的自托管代码执行沙箱平�
   - `pythonExec`：Python 代码执行
   - `terminalExec`：有状态终端会话
   - `readImage`：模型可读的图片
+- 公开预览：为沙箱 HTTP 服务提供稳定子域名 URL
+- 持久卷：S3 后端 `/workspace` 卷，支持跨 Worker 交接
 - REST API 接口：所有 MCP 接口均支持 HTTP 调用 + 异步任务接口
 
 > [!WARNING]

@@ -23,6 +23,8 @@ It uses a control-plane (`console`) and execution-plane (`worker`) architecture,
   - `pythonExec`: Python code execution
   - `terminalExec`: stateful terminal sessions
   - `readImage`: model-readable images
+- Public preview: stable subdomain URLs for sandbox HTTP services
+- Persistent volumes: S3-backed `/workspace` volumes with cross-worker handoff
 - REST API: all MCP tools also available via HTTP + async task API
 
 > [!WARNING]
