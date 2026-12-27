@@ -6,6 +6,11 @@ Onlyboxes 是一个面向个人与小型团队的自托管代码执行沙箱平�
 
 系统采用控制面（`console`）与执行面（`worker`）分离架构，并同时提供 REST API 与 MCP 接口。
 
+## 社区
+
+- 加入 QQ 群：[1141980470](https://qm.qq.com/q/CdFn5zRvgY)
+- 加入 Discord 服务器：[discord.gg/9SHVn5WkAw](https://discord.gg/9SHVn5WkAw)
+
 ## 核心能力
 
 - 自托管所有组件：控制节点（`console`）+ 执行节点（`worker`）
