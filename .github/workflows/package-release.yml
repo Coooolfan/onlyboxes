@@ -44,7 +44,7 @@ jobs:
 
           # The tag push trigger used to enforce the '*.*.*' shape; with manual
           # dispatch nothing does, so validate the input here.
-          if [[ ! "${version_raw}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(rc|beta|alpha)[.-][0-9A-Za-z.]+)?$ ]]; then
+          if [[ ! "${version_raw}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(rc|beta|alpha)[.-][0-9]+)?$ ]]; then
             echo "::error::Invalid version '${version_raw}'. Expected 1.2.3, or a prerelease like 1.2.3-rc.1 (no leading 'v')." >&2
             exit 1
           fi
@@ -55,7 +55,7 @@ jobs:
             exit 1
           fi
 
-          if [[ "${version_raw}" =~ -(rc|beta|alpha)[.-] ]]; then
+          if [[ "${version_raw}" =~ -(rc|beta|alpha)[.-][0-9]+$ ]]; then
             prerelease=true
           else
             prerelease=false

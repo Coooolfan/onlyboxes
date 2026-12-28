@@ -15,6 +15,7 @@ import argparse
 import atexit
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -188,7 +189,7 @@ def sanitize_version(tag: str) -> str:
 
 
 def validate_release_tag(tag: str) -> str:
-    if not tag or ".." in tag or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$", tag):
+    if not tag or ".." in tag or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", tag):
         fatal(
             "args",
             f"Invalid release tag {tag!r}: must match ^[A-Za-z0-9][A-Za-z0-9._+-]{{0,127}}$ and must not contain '..'.",
@@ -209,7 +210,8 @@ def resolve_latest_tag() -> str:
     reason = "the request was not redirected to a release tag"
     try:
         opener = urllib.request.build_opener(_NoRedirect)
-        opener.open(urllib.request.Request(url, method="HEAD"), timeout=15)
+        with opener.open(urllib.request.Request(url, method="HEAD"), timeout=15):
+            pass
     except urllib.error.HTTPError as exc:
         location = exc.headers.get("Location", "") if exc.headers else ""
         if "/tag/" in location:
@@ -217,7 +219,7 @@ def resolve_latest_tag() -> str:
             if tag:
                 return tag
         reason = f"unexpected response {exc.code}" if not location else reason
-    except (urllib.error.URLError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, UnicodeDecodeError) as exc:
         reason = str(exc)
     fatal(
         "resolve-release",
@@ -255,12 +257,17 @@ def open_url(
     except urllib.error.HTTPError as exc:
         if exc.code in reraise_http_codes:
             raise
-        detail = exc.read().decode(errors="replace") if include_http_body and exc.fp else ""
+        detail = ""
+        if include_http_body and exc.fp:
+            try:
+                detail = exc.read().decode(errors="replace")
+            except (http.client.HTTPException, OSError):
+                detail = ""
         suffix = f": {detail}" if detail else ""
         fatal(stage, f"{action} (HTTP {exc.code}){suffix}")
     except urllib.error.URLError as exc:
         fatal(stage, f"{action}: {exc.reason}")
-    except OSError as exc:
+    except (http.client.HTTPException, OSError) as exc:
         fatal(stage, f"{action}: {exc}")
 
 
@@ -277,7 +284,14 @@ def api_request(
     if api_key:
         req.add_header("Authorization", f"Bearer {api_key}")
     with open_url(req, API_REQUEST_TIMEOUT, "api", f"{method} {url} failed", include_http_body=True) as resp:
-        return json.loads(resp.read().decode())
+        raw = resp.read()
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fatal("api", f"{method} {url} returned invalid JSON: {exc}")
+    if not isinstance(parsed, dict):
+        fatal("api", f"{method} {url} returned unexpected JSON payload: {type(parsed).__name__}")
+    return parsed
 
 
 # ---------------------------------------------------------------------------
@@ -417,7 +431,7 @@ def fetch_release_sha256sums(tag: str, allow_missing: bool = False) -> Optional[
             f"Failed to download SHA256SUMS ({url})",
             reraise_http_codes=(404,),
         ) as resp:
-            raw = resp.read().decode("utf-8")
+            raw_bytes = resp.read()
     except urllib.error.HTTPError:
         if allow_missing:
             warn(
@@ -432,9 +446,10 @@ def fetch_release_sha256sums(tag: str, allow_missing: bool = False) -> Optional[
         )
 
     try:
+        raw = raw_bytes.decode("utf-8")
         checksums = parse_sha256sums(raw)
-    except ValueError as exc:
-        fatal("verify", str(exc))
+    except (UnicodeDecodeError, ValueError) as exc:
+        fatal("verify", f"Invalid SHA256SUMS ({url}): {exc}")
     if not checksums:
         fatal("verify", f"SHA256SUMS for release {tag} is empty.")
     return checksums
@@ -538,7 +553,7 @@ def wait_console_ready(http_port: int, admin_password: str) -> None:
                 pass
         except urllib.error.HTTPError:
             pass
-        except (urllib.error.URLError, OSError):
+        except (urllib.error.URLError, http.client.HTTPException, OSError):
             time.sleep(POLL_INTERVAL)
             continue
         info("Console is ready.")
@@ -616,7 +631,7 @@ def systemd_quote_exec(path: Path) -> str:
 def format_systemd_env_file(env_vars: Dict[str, str]) -> str:
     lines: List[str] = []
     for k, v in env_vars.items():
-        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
             fatal("systemd", f"Invalid environment variable name: {k!r}")
         _validate_no_newlines(f"Environment variable {k}", v)
         escaped = v.replace("\\", "\\\\").replace('"', '\\"')

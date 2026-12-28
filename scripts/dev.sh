@@ -12,8 +12,10 @@ CREDS_FILE="$LOG_DIR/console-creds.json"
 ENV_FILE="${ONLYBOXES_DEV_ENV:-$SCRIPT_DIR/dev.env}"
 PUBLIC_ENV="$SCRIPT_DIR/public-preview.env"
 WORKER_ENV="$LOG_DIR/worker-docker.env"
+WORKER_SPEC="$LOG_DIR/worker-docker.spec"
 WORKER_BINARY="$LOG_DIR/worker-docker-linux"
 NGINX_CONFIG="$LOG_DIR/public-preview-nginx.conf"
+NGINX_SPEC="$LOG_DIR/public-preview-nginx.spec"
 NGINX_EXAMPLE="$ROOT_DIR/docs/nginx/public-preview.conf.example"
 COOKIE_FILE="$LOG_DIR/public-preview-console-cookie.txt"
 
@@ -116,40 +118,70 @@ svc_container() {
 
 is_container_service() { svc_container "$1" >/dev/null; }
 
-# 服务命令包一层 tee：面板显示与日志落盘同源。显式走 bash 以兼容非 POSIX 默认 shell。
-wrapped_cmd() {
-    local svc="$1" extra_env=""
+WRAPPED_CMD=()
+
+# 服务命令包一层 tee：面板显示与日志落盘同源。直接传 argv 给 tmux，跳过默认 shell 解析，避免路径含特殊字符时转义失效。
+build_wrapped_cmd() {
+    local svc="$1" worker_env=""
     if [ "$svc" = "worker-docker" ]; then
-        extra_env="; [ -f \"$WORKER_ENV\" ] && . \"$WORKER_ENV\""
+        worker_env="$WORKER_ENV"
     fi
-    echo "bash -c 'set -a; [ -f \"$ENV_FILE\" ] && . \"$ENV_FILE\"$extra_env; set +a; $(svc_cmd "$svc") 2>&1 | tee \"$LOG_DIR/$svc.log\"'"
+    WRAPPED_CMD=(
+        bash -c
+        'set -o pipefail; set -a; [ -f "$1" ] && . "$1"; [ -n "$2" ] && [ -f "$2" ] && . "$2"; set +a; eval "$4" 2>&1 | tee "$3"'
+        bash
+        "$ENV_FILE"
+        "$worker_env"
+        "$LOG_DIR/$svc.log"
+        "$(svc_cmd "$svc")"
+    )
 }
 
 is_valid_service() {
-    local svc="$1"
+    local svc="$1" s
     for s in "${ALL_SERVICES[@]}"; do [ "$svc" = "$s" ] && return 0; done
     return 1
 }
 
+RESOLVED_SERVICES=()
+
 # public-preview 是 console / worker-docker / nginx 的组合别名。
 resolve_services() {
-    local empty_set="$1" svc requested="" expanded=""
+    local empty_set="$1" svc s selected
+    local requested=() expanded=()
     shift
     if [ "$#" -eq 0 ]; then
-        if [ "$empty_set" = "all" ]; then requested="${ALL_SERVICES[*]}"; else requested="${DEFAULT_SERVICES[*]}"; fi
+        if [ "$empty_set" = "all" ]; then
+            requested=("${ALL_SERVICES[@]}")
+        else
+            requested=("${DEFAULT_SERVICES[@]}")
+        fi
     else
-        requested="$*"
+        requested=("$@")
     fi
-    for svc in $requested; do
+    for svc in "${requested[@]}"; do
+        if [ -z "$svc" ] || [ -z "${svc//[[:space:]]/}" ]; then
+            die "未知服务 '$svc'（可选：${ALL_SERVICES[*]} public-preview）"
+        fi
         if [ "$svc" = "public-preview" ]; then
-            expanded+=" console worker-docker nginx"
+            expanded+=(console worker-docker nginx)
             continue
         fi
         is_valid_service "$svc" || die "未知服务 '$svc'（可选：${ALL_SERVICES[*]} public-preview）"
-        expanded+=" $svc"
+        expanded+=("$svc")
     done
+    RESOLVED_SERVICES=()
     for svc in "${ALL_SERVICES[@]}"; do
-        case " $expanded " in *" $svc "*) echo "$svc" ;; esac
+        selected=0
+        for s in "${expanded[@]}"; do
+            if [ "$s" = "$svc" ]; then
+                selected=1
+                break
+            fi
+        done
+        if [ "$selected" -eq 1 ]; then
+            RESOLVED_SERVICES+=("$svc")
+        fi
     done
 }
 
@@ -409,13 +441,31 @@ build_worker_linux() {
     fi
 }
 
+worker_spec() {
+    local runner="$1"
+    if [ "$runner" = "orb" ]; then
+        printf 'runner=%s\nenv=%s\nnetwork=%s\nimage=%s\n' \
+            "$runner" "$(cksum "$WORKER_ENV")" "$DOCKER_NETWORK" "$WORKER_IMAGE"
+    else
+        printf 'runner=%s\nenv=%s\n' \
+            "$runner" "$(cksum "$WORKER_ENV")"
+    fi
+}
+
 start_worker_orb() {
+    local spec_changed="${1:-0}" next_spec="${2:-}"
     require_cmd orb
     require_docker
     ensure_network
     if container_running "$WORKER_CONTAINER"; then
-        echo "• worker-docker 已在 OrbStack 中运行，跳过"
-        return
+        if [ "$spec_changed" -eq 0 ]; then
+            if [ -n "$next_spec" ] && [ ! -f "$WORKER_SPEC" ]; then
+                printf '%s\n' "$next_spec" >"$WORKER_SPEC"
+            fi
+            echo "• worker-docker 已在 OrbStack 中运行，跳过"
+            return
+        fi
+        echo "• worker-docker 配置或运行参数已更新，正在重启容器"
     fi
     docker rm -f "$WORKER_CONTAINER" >/dev/null 2>&1 || true
     build_worker_linux
@@ -426,6 +476,9 @@ start_worker_orb() {
         -v "$WORKER_BINARY:/worker-docker:ro" \
         -v /var/run/docker.sock:/var/run/docker.sock \
         "$WORKER_IMAGE" nsenter -t 1 -n /worker-docker >/dev/null
+    if [ -n "$next_spec" ]; then
+        printf '%s\n' "$next_spec" >"$WORKER_SPEC"
+    fi
     echo "• worker-docker 已在 OrbStack Linux VM 中启动（端口 8091）"
 }
 
@@ -482,20 +535,25 @@ render_nginx_config() {
     atomic_write_secret "$NGINX_CONFIG" public-preview-nginx printf '%s\n' "$rendered" || die "写入 Nginx 配置失败"
 }
 
+nginx_spec() {
+    printf 'config=%s\nhttp_port=%s\nnetwork=%s\nimage=%s\n' \
+        "$(cksum "$NGINX_CONFIG")" "$HTTP_PORT" "$DOCKER_NETWORK" "$NGINX_IMAGE"
+}
+
 start_nginx() {
-    local prev_cksum="" next_cksum=""
+    local prev_spec="" next_spec=""
     require_docker
     wait_console
     ensure_network
-    [ -f "$NGINX_CONFIG" ] && prev_cksum="$(cksum "$NGINX_CONFIG")"
+    [ -f "$NGINX_SPEC" ] && prev_spec="$(cat "$NGINX_SPEC")"
     render_nginx_config
-    next_cksum="$(cksum "$NGINX_CONFIG")"
+    next_spec="$(nginx_spec)"
     if container_running "$NGINX_CONTAINER"; then
-        if [ "$prev_cksum" = "$next_cksum" ]; then
+        if [ "$prev_spec" = "$next_spec" ]; then
             echo "• nginx 已在运行，跳过"
             return
         fi
-        echo "• nginx 配置已更新，正在重启容器"
+        echo "• nginx 配置或运行参数已更新，正在重启容器"
     fi
     docker rm -f "$NGINX_CONTAINER" >/dev/null 2>&1 || true
     docker run -d --name "$NGINX_CONTAINER" \
@@ -504,6 +562,7 @@ start_nginx() {
         -p "$HTTP_PORT:80" \
         -v "$NGINX_CONFIG:/etc/nginx/nginx.conf:ro" \
         "$NGINX_IMAGE" >/dev/null
+    printf '%s\n' "$next_spec" >"$NGINX_SPEC"
     echo "• nginx 已启动（http://*.$(env_value "$ENV_FILE" CONSOLE_PROXY_PUBLIC_BASE_DOMAIN):${HTTP_PORT}）"
 }
 
@@ -526,11 +585,30 @@ status_container() {
 
 start_service() {
     local svc="$1" dir log port runner
+    local prev_env_cksum="" next_env_cksum="" prev_spec="" next_spec="" spec_changed=0
     if [ "$svc" = "nginx" ]; then start_nginx; return; fi
     if [ "$svc" = "worker-docker" ]; then
         runner="$(worker_runner)"
+        if [ "$runner" = "orb" ]; then
+            require_cmd orb
+        fi
+        require_docker
+        [ -f "$WORKER_ENV" ] && prev_env_cksum="$(cksum "$WORKER_ENV")"
+        [ -f "$WORKER_SPEC" ] && prev_spec="$(cat "$WORKER_SPEC")"
         provision_worker
-        if [ "$runner" = "orb" ]; then start_worker_orb; return; fi
+        next_env_cksum="$(cksum "$WORKER_ENV")"
+        next_spec="$(worker_spec "$runner")"
+        if [ -n "$prev_spec" ]; then
+            if [ "$prev_spec" != "$next_spec" ]; then
+                spec_changed=1
+            fi
+        elif [ "$prev_env_cksum" != "$next_env_cksum" ]; then
+            spec_changed=1
+        fi
+        if [ "$runner" = "orb" ]; then
+            start_worker_orb "$spec_changed" "$next_spec"
+            return
+        fi
     fi
 
     dir="$(svc_dir "$svc")"
@@ -539,12 +617,23 @@ start_service() {
     if window_exists "$svc"; then
         if tmux list-panes -t "=$SESSION:$svc" -F '#{pane_dead}' 2>/dev/null | grep -qx 1; then
             : >"$log"
-            tmux respawn-window -k -t "=$SESSION:$svc" -c "$dir" "$(wrapped_cmd "$svc")"
+            build_wrapped_cmd "$svc"
+            tmux respawn-window -k -t "=$SESSION:$svc" -c "$dir" "${WRAPPED_CMD[@]}"
+            if [ "$svc" = "worker-docker" ] && [ -n "$next_spec" ]; then
+                printf '%s\n' "$next_spec" >"$WORKER_SPEC"
+            fi
             echo "• $svc 进程已退出，已在原窗口重启（端口 $(svc_port "$svc")，日志 scripts/.dev/$svc.log）"
+            return
+        elif [ "$svc" = "worker-docker" ] && [ "$spec_changed" -eq 1 ]; then
+            echo "• worker-docker 配置已更新，正在重启"
+            stop_service "$svc"
         else
+            if [ "$svc" = "worker-docker" ] && [ -n "$next_spec" ] && [ ! -f "$WORKER_SPEC" ]; then
+                printf '%s\n' "$next_spec" >"$WORKER_SPEC"
+            fi
             echo "• $svc 已在运行，跳过"
+            return
         fi
-        return
     fi
 
     port="$(svc_port "$svc")"
@@ -554,12 +643,16 @@ start_service() {
 
     mkdir -p "$LOG_DIR"
     : >"$log"
+    build_wrapped_cmd "$svc"
     if session_exists; then
-        tmux new-window -t "=$SESSION" -n "$svc" -c "$dir" "$(wrapped_cmd "$svc")"
+        tmux new-window -t "=$SESSION" -n "$svc" -c "$dir" "${WRAPPED_CMD[@]}"
     else
-        tmux new-session -d -s "$SESSION" -n "$svc" -c "$dir" "$(wrapped_cmd "$svc")"
+        tmux new-session -d -s "$SESSION" -n "$svc" -c "$dir" "${WRAPPED_CMD[@]}"
     fi
     tmux set-window-option -t "=$SESSION:$svc" remain-on-exit on
+    if [ "$svc" = "worker-docker" ] && [ -n "$next_spec" ]; then
+        printf '%s\n' "$next_spec" >"$WORKER_SPEC"
+    fi
     echo "• ${svc} 启动中（端口 ${port}，日志 scripts/.dev/$svc.log）"
 }
 
@@ -578,38 +671,41 @@ stop_service() {
 
 cmd_start() {
     require_tmux
-    local services
-    services=$(resolve_services default "$@")
-    while IFS= read -r svc; do start_service "$svc"; done <<<"$services"
+    local services=() svc
+    resolve_services default "$@"
+    services=("${RESOLVED_SERVICES[@]}")
+    for svc in "${services[@]}"; do
+        start_service "$svc"
+    done
     echo
     echo "已就绪。状态：scripts/dev.sh status ｜ 日志：scripts/dev.sh logs <svc> ｜ 控制台账号：scripts/dev.sh creds"
 }
 
 cmd_stop() {
     require_tmux
-    local services
-    services=$(resolve_services all "$@")
-    while IFS= read -r svc; do
+    local services=() svc i remove_network=0
+    resolve_services all "$@"
+    services=("${RESOLVED_SERVICES[@]}")
+    for ((i = ${#services[@]} - 1; i >= 0; i--)); do
+        svc="${services[$i]}"
         stop_service "$svc"
-    done < <(printf '%s\n' "$services" | awk '{ line[NR] = $0 } END { for (i = NR; i >= 1; i--) print line[i] }')
+        case "$svc" in
+            worker-docker | nginx) remove_network=1 ;;
+        esac
+    done
 
-    case "$services" in
-        *worker-docker* | *nginx*)
-            if docker_ready; then
-                docker network rm "$DOCKER_NETWORK" >/dev/null 2>&1 || true
-            fi
-            ;;
-    esac
+    if [ "$remove_network" -eq 1 ] && docker_ready; then
+        docker network rm "$DOCKER_NETWORK" >/dev/null 2>&1 || true
+    fi
 }
 
 cmd_restart() {
-    local services
-    services="$(resolve_services default "$@")"
-    # shellcheck disable=SC2086
-    cmd_stop $services
+    local services=()
+    resolve_services default "$@"
+    services=("${RESOLVED_SERVICES[@]}")
+    cmd_stop "${services[@]}"
     sleep 1
-    # shellcheck disable=SC2086
-    cmd_start $services
+    cmd_start "${services[@]}"
 }
 
 cmd_status() {
@@ -638,7 +734,7 @@ cmd_status() {
         else
             listen="-"
         fi
-        printf '%-10s %-14s %-8s %s\n' "$svc" "$ports" "$listen" "$win"
+        printf '%-14s %-14s %-8s %s\n' "$svc" "$ports" "$listen" "$win"
     done
 }
 
