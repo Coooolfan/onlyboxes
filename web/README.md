@@ -44,10 +44,10 @@ src/
 │   ├── account/       # 当前账号自助操作（改密码、API Keys）
 │   └── worker-tool/   # Worker Startup Tool 的表单区块，字段由 workerFieldSpecs.ts 描述
 ├── composables/       # 跨组件逻辑：useConfirm（替代 window.confirm）、useCopyFeedback、
-│                      # useBodyScrollLock、useWorkersRouteSync、useWorkerConfigConstraints 等
+│                      # useViewTransitions、useWorkersRouteSync、useWorkerStartupTool
 ├── stores/            # Pinia store，只负责数据与请求，不含格式化/确认等视图层职责
 ├── services/          # API 调用封装
-├── utils/             # async（请求守卫、错误归一）、datetime、clipboard、secret
+├── utils/             # async（请求守卫、错误归一）、datetime、clipboard
 ├── views/             # 路由级页面
 ├── layouts/           # 路由布局
 ├── router/  config/  constants/  theme/  types/  style/

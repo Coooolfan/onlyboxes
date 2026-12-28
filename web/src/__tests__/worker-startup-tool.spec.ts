@@ -1,3 +1,4 @@
+import { nextTick, reactive } from 'vue'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -7,6 +8,7 @@ import {
   createDefaultWorkerBoxliteStartupConfig,
   createDefaultWorkerDockerStartupConfig,
   createDefaultWorkerSysStartupConfig,
+  useTerminalLeaseClamp,
   useWorkerStartupTool,
 } from '@/composables/useWorkerStartupTool'
 
@@ -304,5 +306,46 @@ describe('useWorkerStartupTool with initial values', () => {
     expect(workerKind.value).toBe('worker-docker')
     expect(workerDockerConfig.workerID).toBe('')
     expect(workerDockerConfig.workerSecret).toBe('')
+  })
+})
+
+describe('useTerminalLeaseClamp', () => {
+  it('does not modify default or max when min or max is cleared to NaN', async () => {
+    const config = reactive({
+      terminalLeaseMinSec: 60,
+      terminalLeaseMaxSec: 1800,
+      terminalLeaseDefaultSec: 300,
+    })
+    useTerminalLeaseClamp(config)
+
+    config.terminalLeaseMinSec = Number.NaN
+    await nextTick()
+    expect(config.terminalLeaseMaxSec).toBe(1800)
+    expect(config.terminalLeaseDefaultSec).toBe(300)
+
+    config.terminalLeaseMinSec = 60
+    config.terminalLeaseMaxSec = Number.NaN
+    await nextTick()
+    expect(config.terminalLeaseMinSec).toBe(60)
+    expect(config.terminalLeaseDefaultSec).toBe(300)
+  })
+
+  it('clamps max and default when min/max are valid positive numbers', async () => {
+    const config = reactive({
+      terminalLeaseMinSec: 60,
+      terminalLeaseMaxSec: 1800,
+      terminalLeaseDefaultSec: 300,
+    })
+    useTerminalLeaseClamp(config)
+
+    config.terminalLeaseMaxSec = 120
+    await nextTick()
+    expect(config.terminalLeaseDefaultSec).toBe(120)
+
+    config.terminalLeaseMinSec = 240
+    await nextTick()
+    expect(config.terminalLeaseMaxSec).toBe(240)
+    await nextTick()
+    expect(config.terminalLeaseDefaultSec).toBe(240)
   })
 })

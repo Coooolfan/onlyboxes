@@ -3,7 +3,7 @@ import { defineStore } from 'pinia'
 import { defaultConsoleRepoURL, defaultConsoleVersion } from '@/constants/console'
 import { loginAPI, logoutAPI, probeSessionAPI } from '@/services/auth.api'
 import { isUnauthorizedError } from '@/services/http'
-import { clearFeatureStores } from '@/stores/session'
+import { clearFeatureStores } from '@/stores/featureStores'
 import type { AccountProfile, ConsoleSessionPayload } from '@/types/auth'
 
 interface AuthStoreState {

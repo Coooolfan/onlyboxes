@@ -148,4 +148,42 @@ describe('Accounts Page', () => {
       wrapper.unmount()
     }
   })
+
+  it('closes create-account modal and redirects to login when submit receives 401', async () => {
+    stubFetch((url, method) => {
+      if (url === '/api/v1/auth/session') return jsonResponse(adminSessionPayload)
+      if (url.startsWith('/api/v1/accounts?')) return jsonResponse(defaultAccountsPayload())
+      if (url === '/api/v1/accounts' && method === 'POST') return unauthorizedResponse()
+    })
+
+    const wrapper = await mountApp('/accounts')
+    try {
+      const openCreateAccountBtn = wrapper
+        .findAll('button')
+        .find((button) => button.text() === 'Create Account')
+      expect(openCreateAccountBtn).toBeTruthy()
+      await openCreateAccountBtn?.trigger('click')
+      await flushPromises()
+
+      const nameInput = document.body.querySelector<HTMLInputElement>(
+        '.account-modal input[type="text"]',
+      )
+      const passwordInput = document.body.querySelector<HTMLInputElement>(
+        '.account-modal input[type="password"]',
+      )
+      const form = document.body.querySelector<HTMLFormElement>('.account-modal form.account-form')
+      expect(nameInput && passwordInput && form).toBeTruthy()
+
+      await setInputValue(nameInput!, 'member-new')
+      await setInputValue(passwordInput!, 'member-pass')
+      form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await flushPromises()
+      await waitForRoute('/login')
+
+      expect(router.currentRoute.value.path).toBe('/login')
+      expect(document.body.querySelector('.account-modal')).toBeNull()
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })

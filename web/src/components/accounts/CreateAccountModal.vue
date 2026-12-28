@@ -7,6 +7,8 @@ import AppField from '@/components/ui/AppField.vue'
 import AppInput from '@/components/ui/AppInput.vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import { createAccountAPI } from '@/services/auth.api'
+import { isUnauthorizedError } from '@/services/http'
+import { redirectToLogin } from '@/stores/session'
 import { toErrorMessage } from '@/utils/async'
 
 const emit = defineEmits<{
@@ -41,6 +43,11 @@ async function submit(): Promise<void> {
     successMessage.value = `Created account ${payload.account.username}`
     emit('created')
   } catch (error) {
+    if (isUnauthorizedError(error)) {
+      emit('close')
+      await redirectToLogin()
+      return
+    }
     errorMessage.value = toErrorMessage(error, 'Failed to create account.')
   } finally {
     submitting.value = false

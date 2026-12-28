@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, useId } from 'vue'
 
 import AppIcon from '@/components/ui/AppIcon.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -13,6 +13,7 @@ const emit = defineEmits<{
 const authStore = useAuthStore()
 
 const menuRef = ref<HTMLElement | null>(null)
+const menuId = useId()
 const open = ref(false)
 
 const username = computed(() => authStore.currentAccount?.username ?? '')
@@ -21,10 +22,6 @@ const roleLabel = computed(() => (authStore.isAdmin ? 'Administrator' : 'User'))
 
 function handleToggle(event: ToggleEvent): void {
   open.value = event.newState === 'open'
-}
-
-function toggleMenu(): void {
-  menuRef.value?.togglePopover()
 }
 
 function closeMenu(): void {
@@ -39,8 +36,9 @@ function closeMenu(): void {
       class="user-menu-trigger ui-focusable flex items-center gap-2 rounded-full p-1.5 transition-colors hover:bg-surface-soft"
       aria-haspopup="menu"
       :aria-expanded="open"
+      :aria-controls="menuId"
+      :popovertarget="menuId"
       :aria-label="`Account menu for ${username}`"
-      @click="toggleMenu"
     >
       <span
         class="flex h-8 w-8 items-center justify-center rounded-full bg-accent text-sm font-bold text-accent-contrast"
@@ -51,6 +49,7 @@ function closeMenu(): void {
     </button>
 
     <div
+      :id="menuId"
       ref="menuRef"
       popover="auto"
       class="user-menu-popover w-56 rounded-md border border-stroke bg-surface py-1 text-primary shadow-modal"

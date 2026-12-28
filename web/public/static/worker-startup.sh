@@ -44,7 +44,9 @@ http_client() {
 download_file() {
   local url="$1"
   local output="$2"
-  case "$(http_client)" in
+  local client=""
+  client="$(http_client)" || return 1
+  case "${client}" in
     curl) curl -fL --retry 3 --connect-timeout 15 -o "${output}" "${url}" ;;
     wget) wget -O "${output}" "${url}" ;;
   esac

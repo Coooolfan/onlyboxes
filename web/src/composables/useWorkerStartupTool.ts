@@ -98,7 +98,12 @@ export function useTerminalLeaseClamp(config: TerminalLeaseConfig): void {
     ([min, max, current]) => {
       const normalizedMin = Number.isFinite(min) ? Math.floor(min) : Number.NaN
       const normalizedMax = Number.isFinite(max) ? Math.floor(max) : Number.NaN
-      if (normalizedMin <= 0 || normalizedMax <= 0) {
+      if (
+        !Number.isFinite(normalizedMin) ||
+        !Number.isFinite(normalizedMax) ||
+        normalizedMin <= 0 ||
+        normalizedMax <= 0
+      ) {
         return
       }
 

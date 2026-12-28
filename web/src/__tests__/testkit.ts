@@ -19,7 +19,7 @@ if (typeof HTMLDialogElement !== 'undefined') {
 }
 
 if (typeof HTMLElement !== 'undefined' && !HTMLElement.prototype.showPopover) {
-  const openPopovers = new WeakSet<HTMLElement>()
+  const openPopovers = new Set<HTMLElement>()
   const dispatchToggle = (
     el: HTMLElement,
     oldState: 'open' | 'closed',
@@ -28,6 +28,40 @@ if (typeof HTMLElement !== 'undefined' && !HTMLElement.prototype.showPopover) {
     const event = new Event('toggle')
     Object.assign(event, { oldState, newState })
     el.dispatchEvent(event)
+  }
+  const findTargetPopover = (invoker: HTMLElement): HTMLElement | null => {
+    if (invoker instanceof HTMLButtonElement && invoker.disabled) {
+      return null
+    }
+    const targetId = invoker.getAttribute('popovertarget')
+    if (!targetId) {
+      return null
+    }
+    const root = invoker.getRootNode()
+    if (root instanceof Document || root instanceof ShadowRoot) {
+      return root.getElementById(targetId)
+    }
+    if (root instanceof Element) {
+      return (
+        Array.from(root.querySelectorAll<HTMLElement>('[id]')).find((el) => el.id === targetId) ??
+        null
+      )
+    }
+    return null
+  }
+  const lightDismissPopovers = (target: Node, invokerPopover: HTMLElement | null) => {
+    const targetRoot = target.getRootNode()
+    for (const popover of Array.from(openPopovers)) {
+      if (popover.getRootNode() !== targetRoot) {
+        continue
+      }
+      const attr = popover.getAttribute('popover')
+      const isAuto = attr === '' || attr?.toLowerCase() === 'auto'
+      if (!isAuto || popover === invokerPopover || popover.contains(target)) {
+        continue
+      }
+      popover.hidePopover()
+    }
   }
   HTMLElement.prototype.showPopover = function showPopover() {
     if (openPopovers.has(this)) {
@@ -51,6 +85,65 @@ if (typeof HTMLElement !== 'undefined' && !HTMLElement.prototype.showPopover) {
       this.hidePopover()
     }
     return openPopovers.has(this)
+  }
+
+  const lightDismissed = new WeakSet<Event>()
+  const invokerHandled = new WeakSet<Event>()
+
+  const resolveClickContext = (target: EventTarget | null) => {
+    if (!(target instanceof Node)) {
+      return { targetNode: null, invoker: null, invokerPopover: null }
+    }
+    const element = target instanceof Element ? target : target.parentElement
+    const invoker = element?.closest<HTMLElement>('[popovertarget]') ?? null
+    const invokerPopover = invoker ? findTargetPopover(invoker) : null
+    return { targetNode: target, invoker, invokerPopover }
+  }
+
+  const runLightDismiss = (event: Event, target: EventTarget | null) => {
+    if (lightDismissed.has(event)) {
+      return
+    }
+    lightDismissed.add(event)
+    const { targetNode, invokerPopover } = resolveClickContext(target)
+    if (targetNode) {
+      lightDismissPopovers(targetNode, invokerPopover)
+    }
+  }
+
+  const runInvokerAction = (event: Event, target: EventTarget | null) => {
+    if (invokerHandled.has(event) || event.defaultPrevented) {
+      return
+    }
+    invokerHandled.add(event)
+    const { invoker, invokerPopover } = resolveClickContext(target)
+    if (!invoker || !invokerPopover) {
+      return
+    }
+    const action = (invoker.getAttribute('popovertargetaction') ?? 'toggle').toLowerCase()
+    if (action === 'show') {
+      invokerPopover.showPopover()
+    } else if (action === 'hide') {
+      invokerPopover.hidePopover()
+    } else {
+      invokerPopover.togglePopover()
+    }
+  }
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('click', (event) => runLightDismiss(event, event.target), true)
+    document.addEventListener('click', (event) => runInvokerAction(event, event.target), false)
+  }
+
+  const origDispatchEvent = EventTarget.prototype.dispatchEvent
+  EventTarget.prototype.dispatchEvent = function dispatchEventWithPopover(event: Event): boolean {
+    if (event.type !== 'click' || !(this instanceof Node)) {
+      return origDispatchEvent.call(this, event)
+    }
+    runLightDismiss(event, this)
+    const result = origDispatchEvent.call(this, event)
+    runInvokerAction(event, this)
+    return result
   }
 }
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import AppAlert from '@/components/ui/AppAlert.vue'
 import AppButton from '@/components/ui/AppButton.vue'
@@ -26,6 +26,7 @@ const stage = ref<Stage>('list')
 const name = ref('')
 const formError = ref('')
 const createdAPIKey = ref<APIKeyCreateResponse | null>(null)
+const nameInputRef = ref<InstanceType<typeof AppInput> | null>(null)
 
 const dialogTitle = computed(() => {
   switch (stage.value) {
@@ -50,6 +51,9 @@ function openCreateForm(): void {
   name.value = ''
   formError.value = ''
   clearSensitiveKey()
+  void nextTick(() => {
+    nameInputRef.value?.focus()
+  })
 }
 
 function returnToList(): void {
@@ -167,7 +171,14 @@ onBeforeUnmount(() => {
 
       <form id="create-api-key-form" class="grid gap-4" @submit.prevent="submit">
         <AppField label="Name">
-          <AppInput v-model="name" :maxlength="64" autocomplete="off" required autofocus />
+          <AppInput
+            ref="nameInputRef"
+            v-model="name"
+            :maxlength="64"
+            autocomplete="off"
+            required
+            autofocus
+          />
         </AppField>
 
         <AppAlert v-if="formError" tone="error" with-icon>{{ formError }}</AppAlert>

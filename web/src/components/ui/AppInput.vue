@@ -27,6 +27,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{ 'update:modelValue': [value: string | number] }>()
 
+const inputRef = ref<HTMLInputElement | null>(null)
 const revealed = ref(false)
 
 const resolvedType = computed(() => {
@@ -35,6 +36,23 @@ const resolvedType = computed(() => {
   }
   return props.type
 })
+
+const inputValue = computed(() => {
+  if (
+    props.type === 'number' &&
+    typeof props.modelValue === 'number' &&
+    !Number.isFinite(props.modelValue)
+  ) {
+    return ''
+  }
+  return props.modelValue
+})
+
+function focus(): void {
+  inputRef.value?.focus()
+}
+
+defineExpose({ focus })
 
 function handleInput(event: Event): void {
   const target = event.target as HTMLInputElement
@@ -49,7 +67,8 @@ function handleInput(event: Event): void {
 <template>
   <span class="flex min-w-0 items-center gap-2">
     <input
-      :value="modelValue"
+      ref="inputRef"
+      :value="inputValue"
       :type="resolvedType"
       class="ui-input h-9 min-w-0 flex-1 rounded-md border px-3 text-sm disabled:cursor-not-allowed disabled:opacity-70"
       :style="width ? { flex: '0 0 auto', width } : undefined"

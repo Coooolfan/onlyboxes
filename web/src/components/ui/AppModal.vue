@@ -35,6 +35,8 @@ const widthClass: Record<ModalSize, string> = {
 const dialogRef = ref<HTMLDialogElement | null>(null)
 const titleId = useId()
 const descriptionId = computed(() => (props.description ? `${titleId}-desc` : undefined))
+let backdropPointerDown = false
+let unmounting = false
 
 function requestClose(): void {
   if (props.persistent) {
@@ -43,8 +45,29 @@ function requestClose(): void {
   emit('close')
 }
 
+function handleNativeClose(): void {
+  if (unmounting) {
+    return
+  }
+  if (props.persistent && props.open) {
+    if (dialogRef.value && !dialogRef.value.open) {
+      dialogRef.value.showModal()
+    }
+    return
+  }
+  if (props.open) {
+    emit('close')
+  }
+}
+
+function handlePointerDown(event: PointerEvent): void {
+  backdropPointerDown = event.target === dialogRef.value
+}
+
 function handleBackdropClick(event: MouseEvent): void {
-  if (event.target === dialogRef.value) {
+  const shouldClose = backdropPointerDown && event.target === dialogRef.value
+  backdropPointerDown = false
+  if (shouldClose) {
     requestClose()
   }
 }
@@ -52,6 +75,7 @@ function handleBackdropClick(event: MouseEvent): void {
 watch(
   dialogRef,
   (dialog, prev) => {
+    backdropPointerDown = false
     if (prev?.open) {
       prev.close()
     }
@@ -63,6 +87,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  unmounting = true
   if (dialogRef.value?.open) {
     dialogRef.value.close()
   }
@@ -79,6 +104,8 @@ onBeforeUnmount(() => {
       :aria-labelledby="titleId"
       :aria-describedby="descriptionId"
       @cancel.prevent="requestClose"
+      @close="handleNativeClose"
+      @pointerdown="handlePointerDown"
       @click="handleBackdropClick"
     >
       <div class="flex max-h-[calc(100dvh-3rem)] w-full flex-col">

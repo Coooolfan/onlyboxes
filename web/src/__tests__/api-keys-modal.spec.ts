@@ -75,6 +75,7 @@ describe('API Keys Modal', () => {
       await clickBodyButton('New API Key')
       const nameInput = document.body.querySelector<HTMLInputElement>('.api-keys-modal input')
       expect(nameInput).toBeTruthy()
+      expect(document.activeElement).toBe(nameInput)
       await setInputValue(nameInput!, 'ci-staging')
 
       await clickBodyButton('Create API Key')
