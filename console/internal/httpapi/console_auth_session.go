@@ -10,6 +10,33 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 )
 
+func (a *ConsoleAuth) hashSessionID(rawSessionID string) (string, error) {
+	trimmed := strings.TrimSpace(rawSessionID)
+	if trimmed == "" {
+		return "", nil
+	}
+	if a == nil || a.db == nil || a.db.Hasher == nil {
+		return "", ErrConsoleQueriesRequired
+	}
+	hashed := a.db.Hasher.Hash(trimmed)
+	if hashed == "" {
+		return "", ErrConsoleQueriesRequired
+	}
+	return hashed, nil
+}
+
+func (a *ConsoleAuth) newSessionToken(now time.Time) (string, string, time.Time, error) {
+	sessionID, err := randomHex(32)
+	if err != nil {
+		return "", "", time.Time{}, err
+	}
+	hashedSessionID, err := a.hashSessionID(sessionID)
+	if err != nil {
+		return "", "", time.Time{}, err
+	}
+	return sessionID, hashedSessionID, now.Add(dashboardSessionTTL), nil
+}
+
 func (a *ConsoleAuth) createSession(ctx context.Context, account SessionAccount) (string, time.Time, error) {
 	if a == nil || a.queries == nil {
 		return "", time.Time{}, ErrConsoleQueriesRequired
@@ -21,16 +48,15 @@ func (a *ConsoleAuth) createSession(ctx context.Context, account SessionAccount)
 	if accountID == "" {
 		return "", time.Time{}, errAccountNotFound
 	}
-	sessionID, err := randomHex(32)
+	now := nowFrom(a.nowFn)
+	sessionID, hashedSessionID, expiresAt, err := a.newSessionToken(now)
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	now := nowFrom(a.nowFn)
-	expiresAt := now.Add(dashboardSessionTTL)
 
 	_, _ = a.queries.DeleteExpiredDashboardSessions(ctx, now.UnixMilli())
 	if err := a.queries.InsertDashboardSession(ctx, sqlc.InsertDashboardSessionParams{
-		SessionID:       sessionID,
+		SessionID:       hashedSessionID,
 		AccountID:       accountID,
 		ExpiresAtUnixMs: expiresAt.UnixMilli(),
 		CreatedAtUnixMs: now.UnixMilli(),
@@ -52,14 +78,18 @@ func (a *ConsoleAuth) sessionState(ctx context.Context, sessionID string) (Sessi
 	if trimmedSessionID == "" {
 		return SessionAccount{}, false
 	}
+	hashedSessionID, err := a.hashSessionID(trimmedSessionID)
+	if err != nil || hashedSessionID == "" {
+		return SessionAccount{}, false
+	}
 	now := nowFrom(a.nowFn)
 
-	row, err := a.queries.GetDashboardSessionAccount(ctx, trimmedSessionID)
+	row, err := a.queries.GetDashboardSessionAccount(ctx, hashedSessionID)
 	if err != nil {
 		return SessionAccount{}, false
 	}
 	if !time.UnixMilli(row.ExpiresAtUnixMs).After(now) {
-		_ = a.queries.DeleteDashboardSessionByID(ctx, trimmedSessionID)
+		_ = a.queries.DeleteDashboardSessionByID(ctx, hashedSessionID)
 		return SessionAccount{}, false
 	}
 	return normalizeSessionAccount(SessionAccount{
@@ -69,32 +99,53 @@ func (a *ConsoleAuth) sessionState(ctx context.Context, sessionID string) (Sessi
 	})
 }
 
-func (a *ConsoleAuth) deleteSession(ctx context.Context, sessionID string) {
+func (a *ConsoleAuth) deleteSession(ctx context.Context, sessionID string) error {
 	if a == nil || a.queries == nil {
-		return
+		return ErrConsoleQueriesRequired
 	}
 	trimmedSessionID := strings.TrimSpace(sessionID)
 	if trimmedSessionID == "" {
-		return
+		return nil
+	}
+	hashedSessionID, err := a.hashSessionID(trimmedSessionID)
+	if err != nil {
+		return err
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_ = a.queries.DeleteDashboardSessionByID(ctx, trimmedSessionID)
+	return a.queries.DeleteDashboardSessionByID(ctx, hashedSessionID)
 }
 
-func (a *ConsoleAuth) deleteSessionsByAccountID(ctx context.Context, accountID string) {
+func (a *ConsoleAuth) deleteSessionsByAccountID(ctx context.Context, accountID string) error {
 	if a == nil || a.queries == nil {
-		return
+		return ErrConsoleQueriesRequired
 	}
 	normalizedAccountID := strings.TrimSpace(accountID)
 	if normalizedAccountID == "" {
-		return
+		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_ = a.queries.DeleteDashboardSessionsByAccountID(ctx, normalizedAccountID)
+	return a.queries.DeleteDashboardSessionsByAccountID(ctx, normalizedAccountID)
+}
+
+func (a *ConsoleAuth) PruneExpiredDashboardSessions(ctx context.Context, now time.Time) (int, error) {
+	if a == nil || a.queries == nil {
+		return 0, ErrConsoleQueriesRequired
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if now.IsZero() {
+		now = nowFrom(a.nowFn)
+	}
+	removed, err := a.queries.DeleteExpiredDashboardSessions(ctx, now.UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	return int(removed), nil
 }
 
 func (a *ConsoleAuth) setSessionCookie(c *gin.Context, sessionID string, expiresAt time.Time) {

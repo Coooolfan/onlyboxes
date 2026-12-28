@@ -132,13 +132,11 @@ func (s *Store) listFilteredViews(
 		if status != StatusAll && status != workerStatus {
 			continue
 		}
-		if normalizedOwnerID != "" {
-			if worker.OwnerID != normalizedOwnerID {
-				continue
-			}
-			if normalizedWorkerType != "" && worker.WorkerType != normalizedWorkerType {
-				continue
-			}
+		if normalizedOwnerID != "" && worker.OwnerID != normalizedOwnerID {
+			continue
+		}
+		if normalizedWorkerType != "" && worker.WorkerType != normalizedWorkerType {
+			continue
 		}
 		filtered = append(filtered, WorkerView{Worker: worker, Status: workerStatus})
 	}
@@ -199,16 +197,19 @@ func (s *Store) GetByNodeID(nodeID string, now time.Time, offlineTTL time.Durati
 	}, true
 }
 
-func (s *Store) WorkerTypeByNodeID(nodeID string) string {
+func (s *Store) WorkerTypeByNodeID(nodeID string) (string, error) {
 	trimmedNodeID := strings.TrimSpace(nodeID)
 	if trimmedNodeID == "" || s == nil || s.queries == nil {
-		return ""
+		return "", nil
 	}
 	node, err := s.queries.GetWorkerNodeByID(context.Background(), trimmedNodeID)
 	if err != nil {
-		return ""
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", err
 	}
-	return node.WorkerType
+	return node.WorkerType, nil
 }
 
 func (s *Store) Stats(

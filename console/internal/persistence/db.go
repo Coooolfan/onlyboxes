@@ -114,11 +114,30 @@ func buildSQLiteDSN(path string, busyTimeoutMS int) string {
 	params.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busyTimeoutMS))
 	params.Add("_pragma", "journal_mode(WAL)")
 	params.Add("_pragma", "synchronous(NORMAL)")
-	sep := "?"
-	if strings.Contains(path, "?") {
-		sep = "&"
+	encodedParams := params.Encode()
+
+	if path == ":memory:" {
+		return path + "?" + encodedParams
 	}
-	return path + sep + params.Encode()
+	if strings.HasPrefix(path, "file:") {
+		base, frag, hasFrag := strings.Cut(path, "#")
+		sep := "?"
+		if strings.Contains(base, "?") {
+			sep = "&"
+		}
+		dsn := base + sep + encodedParams
+		if hasFrag {
+			dsn += "#" + frag
+		}
+		return dsn
+	}
+
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(path),
+		RawQuery: encodedParams,
+	}
+	return u.String()
 }
 
 func verifyForeignKeys(ctx context.Context, db *sql.DB) error {

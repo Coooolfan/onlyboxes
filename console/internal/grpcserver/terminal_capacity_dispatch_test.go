@@ -698,9 +698,12 @@ func TestPickSessionForDispatchStopsWhenRouteReturnsToAttemptedNode(t *testing.T
 	svc.nowFn = func() time.Time { return now }
 	addTerminalCapacityTestWorker(t, svc, "node-a", now, terminalCapacity(1, 1))
 	addTerminalCapacityTestWorker(t, svc, "node-b", now, terminalCapacity(2, 0))
-	_, reservationID := svc.reserveTerminalSessionRoute("session-race", "node-a", now)
+	_, reservationID, err := svc.reserveTerminalSessionRoute("session-race", "node-a", now)
+	if err != nil {
+		t.Fatalf("reserveTerminalSessionRoute: %v", err)
+	}
 
-	_, _, err := svc.pickSessionForDispatch(taskCapabilityTerminalExec, "owner-a", "session-race", sessionPickOptions{
+	_, _, err = svc.pickSessionForDispatch(taskCapabilityTerminalExec, "owner-a", "session-race", sessionPickOptions{
 		terminalSessionIntent: terminalSessionIntentKnownNew,
 		excludedNodeIDs:       map[string]struct{}{"node-a": {}},
 	})

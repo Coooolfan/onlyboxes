@@ -158,7 +158,7 @@ func (s *RegistryService) OnlineNodeIDs(now time.Time) map[string]struct{} {
 
 	online := make(map[string]struct{}, len(s.sessions))
 	for nodeID, session := range s.sessions {
-		if session == nil {
+		if session == nil || !session.isActivated() {
 			continue
 		}
 		select {

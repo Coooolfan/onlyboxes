@@ -1360,10 +1360,13 @@ func TestTerminalSessionRouteReservationWaitsForAllProvisionalUses(t *testing.T)
 	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	now := time.Unix(1_700_000_375, 0)
 
-	_, reservationID := svc.reserveTerminalSessionRoute("session-shared", "node-1", now)
-	nodeID, joinedReservationID, ok := svc.claimTerminalSessionRoute("session-shared", now.Add(time.Second))
-	if !ok || nodeID != "node-1" || reservationID == 0 || joinedReservationID != reservationID {
-		t.Fatalf("failed to join provisional route: node=%q reservation=%d joined=%d ok=%t", nodeID, reservationID, joinedReservationID, ok)
+	_, reservationID, err := svc.reserveTerminalSessionRoute("session-shared", "node-1", now)
+	if err != nil {
+		t.Fatalf("reserveTerminalSessionRoute: %v", err)
+	}
+	nodeID, joinedReservationID, ok, err := svc.claimTerminalSessionRoute("session-shared", now.Add(time.Second))
+	if err != nil || !ok || nodeID != "node-1" || reservationID == 0 || joinedReservationID != reservationID {
+		t.Fatalf("failed to join provisional route: node=%q reservation=%d joined=%d ok=%t err=%v", nodeID, reservationID, joinedReservationID, ok, err)
 	}
 
 	if got := svc.clearTerminalSessionRouteReservation("session-shared", "node-1", reservationID); got != routeReservationStillInUse {
@@ -1386,9 +1389,9 @@ func TestTerminalSessionRouteReservationRollbackDoesNotClearConfirmedRoute(t *te
 	now := time.Unix(1_700_000_400, 0)
 	scopedID := scopeTerminalSessionID("owner-a", "session-confirmed")
 
-	nodeID, reservationID := svc.reserveTerminalSessionRoute(scopedID, "node-1", now)
-	if nodeID != "node-1" || reservationID == 0 {
-		t.Fatalf("expected a provisional route, got node=%q reservation=%d", nodeID, reservationID)
+	nodeID, reservationID, err := svc.reserveTerminalSessionRoute(scopedID, "node-1", now)
+	if err != nil || nodeID != "node-1" || reservationID == 0 {
+		t.Fatalf("expected a provisional route, got node=%q reservation=%d err=%v", nodeID, reservationID, err)
 	}
 
 	// A concurrent request can complete first and confirm the shared route.
@@ -1406,9 +1409,15 @@ func TestTerminalSessionRouteReservationRejectsStaleABAToken(t *testing.T) {
 	svc := NewRegistryService(registrytest.NewStore(t), 5, 15)
 	now := time.Unix(1_700_000_450, 0)
 
-	_, firstReservationID := svc.reserveTerminalSessionRoute("session-aba", "node-1", now)
+	_, firstReservationID, err := svc.reserveTerminalSessionRoute("session-aba", "node-1", now)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
 	svc.clearTerminalSessionRoute("session-aba", "node-1")
-	_, secondReservationID := svc.reserveTerminalSessionRoute("session-aba", "node-1", now.Add(time.Second))
+	_, secondReservationID, err := svc.reserveTerminalSessionRoute("session-aba", "node-1", now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("second reserve: %v", err)
+	}
 	if firstReservationID == 0 || secondReservationID == 0 || firstReservationID == secondReservationID {
 		t.Fatalf("expected distinct route reservation IDs, first=%d second=%d", firstReservationID, secondReservationID)
 	}
@@ -1432,9 +1441,15 @@ func TestTerminalSessionRouteConfirmationRejectsStaleABAToken(t *testing.T) {
 	now := time.Unix(1_700_000_475, 0)
 	scopedID := "obx:owner-a:session-confirm-aba"
 
-	_, firstReservationID := svc.reserveTerminalSessionRoute(scopedID, "node-1", now)
+	_, firstReservationID, err := svc.reserveTerminalSessionRoute(scopedID, "node-1", now)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
 	svc.clearTerminalSessionRoute(scopedID, "node-1")
-	_, secondReservationID := svc.reserveTerminalSessionRoute(scopedID, "node-1", now.Add(time.Second))
+	_, secondReservationID, err := svc.reserveTerminalSessionRoute(scopedID, "node-1", now.Add(time.Second))
+	if err != nil {
+		t.Fatalf("second reserve: %v", err)
+	}
 	if firstReservationID == 0 || secondReservationID == 0 || firstReservationID == secondReservationID {
 		t.Fatalf("expected distinct route reservation IDs, first=%d second=%d", firstReservationID, secondReservationID)
 	}

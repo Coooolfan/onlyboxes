@@ -589,6 +589,86 @@ func TestStoreUpsertIfCredentialExistsPreventsResurrection(t *testing.T) {
 	}
 }
 
+func TestStoreListFiltersWorkerTypeWithoutOwnerID(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Unix(1_700_007_000, 0)
+	ctx := context.Background()
+
+	for _, accID := range []string{"owner-1", "owner-2"} {
+		if err := store.Persistence().Queries.InsertAccount(ctx, sqlc.InsertAccountParams{
+			AccountID:       accID,
+			Username:        accID,
+			UsernameKey:     accID,
+			PasswordHash:    "hash",
+			HashAlgo:        "bcrypt",
+			IsAdmin:         0,
+			CreatedAtUnixMs: now.UnixMilli(),
+			UpdatedAtUnixMs: now.UnixMilli(),
+		}); err != nil {
+			t.Fatalf("seed account %s: %v", accID, err)
+		}
+	}
+
+	for _, w := range []ProvisionedWorker{
+		{NodeID: "node-sys-1", OwnerID: "owner-1", WorkerType: WorkerTypeSys},
+		{NodeID: "node-sys-2", OwnerID: "owner-2", WorkerType: WorkerTypeSys},
+		{NodeID: "node-normal-1", OwnerID: "owner-1", WorkerType: WorkerTypeNormal},
+	} {
+		if inserted, err := store.SeedProvisionedWorker(w, now, 15*time.Second); err != nil || !inserted {
+			t.Fatalf("seed worker %s: inserted=%v err=%v", w.NodeID, inserted, err)
+		}
+	}
+
+	sysItems, sysTotal := store.List(StatusAll, 1, 20, now, 15*time.Second, "", WorkerTypeSys)
+	if sysTotal != 2 || len(sysItems) != 2 {
+		t.Fatalf("expected 2 worker-sys entries without owner filter, got total=%d items=%#v", sysTotal, sysItems)
+	}
+	for _, item := range sysItems {
+		if item.WorkerType != WorkerTypeSys {
+			t.Fatalf("expected only worker-sys, got %#v", item)
+		}
+	}
+
+	normalItems, normalTotal := store.List(StatusAll, 1, 20, now, 15*time.Second, "", WorkerTypeNormal)
+	if normalTotal != 1 || len(normalItems) != 1 || normalItems[0].NodeID != "node-normal-1" {
+		t.Fatalf("expected 1 normal worker without owner filter, got total=%d items=%#v", normalTotal, normalItems)
+	}
+
+	sysStats := store.Stats(now, 15*time.Second, time.Minute, "", WorkerTypeSys)
+	if sysStats.Total != 2 {
+		t.Fatalf("expected Stats(ownerID='', workerType='worker-sys').Total=2, got %#v", sysStats)
+	}
+}
+
+func TestStoreWorkerTypeByNodeIDPropagatesDBError(t *testing.T) {
+	store := newTestStore(t)
+	now := time.Unix(1_700_008_000, 0)
+
+	if inserted, err := store.SeedProvisionedWorker(ProvisionedWorker{
+		NodeID:     "node-sys-1",
+		WorkerType: WorkerTypeSys,
+	}, now, 15*time.Second); err != nil || !inserted {
+		t.Fatalf("seed worker: inserted=%v err=%v", inserted, err)
+	}
+
+	wt, err := store.WorkerTypeByNodeID("node-sys-1")
+	if err != nil || wt != WorkerTypeSys {
+		t.Fatalf("expected worker-sys, got %q err=%v", wt, err)
+	}
+	wt, err = store.WorkerTypeByNodeID("missing-node")
+	if err != nil || wt != "" {
+		t.Fatalf("expected empty worker type without error for missing node, got %q err=%v", wt, err)
+	}
+
+	if err := store.Persistence().Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+	wt, err = store.WorkerTypeByNodeID("node-sys-1")
+	if err == nil {
+		t.Fatalf("expected DB error after closing database, got workerType=%q err=nil", wt)
+	}
+}
+
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 

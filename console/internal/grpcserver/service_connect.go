@@ -71,6 +71,7 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 	}
 
 	session := newActiveSessionAt(hello.GetNodeId(), sessionID, hello, now)
+	session.setActivated(false)
 	if err := s.configureSessionProxy(session, hello, workerSecret); err != nil {
 		return status.Errorf(codes.InvalidArgument, "invalid proxy endpoint: %v", err)
 	}
@@ -94,6 +95,7 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 		}
 		return status.Error(codes.Internal, "failed to persist worker registration")
 	}
+	session.setActivated(true)
 
 	if s.workerConnectionPolicy != registry.WorkerConnectionConflictPolicyReject {
 		replaced := s.swapSession(session)
@@ -200,7 +202,10 @@ func (s *RegistryService) resolveHelloByWorkerType(hello *registryv1.ConnectHell
 		return hello, nil
 	}
 
-	workerType := s.store.WorkerTypeByNodeID(hello.GetNodeId())
+	workerType, err := s.store.WorkerTypeByNodeID(hello.GetNodeId())
+	if err != nil {
+		return nil, status.Error(codes.Internal, "failed to resolve worker type")
+	}
 	if workerType != registry.WorkerTypeSys {
 		return hello, nil
 	}
@@ -366,6 +371,9 @@ func (s *RegistryService) claimSessionIfAvailable(session *activeSession) bool {
 		select {
 		case <-current.done:
 		default:
+			if s.offlineTTLSec <= 0 {
+				return false
+			}
 			lastHeartbeat := time.UnixMilli(current.lastHeartbeatUnixMs.Load())
 			if s.nowFn().Sub(lastHeartbeat) <= time.Duration(s.offlineTTLSec)*time.Second {
 				return false

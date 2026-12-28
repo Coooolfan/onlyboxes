@@ -138,7 +138,7 @@ func nowFrom(fn func() time.Time) time.Time {
 }
 
 func NewConsoleAuth(db *persistence.DB, registrationEnabled bool) (*ConsoleAuth, error) {
-	if db == nil || db.Queries == nil {
+	if db == nil || db.Queries == nil || db.Hasher == nil {
 		return nil, ErrConsoleQueriesRequired
 	}
 	return &ConsoleAuth{

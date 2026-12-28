@@ -39,38 +39,34 @@ func (s *RegistryService) CreateProvisionedWorkerForOwner(
 		return "", "", errors.New("credential hasher is required")
 	}
 
-	nowMS := now.UnixMilli()
 	for attempt := 0; attempt < maxProvisioningCreateAttempts; attempt++ {
 		workerID, err := uuidv4.New()
 		if err != nil {
 			return "", "", fmt.Errorf("generate worker_id: %w", err)
 		}
 		rawSecret := make([]byte, 32)
-		_, _ = rand.Read(rawSecret)
+		if _, err := rand.Read(rawSecret); err != nil {
+			return "", "", fmt.Errorf("generate worker_secret: %w", err)
+		}
 		workerSecret := hex.EncodeToString(rawSecret)
+		credentialHash := db.Hasher.Hash(workerSecret)
 
-		inserted, err := s.store.SeedProvisionedWorker(registry.ProvisionedWorker{
-			NodeID:     workerID,
-			OwnerID:    normalizedOwnerID,
-			WorkerType: normalizedWorkerType,
-		}, now, offlineTTL)
+		inserted, err := s.store.SeedProvisionedWorkerWithCredential(
+			context.Background(),
+			registry.ProvisionedWorker{
+				NodeID:     workerID,
+				OwnerID:    normalizedOwnerID,
+				WorkerType: normalizedWorkerType,
+			},
+			credentialHash,
+			persistence.HashAlgorithmHMACSHA256,
+			now,
+			offlineTTL,
+		)
 		if err != nil {
 			return "", "", fmt.Errorf("seed provisioned worker: %w", err)
 		}
 		if !inserted {
-			continue
-		}
-
-		credentialHash := db.Hasher.Hash(workerSecret)
-		credInserted, err := db.Queries.InsertWorkerCredentialIfAbsent(context.Background(), sqlc.InsertWorkerCredentialIfAbsentParams{
-			NodeID:          workerID,
-			SecretHash:      credentialHash,
-			HashAlgo:        persistence.HashAlgorithmHMACSHA256,
-			CreatedAtUnixMs: nowMS,
-			UpdatedAtUnixMs: nowMS,
-		})
-		if err != nil || credInserted != 1 {
-			s.store.Delete(workerID)
 			continue
 		}
 
@@ -84,17 +80,33 @@ func (s *RegistryService) DeleteProvisionedWorker(nodeID string) (bool, error) {
 	if trimmedNodeID == "" {
 		return false, nil
 	}
-	if _, err := s.deleteTerminalSessionRoutesByNode(trimmedNodeID); err != nil {
+	db := s.persistenceDB()
+	if db == nil {
+		return false, errors.New("registry store is unavailable")
+	}
+
+	ctx := context.Background()
+	deleted := false
+	if err := db.WithTx(ctx, func(q *sqlc.Queries) error {
+		if _, err := q.DeleteTerminalSessionRoutesByNode(ctx, trimmedNodeID); err != nil {
+			return fmt.Errorf("delete terminal session routes for worker: %w", err)
+		}
+		credRows, err := q.DeleteWorkerCredentialByNode(ctx, trimmedNodeID)
+		if err != nil {
+			return fmt.Errorf("delete worker credential: %w", err)
+		}
+		nodeRows, err := q.DeleteWorkerNodeByID(ctx, trimmedNodeID)
+		if err != nil {
+			return fmt.Errorf("delete worker node: %w", err)
+		}
+		deleted = credRows > 0 || nodeRows > 0
+		return nil
+	}); err != nil {
 		return false, err
 	}
 
-	deletedCredentialInDB := false
-	if db := s.persistenceDB(); db != nil {
-		rows, err := db.Queries.DeleteWorkerCredentialByNode(context.Background(), trimmedNodeID)
-		deletedCredentialInDB = err == nil && rows == 1
-	}
-	deletedNode := s.store.Delete(trimmedNodeID)
-	if !deletedCredentialInDB && !deletedNode {
+	s.clearTerminalRouteReservationsByNode(trimmedNodeID)
+	if !deleted {
 		return false, nil
 	}
 

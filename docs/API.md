@@ -760,14 +760,14 @@ Use the same Bearer Token as the terminal execution API. Console derives the vol
 
 | Endpoint | Behavior |
 | --- | --- |
-| `POST /api/v1/volumes` | Submit `{"volume_id":"project"}`. Returns `202` during creation and `200` when ready. Repeating the request returns the existing volume while it is creating or ready. During deletion it returns `409 volume_not_ready`. The `Location` header points to the details endpoint. |
+| `POST /api/v1/volumes` | Submit `{"volume_id":"project"}`. Returns `202` during creation and `200` when ready. Repeating the request returns the existing volume while it is creating or ready. While the volume is `deleting` or `recovery_required`, it returns `409 volume_not_ready`. The `Location` header points to the details endpoint. |
 | `GET /api/v1/volumes` | Lists volumes by name with `items`, `total`, `page`, and `page_size`. The first page is `1`, with `20` items by default and a maximum of `100`. |
 | `GET /api/v1/volumes/{volume_id}` | Returns volume details, or `404` when the volume does not exist in the account. |
 | `DELETE /api/v1/volumes/{volume_id}` | Deletes an idle volume and its data. Returns `202` with the details URL in `Location`. The details endpoint returns `404` after cleanup. |
 
-`volume_id` is case-sensitive and 1 to 256 characters long. It starts with an ASCII letter or digit and can also contain `.`, `_`, `:`, and `-`. Console sets capacity through `CONSOLE_VOLUME_SIZE`. Details include `volume_id`, `status`, `created_at`, and `updated_at`. The status is `creating`, `ready`, or `deleting`. The response includes `size_bytes` once ready. Console reports the last background failure in `error_code`. If the assigned Worker has been removed and the operation outcome is unknown, Console pauses retries and reports `volume_manual_recovery_required`.
+`volume_id` is case-sensitive and 1 to 256 characters long. It starts with an ASCII letter or digit and can also contain `.`, `_`, `:`, and `-`. Console sets capacity through `CONSOLE_VOLUME_SIZE`. Details include `volume_id`, `status`, `created_at`, and `updated_at`. The status is `creating`, `ready`, `deleting`, or `recovery_required`. The response includes `size_bytes` once ready. Console reports the last background failure in `error_code`. If the assigned Worker has been removed and the operation outcome is unknown, Console marks the volume `recovery_required`, pauses retries, and reports `error_code: "volume_manual_recovery_required"`.
 
-Deletion returns `409 volume_in_use` for an occupied volume, `409 volume_not_ready` during creation, or `503 volume_unavailable` when Console cannot confirm release. New mounts are blocked while the volume is `deleting`. On versioned buckets, the bucket's retention policy controls historical object versions.
+Deletion returns `409 volume_in_use` for an occupied volume, `409 volume_not_ready` while the volume is `creating` or `recovery_required`, or `503 volume_unavailable` when Console cannot confirm release. New mounts require the volume to be `ready` and are blocked while it is `deleting` or `recovery_required`. On versioned buckets, the bucket's retention policy controls historical object versions.
 
 ---
 

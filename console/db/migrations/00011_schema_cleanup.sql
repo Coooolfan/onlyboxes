@@ -150,8 +150,6 @@ DELETE FROM worker_credentials
 WHERE node_id NOT IN (SELECT node_id FROM worker_nodes);
 
 DROP INDEX IF EXISTS idx_worker_caps_lookup;
-CREATE INDEX idx_worker_caps_lookup
-    ON worker_capabilities(LOWER(capability_name), node_id);
 
 CREATE TABLE terminal_session_routes_new (
     owner_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,

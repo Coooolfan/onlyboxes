@@ -123,10 +123,14 @@ func (a *ConsoleAuth) ChangePassword(c *gin.Context) {
 		return
 	}
 
-	accountRecord, err := a.queries.GetAccountByID(c.Request.Context(), strings.TrimSpace(sessionAccount.AccountID))
+	accountID := strings.TrimSpace(sessionAccount.AccountID)
+	accountRecord, err := a.queries.GetAccountByID(c.Request.Context(), accountID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			a.deleteSessionsByAccountID(c.Request.Context(), sessionAccount.AccountID)
+			if delErr := a.deleteSessionsByAccountID(c.Request.Context(), accountID); delErr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update password"})
+				return
+			}
 			a.clearSessionCookie(c)
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 			return
@@ -145,33 +149,53 @@ func (a *ConsoleAuth) ChangePassword(c *gin.Context) {
 		return
 	}
 
-	updatedRows, err := a.queries.UpdateAccountPasswordByID(c.Request.Context(), sqlc.UpdateAccountPasswordByIDParams{
-		PasswordHash:    newPasswordHash,
-		HashAlgo:        dashboardPasswordHashAlgo,
-		UpdatedAtUnixMs: nowFrom(a.nowFn).UnixMilli(),
-		AccountID:       strings.TrimSpace(sessionAccount.AccountID),
-	})
-	if err != nil {
+	if a.db == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update password"})
 		return
 	}
-	if updatedRows == 0 {
-		a.deleteSessionsByAccountID(c.Request.Context(), sessionAccount.AccountID)
-		a.clearSessionCookie(c)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+
+	now := nowFrom(a.nowFn)
+	sessionID, hashedSessionID, expiresAt, err := a.newSessionToken(now)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to refresh session"})
 		return
 	}
 
-	renewedAccount := SessionAccount{
-		AccountID: strings.TrimSpace(accountRecord.AccountID),
-		Username:  strings.TrimSpace(accountRecord.Username),
-		IsAdmin:   accountRecord.IsAdmin == 1,
-	}
-	a.deleteSessionsByAccountID(c.Request.Context(), renewedAccount.AccountID)
-
-	sessionID, expiresAt, err := a.createSession(c.Request.Context(), renewedAccount)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to refresh session"})
+	renewedAccountID := strings.TrimSpace(accountRecord.AccountID)
+	txErr := a.db.WithTx(c.Request.Context(), func(q *sqlc.Queries) error {
+		updatedRows, err := q.UpdateAccountPasswordByID(c.Request.Context(), sqlc.UpdateAccountPasswordByIDParams{
+			PasswordHash:    newPasswordHash,
+			HashAlgo:        dashboardPasswordHashAlgo,
+			UpdatedAtUnixMs: now.UnixMilli(),
+			AccountID:       accountID,
+		})
+		if err != nil {
+			return err
+		}
+		if updatedRows == 0 {
+			return errAccountNotFound
+		}
+		if err := q.DeleteDashboardSessionsByAccountID(c.Request.Context(), renewedAccountID); err != nil {
+			return err
+		}
+		return q.InsertDashboardSession(c.Request.Context(), sqlc.InsertDashboardSessionParams{
+			SessionID:       hashedSessionID,
+			AccountID:       renewedAccountID,
+			ExpiresAtUnixMs: expiresAt.UnixMilli(),
+			CreatedAtUnixMs: now.UnixMilli(),
+		})
+	})
+	if txErr != nil {
+		if errors.Is(txErr, errAccountNotFound) {
+			if delErr := a.deleteSessionsByAccountID(c.Request.Context(), accountID); delErr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update password"})
+				return
+			}
+			a.clearSessionCookie(c)
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update password"})
 		return
 	}
 
@@ -271,7 +295,10 @@ func (a *ConsoleAuth) DeleteAccount(c *gin.Context) {
 
 func (a *ConsoleAuth) Logout(c *gin.Context) {
 	if sessionID, err := c.Cookie(dashboardSessionCookieName); err == nil {
-		a.deleteSession(c.Request.Context(), sessionID)
+		if err := a.deleteSession(c.Request.Context(), sessionID); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete session"})
+			return
+		}
 	}
 
 	a.clearSessionCookie(c)

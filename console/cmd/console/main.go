@@ -181,6 +181,11 @@ func main() {
 	go runPruner(runCtx, time.Minute, "expired terminal session routes", func(now time.Time) (int, error) {
 		return registryService.PruneExpiredTerminalSessionRoutes(now), nil
 	})
+	go runPruner(runCtx, time.Minute, "expired dashboard sessions", func(now time.Time) (int, error) {
+		pruneCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
+		defer cancel()
+		return consoleAuth.PruneExpiredDashboardSessions(pruneCtx, now)
+	})
 	if proxyRouteHandler != nil {
 		go runPruner(runCtx, time.Minute, "expired proxy routes", func(now time.Time) (int, error) {
 			pruneCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)

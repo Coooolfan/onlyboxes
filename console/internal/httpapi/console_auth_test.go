@@ -877,3 +877,197 @@ func seedProxyRouteForAccount(
 		t.Fatalf("proxy route %q was not inserted", routeKey)
 	}
 }
+
+func TestDashboardSessionStoredHashedNotPlaintext(t *testing.T) {
+	ctx := context.Background()
+	bundle := newTestAuthBundle(t, false)
+	seedTestAccount(t, bundle.DB.Queries, "acc-hash-test", "hash-user", "hash-pass", false)
+
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
+	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
+
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"hash-user","password":"hash-pass"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	router.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login failed: status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+
+	var sessionCookie *http.Cookie
+	for _, cookie := range loginRec.Result().Cookies() {
+		if cookie.Name == dashboardSessionCookieName {
+			sessionCookie = cookie
+			break
+		}
+	}
+	if sessionCookie == nil || strings.TrimSpace(sessionCookie.Value) == "" {
+		t.Fatal("expected non-empty session cookie on login")
+	}
+
+	// Raw cookie value must NOT be stored plaintext in dashboard_sessions.
+	var rawCount int
+	if err := bundle.DB.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM dashboard_sessions WHERE session_id = ?`, sessionCookie.Value).Scan(&rawCount); err != nil {
+		t.Fatalf("query raw session_id: %v", err)
+	}
+	if rawCount != 0 {
+		t.Fatal("raw session cookie value must not be stored plaintext in dashboard_sessions")
+	}
+
+	// Hashed value MUST be stored and usable for authenticated requests.
+	expectedHash := bundle.DB.Hasher.Hash(sessionCookie.Value)
+	var hashedCount int
+	if err := bundle.DB.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM dashboard_sessions WHERE session_id = ?`, expectedHash).Scan(&hashedCount); err != nil {
+		t.Fatalf("query hashed session_id: %v", err)
+	}
+	if hashedCount != 1 {
+		t.Fatalf("expected 1 hashed session row, got %d", hashedCount)
+	}
+
+	sessionReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/session", nil)
+	sessionReq.AddCookie(sessionCookie)
+	sessionRec := httptest.NewRecorder()
+	router.ServeHTTP(sessionRec, sessionReq)
+	if sessionRec.Code != http.StatusOK {
+		t.Fatalf("authenticated session check failed: status=%d body=%s", sessionRec.Code, sessionRec.Body.String())
+	}
+}
+
+func TestPruneExpiredDashboardSessionsDeletesOnlyExpired(t *testing.T) {
+	ctx := context.Background()
+	bundle := newTestAuthBundle(t, false)
+	seedTestAccount(t, bundle.DB.Queries, "acc-prune-test", "prune-user", "prune-pass", false)
+
+	base := time.Unix(1_700_960_000, 0)
+	if err := bundle.DB.Queries.InsertDashboardSession(ctx, sqlc.InsertDashboardSessionParams{
+		SessionID:       bundle.DB.Hasher.Hash("expired-token"),
+		AccountID:       "acc-prune-test",
+		ExpiresAtUnixMs: base.Add(-time.Minute).UnixMilli(),
+		CreatedAtUnixMs: base.Add(-2 * time.Hour).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("insert expired session: %v", err)
+	}
+	if err := bundle.DB.Queries.InsertDashboardSession(ctx, sqlc.InsertDashboardSessionParams{
+		SessionID:       bundle.DB.Hasher.Hash("active-token"),
+		AccountID:       "acc-prune-test",
+		ExpiresAtUnixMs: base.Add(time.Hour).UnixMilli(),
+		CreatedAtUnixMs: base.UnixMilli(),
+	}); err != nil {
+		t.Fatalf("insert active session: %v", err)
+	}
+
+	removed, err := bundle.ConsoleAuth.PruneExpiredDashboardSessions(ctx, base)
+	if err != nil {
+		t.Fatalf("PruneExpiredDashboardSessions: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("expected 1 expired session pruned, got %d", removed)
+	}
+
+	var remaining int
+	if err := bundle.DB.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM dashboard_sessions`).Scan(&remaining); err != nil {
+		t.Fatalf("count remaining dashboard_sessions: %v", err)
+	}
+	if remaining != 1 {
+		t.Fatalf("expected 1 active session remaining, got %d", remaining)
+	}
+}
+
+func TestLogoutReturns500OnSessionDeleteDBError(t *testing.T) {
+	ctx := context.Background()
+	bundle := newTestAuthBundle(t, false)
+	seedTestAccount(t, bundle.DB.Queries, "acc-logout-err", "logout-user", "logout-pass", false)
+
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
+	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
+
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"logout-user","password":"logout-pass"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	router.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login failed: %d", loginRec.Code)
+	}
+	sessionCookie := loginRec.Result().Cookies()[0]
+
+	if _, err := bundle.DB.SQL.ExecContext(ctx, `
+		CREATE TRIGGER fail_delete_dashboard_session
+		BEFORE DELETE ON dashboard_sessions
+		BEGIN SELECT RAISE(FAIL, 'delete failed'); END
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	logoutReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	logoutReq.AddCookie(sessionCookie)
+	logoutRec := httptest.NewRecorder()
+	router.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when logout session deletion fails, got %d body=%s", logoutRec.Code, logoutRec.Body.String())
+	}
+	if len(logoutRec.Result().Cookies()) != 0 {
+		t.Fatalf("logout must not clear cookie when session deletion fails: %#v", logoutRec.Result().Cookies())
+	}
+}
+
+func TestChangePasswordRollsBackOnSessionRefreshDBError(t *testing.T) {
+	ctx := context.Background()
+	bundle := newTestAuthBundle(t, false)
+	seedTestAccount(t, bundle.DB.Queries, "acc-pw-tx", "pw-user", "old-pass", false)
+
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
+	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
+
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"pw-user","password":"old-pass"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	router.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login failed: %d", loginRec.Code)
+	}
+	oldCookie := loginRec.Result().Cookies()[0]
+
+	beforeAccount, err := bundle.DB.Queries.GetAccountByID(ctx, "acc-pw-tx")
+	if err != nil {
+		t.Fatalf("get account before change: %v", err)
+	}
+
+	// Inject failure when inserting the replacement session inside the transaction.
+	if _, err := bundle.DB.SQL.ExecContext(ctx, `
+		CREATE TRIGGER fail_insert_dashboard_session
+		BEFORE INSERT ON dashboard_sessions
+		BEGIN SELECT RAISE(FAIL, 'insert session failed'); END
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	changeReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/password", strings.NewReader(`{"current_password":"old-pass","new_password":"new-pass"}`))
+	changeReq.Header.Set("Content-Type", "application/json")
+	changeReq.AddCookie(oldCookie)
+	changeRec := httptest.NewRecorder()
+	router.ServeHTTP(changeRec, changeReq)
+	if changeRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when session refresh fails inside ChangePassword tx, got %d body=%s", changeRec.Code, changeRec.Body.String())
+	}
+	if len(changeRec.Result().Cookies()) != 0 {
+		t.Fatalf("ChangePassword must not set cookie when transaction rolls back: %#v", changeRec.Result().Cookies())
+	}
+
+	// Password hash must remain rolled back to old password.
+	afterAccount, err := bundle.DB.Queries.GetAccountByID(ctx, "acc-pw-tx")
+	if err != nil {
+		t.Fatalf("get account after rollback: %v", err)
+	}
+	if afterAccount.PasswordHash != beforeAccount.PasswordHash {
+		t.Fatal("password hash must be rolled back when session refresh fails")
+	}
+
+	// Old session must still be active because DeleteDashboardSessionsByAccountID rolled back too.
+	sessionReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/session", nil)
+	sessionReq.AddCookie(oldCookie)
+	sessionRec := httptest.NewRecorder()
+	router.ServeHTTP(sessionRec, sessionReq)
+	if sessionRec.Code != http.StatusOK {
+		t.Fatalf("old session must remain valid after ChangePassword tx rollback, got %d body=%s", sessionRec.Code, sessionRec.Body.String())
+	}
+}

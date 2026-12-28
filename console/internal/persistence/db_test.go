@@ -483,32 +483,17 @@ func TestUpgradeFrom0150ToSchemaCleanup(t *testing.T) {
 		t.Fatalf("expected proxy routes to cascade-delete with acc_member, got %#v err=%v", remainingProxyRoutes, err)
 	}
 
-	// Verify LOWER(capability_name) expression index is used by query planner.
-	planRows, err := upgraded.SQL.QueryContext(ctx, `
-		EXPLAIN QUERY PLAN
-		SELECT wn.node_id
-		FROM worker_nodes wn
-		JOIN worker_capabilities wc ON wc.node_id = wn.node_id
-		WHERE LOWER(wc.capability_name) = 'terminalexec'
-		  AND wn.last_seen_at_unix_ms >= 0
-	`)
-	if err != nil {
-		t.Fatalf("explain query plan: %v", err)
+	// Verify unused idx_worker_caps_lookup index was dropped during upgrade.
+	var capIdxCount int
+	if err := upgraded.SQL.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM sqlite_master
+		WHERE type = 'index' AND name = 'idx_worker_caps_lookup'
+	`).Scan(&capIdxCount); err != nil {
+		t.Fatalf("check idx_worker_caps_lookup: %v", err)
 	}
-	defer planRows.Close()
-	usedCapIdx := false
-	for planRows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := planRows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatalf("scan query plan: %v", err)
-		}
-		if strings.Contains(detail, "idx_worker_caps_lookup") {
-			usedCapIdx = true
-		}
-	}
-	if !usedCapIdx {
-		t.Fatal("expected LOWER(capability_name) query to use idx_worker_caps_lookup")
+	if capIdxCount != 0 {
+		t.Fatalf("expected unused idx_worker_caps_lookup index to be dropped, found %d", capIdxCount)
 	}
 }
 
@@ -603,5 +588,73 @@ func TestDashboardSessionsCascadeAndWorkerNodesNoSessionColumn(t *testing.T) {
 	}
 	if colCount != 0 {
 		t.Fatalf("expected worker_nodes.session_id column to be removed, found %d", colCount)
+	}
+}
+
+func TestBuildSQLiteDSNAndOpenSpecialPaths(t *testing.T) {
+	ctx := context.Background()
+
+	// Verify URI formatting for :memory: and file: URIs (with query and #fragment).
+	memDSN := buildSQLiteDSN(":memory:", 5000)
+	if !strings.HasPrefix(memDSN, ":memory:?") || !strings.Contains(memDSN, "_pragma=foreign_keys") {
+		t.Fatalf("unexpected :memory: DSN: %q", memDSN)
+	}
+	fragDSN := buildSQLiteDSN("file:memdb1?mode=memory&cache=shared#frag", 5000)
+	if !strings.HasPrefix(fragDSN, "file:memdb1?mode=memory&cache=shared&") || !strings.HasSuffix(fragDSN, "#frag") {
+		t.Fatalf("unexpected file: URI with fragment DSN: %q", fragDSN)
+	}
+	noQueryFragDSN := buildSQLiteDSN("file:memdb2#frag", 5000)
+	if !strings.HasPrefix(noQueryFragDSN, "file:memdb2?") || !strings.HasSuffix(noQueryFragDSN, "#frag") {
+		t.Fatalf("unexpected file: URI with fragment (no query) DSN: %q", noQueryFragDSN)
+	}
+
+	// Open real SQLite databases at paths containing ?, #, %, and spaces.
+	specialNames := []string{
+		"console?query.db",
+		"console#hash.db",
+		"console%20percent.db",
+		"dir with spaces/a?b#c%d.db",
+	}
+	for _, rel := range specialNames {
+		dbPath := filepath.Join(t.TempDir(), rel)
+		db, err := Open(ctx, Options{
+			Path:             dbPath,
+			BusyTimeoutMS:    4321,
+			HashKey:          "test-hash-key",
+			TaskRetentionDay: 30,
+		})
+		if err != nil {
+			t.Fatalf("open db at %q: %v", dbPath, err)
+		}
+		var fkEnabled int
+		if err := db.SQL.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fkEnabled); err != nil || fkEnabled != 1 {
+			_ = db.Close()
+			t.Fatalf("expected foreign_keys=1 for %q, got %d err=%v", dbPath, fkEnabled, err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close db at %q: %v", dbPath, err)
+		}
+		if _, err := os.Stat(dbPath); err != nil {
+			t.Fatalf("expected db file to exist at exact path %q: %v", dbPath, err)
+		}
+	}
+
+	// Open :memory: and file: URI directly.
+	for _, uri := range []string{":memory:", "file:test_build_dsn_uri?mode=memory&cache=shared"} {
+		db, err := Open(ctx, Options{
+			Path:             uri,
+			BusyTimeoutMS:    5000,
+			HashKey:          "test-hash-key",
+			TaskRetentionDay: 30,
+		})
+		if err != nil {
+			t.Fatalf("open db for %q: %v", uri, err)
+		}
+		var fkEnabled int
+		if err := db.SQL.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fkEnabled); err != nil || fkEnabled != 1 {
+			_ = db.Close()
+			t.Fatalf("expected foreign_keys=1 for %q, got %d err=%v", uri, fkEnabled, err)
+		}
+		_ = db.Close()
 	}
 }

@@ -217,6 +217,38 @@ func (q *Queries) TouchTerminalSessionRouteLastUsed(ctx context.Context, arg Tou
 	return result.RowsAffected()
 }
 
+const updateTerminalSessionRouteLease = `-- name: UpdateTerminalSessionRouteLease :execrows
+UPDATE terminal_session_routes
+SET lease_expires_unix_ms = MAX(lease_expires_unix_ms, ?),
+    last_used_unix_ms = MAX(last_used_unix_ms, ?),
+    updated_at_unix_ms = MAX(updated_at_unix_ms, ?)
+WHERE owner_id = ? AND session_id = ? AND node_id = ?
+`
+
+type UpdateTerminalSessionRouteLeaseParams struct {
+	LeaseExpiresUnixMs int64  `json:"lease_expires_unix_ms"`
+	LastUsedUnixMs     int64  `json:"last_used_unix_ms"`
+	UpdatedAtUnixMs    int64  `json:"updated_at_unix_ms"`
+	OwnerID            string `json:"owner_id"`
+	SessionID          string `json:"session_id"`
+	NodeID             string `json:"node_id"`
+}
+
+func (q *Queries) UpdateTerminalSessionRouteLease(ctx context.Context, arg UpdateTerminalSessionRouteLeaseParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateTerminalSessionRouteLease,
+		arg.LeaseExpiresUnixMs,
+		arg.LastUsedUnixMs,
+		arg.UpdatedAtUnixMs,
+		arg.OwnerID,
+		arg.SessionID,
+		arg.NodeID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const upsertTerminalSessionRoute = `-- name: UpsertTerminalSessionRoute :execrows
 INSERT INTO terminal_session_routes (
     owner_id,

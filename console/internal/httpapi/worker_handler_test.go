@@ -667,7 +667,7 @@ func TestRequireAuthFailsClosedOnInvalidSessionAccount(t *testing.T) {
 		t.Fatalf("insert corrupted account: %v", err)
 	}
 	if err := bundle.DB.Queries.InsertDashboardSession(context.Background(), sqlc.InsertDashboardSessionParams{
-		SessionID:       "corrupted-session-id",
+		SessionID:       bundle.DB.Hasher.Hash("corrupted-session-id"),
 		AccountID:       "acc-corrupted",
 		ExpiresAtUnixMs: time.Now().Add(time.Hour).UnixMilli(),
 		CreatedAtUnixMs: nowMS,

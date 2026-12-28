@@ -436,7 +436,10 @@ func (s *RegistryService) pickSessionForDispatch(
 	now := s.nowFn()
 	s.maybePruneTerminalSessionRoutes(now)
 
-	nodeID, reservationID, ok := s.claimTerminalSessionRoute(normalizedTerminalSessionID, now)
+	nodeID, reservationID, ok, err := s.claimTerminalSessionRoute(normalizedTerminalSessionID, now)
+	if err != nil {
+		return nil, 0, status.Errorf(codes.Internal, "lookup terminal session route: %v", err)
+	}
 	if !ok {
 		return s.tryReserveAndPickTerminalSession(capability, ownerID, normalizedTerminalSessionID, now, options)
 	}
@@ -475,7 +478,11 @@ func (s *RegistryService) tryReserveAndPickTerminalSession(
 			return nil, 0, err
 		}
 
-		resolvedNodeID, reservationID := s.reserveTerminalSessionRoute(normalizedTerminalSessionID, session.nodeID, now)
+		resolvedNodeID, reservationID, err := s.reserveTerminalSessionRoute(normalizedTerminalSessionID, session.nodeID, now)
+		if err != nil {
+			session.releaseCapability(capability)
+			return nil, 0, status.Errorf(codes.Internal, "reserve terminal session route: %v", err)
+		}
 		if resolvedNodeID == session.nodeID {
 			return session, reservationID, nil
 		}
@@ -760,6 +767,9 @@ func (s *RegistryService) InflightStats() []WorkerInflightSnapshot {
 
 	out := make([]WorkerInflightSnapshot, 0, len(sessions))
 	for _, session := range sessions {
+		if session == nil || !session.isActivated() {
+			continue
+		}
 		caps := session.allCapabilitiesSnapshot()
 		entries := make([]CapabilityInflightEntry, len(caps))
 		for i, c := range caps {

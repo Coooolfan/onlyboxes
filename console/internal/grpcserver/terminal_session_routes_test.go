@@ -22,9 +22,9 @@ func TestCommitConfirmedRouteFailsOnStoreError(t *testing.T) {
 	base := time.Unix(1_700_700_000, 0)
 	svc.nowFn = func() time.Time { return base }
 
-	nodeID, reservationID := svc.reserveTerminalSessionRoute("obx:owner-a:session-fault", "node-a", base)
-	if reservationID == 0 {
-		t.Fatal("expected non-zero reservation ID")
+	nodeID, reservationID, err := svc.reserveTerminalSessionRoute("obx:owner-a:session-fault", "node-a", base)
+	if err != nil || reservationID == 0 {
+		t.Fatalf("expected non-zero reservation ID without error, got id=%d err=%v", reservationID, err)
 	}
 
 	if _, err := store.Persistence().SQL.ExecContext(context.Background(), `
@@ -109,9 +109,9 @@ func TestLateCommandResultDoesNotConfirmReassignedRoute(t *testing.T) {
 	svc.nowFn = func() time.Time { return base }
 	scopedID := scopeTerminalSessionID("owner-a", "session-aba")
 
-	nodeID, reservationID := svc.reserveTerminalSessionRoute(scopedID, "node-a", base)
-	if reservationID == 0 {
-		t.Fatal("expected non-zero reservation ID")
+	nodeID, reservationID, err := svc.reserveTerminalSessionRoute(scopedID, "node-a", base)
+	if err != nil || reservationID == 0 {
+		t.Fatalf("expected non-zero reservation ID without error, got id=%d err=%v", reservationID, err)
 	}
 
 	svc.bindTerminalSessionRoute(scopedID, "node-b", base.Add(time.Second))
@@ -144,9 +144,9 @@ func TestStaleReservationClearDoesNotDeleteConfirmedRoute(t *testing.T) {
 	base := time.Unix(1_700_730_000, 0)
 	svc.nowFn = func() time.Time { return base }
 
-	nodeID, reservationID := svc.reserveTerminalSessionRoute("obx:owner-a:session-stale", "node-a", base)
-	if reservationID == 0 {
-		t.Fatal("expected non-zero reservation ID")
+	nodeID, reservationID, err := svc.reserveTerminalSessionRoute("obx:owner-a:session-stale", "node-a", base)
+	if err != nil || reservationID == 0 {
+		t.Fatalf("expected non-zero reservation ID without error, got id=%d err=%v", reservationID, err)
 	}
 
 	confirmed, err := svc.commitConfirmedTerminalSessionRoute(
@@ -556,9 +556,9 @@ func TestTerminalSessionManagementHidesRouteUntilLeaseIsConfirmed(t *testing.T) 
 	base := time.Unix(1_700_905_000, 0)
 	scopedSessionID := "obx:owner-a:session-canceled"
 
-	nodeID, reservationID := svc.reserveTerminalSessionRoute(scopedSessionID, "node-a", base)
-	if nodeID != "node-a" || reservationID == 0 {
-		t.Fatalf("unexpected reservation node=%q id=%d", nodeID, reservationID)
+	nodeID, reservationID, err := svc.reserveTerminalSessionRoute(scopedSessionID, "node-a", base)
+	if err != nil || nodeID != "node-a" || reservationID == 0 {
+		t.Fatalf("unexpected reservation node=%q id=%d err=%v", nodeID, reservationID, err)
 	}
 	if !svc.confirmTerminalSessionRoute(scopedSessionID, nodeID, reservationID, base) {
 		t.Fatal("expected cancellation-style in-memory confirmation")
@@ -681,6 +681,199 @@ func TestListTerminalSessionsOmitsExpiredRoutes(t *testing.T) {
 	}
 	if len(routes) != 0 {
 		t.Fatalf("expired session must be deleted from store, got %#v", routes)
+	}
+}
+
+func TestPruneExpiredTerminalSessionRoutesPrunesInMemoryReservations(t *testing.T) {
+	base := time.Unix(1_700_930_000, 0)
+
+	// Verify in-memory pruning works even when persistence DB is nil.
+	memSvc := NewRegistryService(nil, 5, 15)
+	memSvc.terminalRouteTTL = 5 * time.Minute
+	memSvc.nowFn = func() time.Time { return base }
+
+	_, expiredResID, err := memSvc.reserveTerminalSessionRoute("obx:owner-a:expired-pinned", "node-a", base)
+	if err != nil || expiredResID == 0 {
+		t.Fatalf("reserve expired-pinned: id=%d err=%v", expiredResID, err)
+	}
+	if !memSvc.confirmTerminalSessionRoute("obx:owner-a:expired-pinned", "node-a", expiredResID, base) {
+		t.Fatal("confirm expired-pinned failed")
+	}
+
+	_, activePinnedID, err := memSvc.reserveTerminalSessionRoute("obx:owner-a:active-pinned", "node-a", base.Add(3*time.Minute))
+	if err != nil || activePinnedID == 0 {
+		t.Fatalf("reserve active-pinned: id=%d err=%v", activePinnedID, err)
+	}
+	if !memSvc.confirmTerminalSessionRoute("obx:owner-a:active-pinned", "node-a", activePinnedID, base.Add(3*time.Minute)) {
+		t.Fatal("confirm active-pinned failed")
+	}
+
+	// Unpinned provisional reservation (ExpiresAtUnixMs == 0) must not be pruned.
+	_, provisionalID, err := memSvc.reserveTerminalSessionRoute("obx:owner-a:in-flight", "node-a", base)
+	if err != nil || provisionalID == 0 {
+		t.Fatalf("reserve in-flight: id=%d err=%v", provisionalID, err)
+	}
+
+	pruned := memSvc.PruneExpiredTerminalSessionRoutes(base.Add(6 * time.Minute))
+	if pruned != 1 {
+		t.Fatalf("expected 1 expired in-memory reservation pruned, got %d", pruned)
+	}
+
+	memSvc.terminalRoutesMu.RLock()
+	_, expiredStillPresent := memSvc.terminalRouteReservations["obx:owner-a:expired-pinned"]
+	_, activeStillPresent := memSvc.terminalRouteReservations["obx:owner-a:active-pinned"]
+	_, provisionalStillPresent := memSvc.terminalRouteReservations["obx:owner-a:in-flight"]
+	memSvc.terminalRoutesMu.RUnlock()
+
+	if expiredStillPresent {
+		t.Fatal("expired pinned reservation must be removed by PruneExpiredTerminalSessionRoutes")
+	}
+	if !activeStillPresent {
+		t.Fatal("unexpired pinned reservation must be retained")
+	}
+	if !provisionalStillPresent {
+		t.Fatal("in-flight provisional reservation must be retained")
+	}
+}
+
+func TestLateCommandResultDoesNotRecreateDeletedSession(t *testing.T) {
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-a")
+	svc := NewRegistryService(store, 5, 15)
+	base := time.Unix(1_700_940_000, 0)
+	svc.nowFn = func() time.Time { return base }
+	scopedID := scopeTerminalSessionID("owner-a", "session-del-race")
+
+	// Seed an already-confirmed session route.
+	seedTerminalSessionRoute(t, store, sqlc.UpsertTerminalSessionRouteParams{
+		OwnerID:            "owner-a",
+		SessionID:          "session-del-race",
+		NodeID:             "node-a",
+		LeaseExpiresUnixMs: base.Add(10 * time.Minute).UnixMilli(),
+		LastUsedUnixMs:     base.UnixMilli(),
+		CreatedAtUnixMs:    base.UnixMilli(),
+		UpdatedAtUnixMs:    base.UnixMilli(),
+	})
+
+	// Simulate an in-flight command claiming the existing confirmed route (reservationID == 0).
+	nodeID, reservationID, ok, err := svc.claimTerminalSessionRoute(scopedID, base.Add(time.Second))
+	if err != nil || !ok || nodeID != "node-a" || reservationID != 0 {
+		t.Fatalf("expected existing confirmed route claim, got node=%q res=%d ok=%v err=%v", nodeID, reservationID, ok, err)
+	}
+
+	// Delete the session while the command is in flight.
+	deleted, err := svc.DeleteTerminalSession("owner-a", "session-del-race", base.Add(2*time.Second))
+	if err != nil || !deleted {
+		t.Fatalf("DeleteTerminalSession: deleted=%v err=%v", deleted, err)
+	}
+
+	// Late command result arrives and attempts to commit lease update.
+	confirmed, err := svc.commitConfirmedTerminalSessionRoute(
+		scopedID,
+		nodeID,
+		reservationID,
+		base.Add(20*time.Minute).UnixMilli(),
+		base.Add(3*time.Second),
+	)
+	if err != nil {
+		t.Fatalf("unexpected error committing late result: %v", err)
+	}
+	if confirmed {
+		t.Fatal("late command result must not confirm or recreate a deleted terminal session")
+	}
+
+	if _, exists := svc.GetTerminalSession("owner-a", "session-del-race", base.Add(3*time.Second)); exists {
+		t.Fatal("deleted terminal session was recreated by late command result")
+	}
+}
+
+func TestPinnedInMemoryReservationGraduatesViaSubsequentClaim(t *testing.T) {
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-a")
+	svc := NewRegistryService(store, 5, 15)
+	base := time.Unix(1_700_945_000, 0)
+	svc.nowFn = func() time.Time { return base }
+	scopedID := scopeTerminalSessionID("owner-a", "session-pinned-grad")
+
+	nodeID, reservationID, err := svc.reserveTerminalSessionRoute(scopedID, "node-a", base)
+	if err != nil || reservationID == 0 {
+		t.Fatalf("reserve: id=%d err=%v", reservationID, err)
+	}
+	// First request cancels/times out and pins the reservation in memory.
+	if !svc.confirmTerminalSessionRoute(scopedID, nodeID, reservationID, base) {
+		t.Fatal("confirm pinned reservation failed")
+	}
+	// Second request claims the pinned reservation (gets reservationID == 0).
+	claimedNode, claimedResID, ok, err := svc.claimTerminalSessionRoute(scopedID, base.Add(time.Second))
+	if err != nil || !ok || claimedNode != "node-a" || claimedResID != 0 {
+		t.Fatalf("claim pinned reservation: node=%q res=%d ok=%v err=%v", claimedNode, claimedResID, ok, err)
+	}
+	// Second request finishes with authoritative lease and persists it to SQLite.
+	leaseExpires := base.Add(30 * time.Minute).UnixMilli()
+	confirmed, err := svc.commitConfirmedTerminalSessionRoute(scopedID, claimedNode, claimedResID, leaseExpires, base.Add(2*time.Second))
+	if err != nil || !confirmed {
+		t.Fatalf("commit pinned reservation: confirmed=%v err=%v", confirmed, err)
+	}
+	view, exists := svc.GetTerminalSession("owner-a", "session-pinned-grad", base.Add(2*time.Second))
+	if !exists || view.WorkerID != "node-a" || view.LeaseExpiresUnixMs != leaseExpires {
+		t.Fatalf("expected graduated session in SQLite, got %#v exists=%v", view, exists)
+	}
+}
+
+func TestTerminalSessionRouteDBReadErrorDoesNotMisroute(t *testing.T) {
+	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "owner-a")
+	registrytest.SeedWorker(t, store, "node-a")
+	registrytest.SeedWorker(t, store, "node-b")
+	svc := NewRegistryService(store, 5, 15)
+	base := time.Unix(1_700_950_000, 0)
+	svc.nowFn = func() time.Time { return base }
+	scopedID := scopeTerminalSessionID("owner-a", "session-db-err")
+
+	// Register node-b as online & ready so a misroute would otherwise pick node-b.
+	sessionB := newActiveSessionAt("node-b", "worker-session-b", &registryv1.ConnectHello{
+		Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec, MaxInflight: 2}},
+	}, base)
+	sessionB.markRecoveryComplete()
+	svc.swapSession(sessionB)
+
+	seedTerminalSessionRoute(t, store, sqlc.UpsertTerminalSessionRouteParams{
+		OwnerID:            "owner-a",
+		SessionID:          "session-db-err",
+		NodeID:             "node-a",
+		LeaseExpiresUnixMs: base.Add(30 * time.Minute).UnixMilli(),
+		LastUsedUnixMs:     base.UnixMilli(),
+		CreatedAtUnixMs:    base.UnixMilli(),
+		UpdatedAtUnixMs:    base.UnixMilli(),
+	})
+
+	// Inject a SQLite read failure on terminal_session_routes.
+	if _, err := store.Persistence().SQL.ExecContext(context.Background(), `
+		ALTER TABLE terminal_session_routes RENAME TO terminal_session_routes_broken
+	`); err != nil {
+		t.Fatalf("break terminal_session_routes table: %v", err)
+	}
+
+	if _, _, _, err := svc.claimTerminalSessionRoute(scopedID, base.Add(time.Second)); err == nil {
+		t.Fatal("claimTerminalSessionRoute must return error on SQLite read failure")
+	}
+	if _, _, err := svc.reserveTerminalSessionRoute(scopedID, "node-b", base.Add(time.Second)); err == nil {
+		t.Fatal("reserveTerminalSessionRoute must return error on SQLite read failure")
+	}
+	picked, _, err := svc.pickSessionForDispatch(taskCapabilityTerminalExec, "owner-a", scopedID, sessionPickOptions{})
+	if err == nil {
+		t.Fatalf("pickSessionForDispatch must fail on DB read error instead of misrouting to %v", picked)
+	}
+	if picked != nil {
+		t.Fatalf("expected nil session on DB read error, got %q", picked.nodeID)
+	}
+	svc.terminalRoutesMu.RLock()
+	_, reserved := svc.terminalRouteReservations[scopedID]
+	svc.terminalRoutesMu.RUnlock()
+	if reserved {
+		t.Fatal("must not create fallback reservation when DB lookup failed")
 	}
 }
 

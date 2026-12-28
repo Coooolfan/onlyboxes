@@ -70,3 +70,10 @@ UPDATE terminal_session_routes
 SET last_used_unix_ms = MAX(last_used_unix_ms, ?),
     updated_at_unix_ms = MAX(updated_at_unix_ms, ?)
 WHERE owner_id = ? AND session_id = ? AND node_id = ?;
+
+-- name: UpdateTerminalSessionRouteLease :execrows
+UPDATE terminal_session_routes
+SET lease_expires_unix_ms = MAX(lease_expires_unix_ms, ?),
+    last_used_unix_ms = MAX(last_used_unix_ms, ?),
+    updated_at_unix_ms = MAX(updated_at_unix_ms, ?)
+WHERE owner_id = ? AND session_id = ? AND node_id = ?;

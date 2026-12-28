@@ -43,6 +43,7 @@ type activeSession struct {
 	executorKind        string
 	connectedAt         time.Time
 	lastHeartbeatUnixMs atomic.Int64
+	activated           atomic.Bool
 
 	proxyEndpoint string
 	routeTokenKey []byte
@@ -86,6 +87,7 @@ func newActiveSessionAt(nodeID string, sessionID string, hello *registryv1.Conne
 		recoveryResults:    make(map[string]registryv1.TerminalSessionRecoveryResult_Status),
 	}
 	session.lastHeartbeatUnixMs.Store(observedAt.UnixMilli())
+	session.activated.Store(true)
 	_, session.recoveryRequired = session.capabilities[taskCapabilityTerminalExec]
 	session.recoveryComplete = !session.recoveryRequired
 	if capacity := hello.GetTerminalSessionCapacity(); capacity != nil {
@@ -175,8 +177,19 @@ func (s *activeSession) matchesRecoveryResults(report *registryv1.TerminalSessio
 	return true
 }
 
-func (s *activeSession) isReady() bool {
+func (s *activeSession) isActivated() bool {
+	return s != nil && s.activated.Load()
+}
+
+func (s *activeSession) setActivated(activated bool) {
 	if s == nil {
+		return
+	}
+	s.activated.Store(activated)
+}
+
+func (s *activeSession) isReady() bool {
+	if s == nil || !s.activated.Load() {
 		return false
 	}
 	s.recoveryMu.RLock()
