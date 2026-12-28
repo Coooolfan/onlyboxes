@@ -294,7 +294,7 @@ func encodeValue(value any) (string, bool) {
 	case time.Time:
 		return typed.Format(time.RFC3339Nano), true
 	case []any, []map[string]any:
-		payload, err := json.Marshal(typed)
+		payload, err := json.Marshal(sanitizeJSONValue(typed))
 		if err != nil {
 			return "", false
 		}
@@ -307,6 +307,43 @@ func encodeValue(value any) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+func sanitizeJSONValue(value any) any {
+	switch typed := value.(type) {
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) {
+			return strconv.FormatFloat(typed, 'f', -1, 64)
+		}
+		return typed
+	case []any:
+		out := make([]any, len(typed))
+		for i, elem := range typed {
+			out[i] = sanitizeJSONValue(elem)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(typed))
+		for i, elem := range typed {
+			out[i] = sanitizeJSONMap(elem)
+		}
+		return out
+	case map[string]any:
+		return sanitizeJSONMap(typed)
+	default:
+		return value
+	}
+}
+
+func sanitizeJSONMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = sanitizeJSONValue(v)
+	}
+	return out
 }
 
 func encodeTable(table map[string]any) string {

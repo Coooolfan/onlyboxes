@@ -18,10 +18,15 @@ func (m *terminalSessionManager) Recover(
 	if m.backend == nil {
 		return workerbase.MissingRecoveryResults(candidates)
 	}
+	m.recoveryMu.Lock()
+	defer m.recoveryMu.Unlock()
 	return workerbase.RunTerminalRecovery(ctx, candidates, workerbase.TerminalRecoveryHooks{
 		ExecutorKind: "e2b",
 		RecoverOne:   m.recoverOne,
-		CleanupOrphans: func(_ context.Context, recoveredSessionIDs map[string]struct{}) (int, int) {
+		CleanupOrphans: func(ctx context.Context, recoveredSessionIDs map[string]struct{}) (int, int) {
+			if ctx.Err() != nil {
+				return 0, 0
+			}
 			m.pool.EvictOrphans(func(sessionID string, _ *terminalSession) bool {
 				_, ok := recoveredSessionIDs[sessionID]
 				return ok
@@ -53,17 +58,23 @@ func (m *terminalSessionManager) recoverOne(
 		sandbox, err := m.backend.Connect(ctx, existingSandboxID, secondsUntil(leaseExpiresAt))
 		if err == nil && sandbox != nil && strings.TrimSpace(sandbox.ID) != "" {
 			m.pool.Lock()
-			defer m.pool.Unlock()
 			if m.pool.ClosedLocked() {
+				m.pool.Unlock()
 				return registryv1.TerminalSessionRecoveryResult_INVALID, 1
 			}
-			if existing, ok := m.pool.GetLocked(sessionID); ok && existing != nil && !existing.Destroying {
+			if existing, ok := m.pool.GetLocked(sessionID); ok && existing != nil {
+				if existing.Destroying {
+					m.pool.Unlock()
+					return registryv1.TerminalSessionRecoveryResult_INVALID, 1
+				}
 				existing.sandbox = sandbox
 				existing.desiredLeaseExpiresAt = leaseExpiresAt
 				existing.confirmedLeaseExpiresAt = leaseExpiresAt
 				existing.remoteTimeoutExpiresAt = leaseExpiresAt
+				m.pool.Unlock()
 				return registryv1.TerminalSessionRecoveryResult_RECOVERED, 1
 			}
+			m.pool.Unlock()
 		} else if !errors.Is(err, e2b.ErrSandboxNotFound) {
 			return registryv1.TerminalSessionRecoveryResult_INVALID, 1
 		}

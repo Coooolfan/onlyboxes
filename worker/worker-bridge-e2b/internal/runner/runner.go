@@ -82,9 +82,11 @@ func Run(ctx context.Context, cfg config.Config) error {
 			TerminalLeaseRenew: terminalManager.RenewLease,
 			TerminalResource:   terminalManager.ResolveResource,
 		},
-		resolveProxy:   terminalManager.ResolveProxy,
 		activeSessions: terminalManager.ActiveSessionCount,
 		recover:        terminalManager.Recover,
+	}
+	if cfg.ProxyEnabled {
+		deps.resolveProxy = terminalManager.ResolveProxy
 	}
 	return workerbase.RunReconnectLoop(ctx, cfg.BaseConfig, newSessionHooks(cfg, deps))
 }

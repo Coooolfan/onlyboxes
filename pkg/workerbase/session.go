@@ -219,6 +219,9 @@ func RecoverTerminalSessionsWithTimeout(
 	case <-recoveryCtx.Done():
 		return nil, recoveryCtx.Err()
 	case results := <-resultCh:
+		if err := recoveryCtx.Err(); err != nil {
+			return nil, err
+		}
 		return results, nil
 	}
 }

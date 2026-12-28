@@ -1,6 +1,8 @@
 package e2b
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -9,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -347,7 +350,7 @@ func TestRunUsesEnvdConnectJSONStream(t *testing.T) {
 			r.Header.Get("X-Access-Token") != "command-token" {
 			t.Errorf("missing E2B routing headers: %#v", r.Header)
 		}
-		flags, body, err := readConnectFrame(r.Body)
+		flags, body, err := readConnectFrame(r.Body, r.Header.Get("Connect-Content-Encoding"))
 		if err != nil || flags != 0 {
 			t.Errorf("read request frame: flags=%d err=%v", flags, err)
 			return
@@ -417,12 +420,14 @@ func TestRunMapsNotFoundToErrSandboxNotFound(t *testing.T) {
 
 	t.Run("end_stream_not_found", func(t *testing.T) {
 		t.Parallel()
+		var signalCalls atomic.Int32
 		mux := http.NewServeMux()
 		mux.HandleFunc(envdStartProcedure, func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/connect+json")
 			writeConnectFrame(w, connectFlagEndStream, []byte(`{"error":{"code":"not_found","message":"sandbox gone"}}`))
 		})
 		mux.HandleFunc(envdSendSignalProcedure, func(w http.ResponseWriter, _ *http.Request) {
+			signalCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{}`)
@@ -436,6 +441,9 @@ func TestRunMapsNotFoundToErrSandboxNotFound(t *testing.T) {
 		_, err = client.Run(context.Background(), &Sandbox{ID: "sb-gone"}, "pwd", 1024)
 		if !errors.Is(err, ErrSandboxNotFound) {
 			t.Fatalf("expected ErrSandboxNotFound, got %v", err)
+		}
+		if signalCalls.Load() != 0 {
+			t.Fatalf("expected no stopProcess signal on end_stream not_found, got %d calls", signalCalls.Load())
 		}
 	})
 }
@@ -470,7 +478,7 @@ func TestRunStopsInterruptedProcess(t *testing.T) {
 
 			mux := http.NewServeMux()
 			mux.HandleFunc(envdStartProcedure, func(w http.ResponseWriter, r *http.Request) {
-				_, body, err := readConnectFrame(r.Body)
+				_, body, err := readConnectFrame(r.Body, r.Header.Get("Connect-Content-Encoding"))
 				if err != nil {
 					t.Errorf("read start frame: %v", err)
 					return
@@ -547,5 +555,160 @@ func TestRunStopsInterruptedProcess(t *testing.T) {
 				t.Fatalf("cleanup is missing E2B routing headers: %#v", signal)
 			}
 		})
+	}
+}
+
+func TestRunRejectsUnexpectedContentTypeOnHTTP200(t *testing.T) {
+	t.Parallel()
+	var signalCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc(envdStartProcedure, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "<html><body>proxy error</body></html>")
+	})
+	mux.HandleFunc(envdSendSignalProcedure, func(w http.ResponseWriter, _ *http.Request) {
+		signalCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	client, err := NewClient(Config{APIKey: "test-key", SandboxURL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Run(context.Background(), &Sandbox{ID: "sb-html"}, "pwd", 1024)
+	if err == nil || !strings.Contains(err.Error(), "unexpected response content-type") {
+		t.Fatalf("expected unexpected content-type error, got %v", err)
+	}
+	if signalCalls.Load() != 0 {
+		t.Fatalf("expected no stopProcess signal on invalid content-type, got %d calls", signalCalls.Load())
+	}
+}
+
+func TestReadConnectFrameLimitsAndCompression(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects_oversized_frame_header", func(t *testing.T) {
+		t.Parallel()
+		var header [5]byte
+		header[0] = 0
+		binary.BigEndian.PutUint32(header[1:5], uint32(maxConnectFrameBytes+1))
+		_, _, err := readConnectFrame(bytes.NewReader(header[:]), "")
+		if err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+			t.Fatalf("expected frame size limit error, got %v", err)
+		}
+	})
+
+	t.Run("rejects_gzip_bomb", func(t *testing.T) {
+		t.Parallel()
+		var compressed bytes.Buffer
+		gz := gzip.NewWriter(&compressed)
+		zeros := make([]byte, 64*1024)
+		remaining := maxConnectFrameBytes + 1
+		for remaining > 0 {
+			n := min(len(zeros), remaining)
+			if _, err := gz.Write(zeros[:n]); err != nil {
+				t.Fatal(err)
+			}
+			remaining -= n
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		var frame bytes.Buffer
+		writeConnectFrame(&frame, connectFlagCompressed, compressed.Bytes())
+		_, _, err := readConnectFrame(&frame, "gzip")
+		if err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+			t.Fatalf("expected decompressed frame limit error, got %v", err)
+		}
+	})
+
+	t.Run("rejects_unsupported_or_missing_encoding_for_compressed_frame", func(t *testing.T) {
+		t.Parallel()
+		var compressed bytes.Buffer
+		gz := gzip.NewWriter(&compressed)
+		_, _ = gz.Write([]byte(`{"ok":true}`))
+		_ = gz.Close()
+
+		for _, enc := range []string{"", "identity", "br"} {
+			var frame bytes.Buffer
+			writeConnectFrame(&frame, connectFlagCompressed, compressed.Bytes())
+			_, _, err := readConnectFrame(&frame, enc)
+			if err == nil || !strings.Contains(err.Error(), "unsupported connect content encoding") {
+				t.Fatalf("encoding=%q: expected unsupported encoding error, got %v", enc, err)
+			}
+		}
+
+		var frame bytes.Buffer
+		writeConnectFrame(&frame, connectFlagCompressed, compressed.Bytes())
+		flags, payload, err := readConnectFrame(&frame, "gzip")
+		if err != nil {
+			t.Fatalf("valid gzip frame failed: %v", err)
+		}
+		if flags != connectFlagCompressed || string(payload) != `{"ok":true}` {
+			t.Fatalf("unexpected decoded gzip frame: flags=%d payload=%q", flags, string(payload))
+		}
+	})
+}
+
+func TestRunAndSendSignalPropagateConnectTimeoutMs(t *testing.T) {
+	t.Parallel()
+	var startTimeoutHeader string
+	var signalTimeoutHeader string
+	mux := http.NewServeMux()
+	mux.HandleFunc(envdStartProcedure, func(w http.ResponseWriter, r *http.Request) {
+		startTimeoutHeader = r.Header.Get("Connect-Timeout-Ms")
+		w.Header().Set("Content-Type", "application/connect+json")
+		writeConnectFrame(w, 0, []byte(`{"event":{"end":{"exitCode":0,"exited":true}}}`))
+		writeConnectFrame(w, connectFlagEndStream, []byte(`{}`))
+	})
+	mux.HandleFunc(envdSendSignalProcedure, func(w http.ResponseWriter, r *http.Request) {
+		signalTimeoutHeader = r.Header.Get("Connect-Timeout-Ms")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{}`)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	client, err := NewClient(Config{APIKey: "test-key", SandboxURL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sandbox := &Sandbox{ID: "sb-timeout"}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := client.Run(ctx, sandbox, "true", 1024); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	ms, err := strconv.ParseInt(startTimeoutHeader, 10, 64)
+	if err != nil || ms < 1 || ms > 5000 {
+		t.Fatalf("unexpected Connect-Timeout-Ms on Run: %q (err=%v)", startTimeoutHeader, err)
+	}
+
+	if err := client.sendSignal(ctx, sandbox, envdProcessSelector{PID: 1}, "SIGNAL_SIGKILL"); err != nil {
+		t.Fatalf("sendSignal failed: %v", err)
+	}
+	sigMS, err := strconv.ParseInt(signalTimeoutHeader, 10, 64)
+	if err != nil || sigMS < 1 || sigMS > 5000 {
+		t.Fatalf("unexpected Connect-Timeout-Ms on sendSignal: %q (err=%v)", signalTimeoutHeader, err)
+	}
+
+	// Verify positive sub-millisecond deadlines clamp to "1".
+	h := make(http.Header)
+	subCtx, subCancel := context.WithDeadline(context.Background(), time.Now().Add(200*time.Microsecond))
+	defer subCancel()
+	applyConnectTimeoutHeader(subCtx, h)
+	if got := h.Get("Connect-Timeout-Ms"); got != "1" {
+		t.Fatalf("expected sub-millisecond deadline to clamp to 1, got %q", got)
+	}
+
+	// Verify no deadline omits header.
+	h2 := make(http.Header)
+	applyConnectTimeoutHeader(context.Background(), h2)
+	if got := h2.Get("Connect-Timeout-Ms"); got != "" {
+		t.Fatalf("expected empty Connect-Timeout-Ms without deadline, got %q", got)
 	}
 }

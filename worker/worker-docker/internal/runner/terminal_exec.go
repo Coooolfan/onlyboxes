@@ -75,6 +75,7 @@ type terminalSessionManagerConfig struct {
 type terminalSessionManager struct {
 	workerID        string
 	pool            *workerbase.SessionPool[*terminalSession]
+	recoveryMu      sync.Mutex
 	retiringVolumes map[string]*terminalSession
 
 	lease            workerbase.LeasePolicy
@@ -147,6 +148,9 @@ func newTerminalSessionManager(cfg terminalSessionManagerConfig) *terminalSessio
 			if s.volumeKey != "" {
 				manager.retiringVolumes[id] = s
 			}
+		},
+		NeedsEvictCleanup: func(s *terminalSession) bool {
+			return s.volumeKey != ""
 		},
 		Cleanup: manager.cleanupSession,
 	})
@@ -558,8 +562,10 @@ func (m *terminalSessionManager) awaitSessionReady(ctx context.Context, session 
 	if created {
 		defer m.pool.DoneCreate()
 		containerIP, err := m.createAndStartContainer(ctx, session)
+		m.pool.Lock()
 		session.containerIP = containerIP
 		session.InitErr = err
+		m.pool.Unlock()
 		close(session.Ready)
 		if err != nil {
 			m.pool.ReleaseAndDestroy(session.sessionID)
@@ -585,10 +591,40 @@ func (m *terminalSessionManager) awaitSessionReady(ctx context.Context, session 
 		m.pool.Release(session.sessionID, nil)
 		return session.InitErr
 	}
-	if !m.sessionIsActive(session) {
+	if !m.ensureActiveOrRelease(session) {
 		return workerbase.NewCodedError(workerbase.CodeSessionNotFound, terminalExecNoSessionMessage)
 	}
 	return nil
+}
+
+func (m *terminalSessionManager) ensureActiveOrRelease(session *terminalSession) bool {
+	if m == nil || session == nil {
+		return false
+	}
+	m.pool.Lock()
+	current, ok := m.pool.GetLocked(session.sessionID)
+	if ok && current == session && !session.Destroying && !m.pool.ClosedLocked() {
+		m.pool.Unlock()
+		return true
+	}
+	retired := false
+	if ok && current == session {
+		if session.Inflight > 0 {
+			session.Inflight--
+		}
+		if session.Destroying && session.Inflight == 0 {
+			m.pool.RetireLocked(session.sessionID, session)
+			m.pool.AddCleanup()
+			retired = true
+		}
+	} else if session.Inflight > 0 {
+		session.Inflight--
+	}
+	m.pool.Unlock()
+	if retired {
+		m.pool.RunCleanup(session)
+	}
+	return false
 }
 
 func (m *terminalSessionManager) cleanupInactiveCreatedSession(session *terminalSession) {
@@ -632,7 +668,9 @@ func (m *terminalSessionManager) cleanupSession(session *terminalSession) {
 		session.proxyCancel()
 	}
 	if session.volumeKey != "" {
-		<-session.Ready
+		if session.Ready != nil {
+			<-session.Ready
+		}
 		session.cleanupMu.Lock()
 		defer session.cleanupMu.Unlock()
 		m.pool.Lock()

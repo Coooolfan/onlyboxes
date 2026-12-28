@@ -52,7 +52,7 @@ func (e *readImageExecutor) Execute(ctx context.Context, req workerbase.Terminal
 	}
 	action := workerbase.NormalizeResourceAction(req.Action)
 	if action == "" {
-		return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(workerbase.CodeInvalidPayload, "action must be validate or read")
+		return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(workerbase.CodeInvalidPayload, "action must be validate, read, or export")
 	}
 
 	normalizedPath, err := normalizeReadImagePath(filePath)
@@ -97,7 +97,10 @@ func (e *readImageExecutor) Execute(ctx context.Context, req workerbase.Terminal
 		if signedURL == "" {
 			return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(workerbase.CodeInvalidPayload, "signed_url is required for export")
 		}
-		if err := workerbase.PutFileToSignedURL(ctx, signedURL, normalizedPath, nil); err != nil {
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return workerbase.TerminalResourceResult{}, fmt.Errorf("rewind export file failed: %w", err)
+		}
+		if err := workerbase.PutReaderToSignedURL(ctx, signedURL, file, openedInfo.Size(), req.Headers); err != nil {
 			return workerbase.TerminalResourceResult{}, err
 		}
 		return result, nil

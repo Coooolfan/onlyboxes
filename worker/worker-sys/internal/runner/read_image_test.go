@@ -127,6 +127,71 @@ func TestReadImageExecutorExportSuccess(t *testing.T) {
 	}
 }
 
+func TestReadImageExecutorExportForwardsHeadersAndUploadsOpenedFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	// Use an extensionless file so detectReadImageMIMEFromFile sniffs bytes via ReadAt
+	// before export uploads the opened file descriptor from offset 0.
+	filePath := filepath.Join(tmpDir, "sample-no-ext")
+	content := append([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}, []byte("payload-bytes")...)
+	if err := os.WriteFile(filePath, content, 0o600); err != nil {
+		t.Fatalf("write test image failed: %v", err)
+	}
+
+	var gotContentType string
+	var gotCustomHeader string
+	var gotBody []byte
+	var gotLength int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotContentType = r.Header.Get("Content-Type")
+		gotCustomHeader = r.Header.Get("X-Upload-Token")
+		gotLength = r.ContentLength
+		var err error
+		gotBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read upload body failed: %v", err)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	executor := newReadImageExecutor([]string{filePath})
+	result, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
+		SessionID: readImageSessionComputerUse,
+		FilePath:  filePath,
+		Action:    workerbase.ActionExport,
+		SignedURL: server.URL,
+		Headers: map[string]string{
+			"Content-Type":   "image/png",
+			"X-Upload-Token": "signed-tok-123",
+		},
+	})
+	if err != nil {
+		t.Fatalf("export failed: %v", err)
+	}
+	if gotContentType != "image/png" || gotCustomHeader != "signed-tok-123" {
+		t.Fatalf("export dropped headers: Content-Type=%q X-Upload-Token=%q", gotContentType, gotCustomHeader)
+	}
+	if gotLength != int64(len(content)) || string(gotBody) != string(content) {
+		t.Fatalf("unexpected exported body: len=%d body=%x", gotLength, gotBody)
+	}
+	if result.MIMEType != "image/png" || result.SizeBytes != int64(len(content)) {
+		t.Fatalf("unexpected export result: %#v", result)
+	}
+}
+
+func TestReadImageExecutorInvalidActionErrorMessage(t *testing.T) {
+	executor := newReadImageExecutor([]string{t.TempDir()})
+	_, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{
+		SessionID: readImageSessionComputerUse,
+		FilePath:  "/tmp/a.png",
+		Action:    "invalid",
+	})
+	assertCodedErrorCode(t, err, workerbase.CodeInvalidPayload)
+	if !strings.Contains(err.Error(), "action must be validate, read, or export") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
 func TestReadImageExecutorRejectsNonComputerUseSession(t *testing.T) {
 	executor := newReadImageExecutor([]string{t.TempDir()})
 	_, err := executor.Execute(context.Background(), workerbase.TerminalResourcePayload{

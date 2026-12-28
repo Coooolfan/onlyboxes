@@ -252,6 +252,9 @@ func RunTerminalRecovery(
 	counts := map[registryv1.TerminalSessionRecoveryResult_Status]int{}
 
 	for _, candidate := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
 		if candidate == nil {
 			continue
 		}
@@ -276,7 +279,7 @@ func RunTerminalRecovery(
 	}
 
 	orphanCleaned := 0
-	if hooks.CleanupOrphans != nil {
+	if hooks.CleanupOrphans != nil && ctx.Err() == nil {
 		orphanDiscovered, cleaned := hooks.CleanupOrphans(ctx, recoveredSessionIDs)
 		discovered += orphanDiscovered
 		orphanCleaned = cleaned

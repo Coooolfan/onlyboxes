@@ -22,6 +22,7 @@ type SessionPoolConfig[T any] struct {
 	State              func(T) *SessionState
 	OnDestroy          func(T)
 	OnRetire           func(string, T)
+	NeedsEvictCleanup  func(T) bool
 	Cleanup            func(T)
 }
 
@@ -36,10 +37,11 @@ type SessionPool[T any] struct {
 	activeSessionReservations int
 	preserveOnClose           bool
 
-	state     func(T) *SessionState
-	onDestroy func(T)
-	onRetire  func(string, T)
-	cleanup   func(T)
+	state             func(T) *SessionState
+	onDestroy         func(T)
+	onRetire          func(string, T)
+	needsEvictCleanup func(T) bool
+	cleanup           func(T)
 
 	stopCh    chan struct{}
 	doneCh    chan struct{}
@@ -57,6 +59,7 @@ func NewSessionPool[T any](cfg SessionPoolConfig[T]) *SessionPool[T] {
 		state:              cfg.State,
 		onDestroy:          cfg.OnDestroy,
 		onRetire:           cfg.OnRetire,
+		needsEvictCleanup:  cfg.NeedsEvictCleanup,
 		cleanup:            cfg.Cleanup,
 		stopCh:             make(chan struct{}),
 	}
@@ -250,30 +253,69 @@ func (p *SessionPool[T]) CleanupExpired(shouldExpire func(T, *SessionState) bool
 }
 
 func (p *SessionPool[T]) Evict(sessionID string) {
+	var toCleanup []T
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if session, ok := p.sessions[sessionID]; ok {
-		p.evictLocked(sessionID, session)
+		if p.evictLocked(sessionID, session) {
+			if p.needsEvictCleanup != nil && p.needsEvictCleanup(session) {
+				p.cleanupWG.Add(1)
+				toCleanup = append(toCleanup, session)
+			} else {
+				p.ReleaseReservationLocked(session)
+			}
+		}
+	}
+	p.mu.Unlock()
+	for _, session := range toCleanup {
+		p.RunCleanup(session)
 	}
 }
 
 func (p *SessionPool[T]) EvictOrphans(keep func(sessionID string, session T) bool) {
+	var toCleanup []T
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	for sessionID, session := range p.sessions {
 		if keep != nil && keep(sessionID, session) {
 			continue
 		}
-		p.evictLocked(sessionID, session)
+		if p.evictLocked(sessionID, session) {
+			if p.needsEvictCleanup != nil && p.needsEvictCleanup(session) {
+				p.cleanupWG.Add(1)
+				toCleanup = append(toCleanup, session)
+			} else {
+				p.ReleaseReservationLocked(session)
+			}
+		}
+	}
+	p.mu.Unlock()
+	for _, session := range toCleanup {
+		p.RunCleanup(session)
 	}
 }
 
-func (p *SessionPool[T]) evictLocked(sessionID string, session T) {
-	delete(p.sessions, sessionID)
-	if p.onDestroy != nil {
-		p.onDestroy(session)
+func (p *SessionPool[T]) evictLocked(sessionID string, session T) bool {
+	if p.closed {
+		return false
 	}
-	p.ReleaseReservationLocked(session)
+	st := p.state(session)
+	if st.Destroying || st.Inflight > 0 || !isSessionReady(st) {
+		return false
+	}
+	p.MarkDestroyingLocked(session)
+	p.RetireLocked(sessionID, session)
+	return true
+}
+
+func isSessionReady(st *SessionState) bool {
+	if st.Ready == nil {
+		return true
+	}
+	select {
+	case <-st.Ready:
+		return true
+	default:
+		return false
+	}
 }
 
 func (p *SessionPool[T]) Close() {

@@ -63,6 +63,7 @@ type terminalSessionManagerConfig struct {
 
 type terminalSessionManager struct {
 	pool             *workerbase.SessionPool[*terminalSession]
+	recoveryMu       sync.Mutex
 	backend          e2bBackend
 	template         string
 	lease            workerbase.LeasePolicy
@@ -169,7 +170,8 @@ func (m *terminalSessionManager) Execute(ctx context.Context, req workerbase.Ter
 	if err := m.syncSandboxTimeout(ctx, session); err != nil {
 		return workerbase.TerminalExecResult{}, m.handleSessionOpError(session.sessionID, err, "extend E2B sandbox timeout")
 	}
-	result, err := m.backend.Run(ctx, session.sandbox, command, m.outputLimitBytes)
+	sandbox := m.sessionSandbox(session)
+	result, err := m.backend.Run(ctx, sandbox, command, m.outputLimitBytes)
 	if err != nil {
 		return workerbase.TerminalExecResult{}, m.handleSessionOpError(session.sessionID, err, "")
 	}
@@ -432,11 +434,21 @@ func secondsUntil(target time.Time) int {
 	return seconds
 }
 
+func (m *terminalSessionManager) sessionSandbox(session *terminalSession) *e2b.Sandbox {
+	if m == nil || session == nil {
+		return nil
+	}
+	m.pool.Lock()
+	sandbox := session.sandbox
+	m.pool.Unlock()
+	return sandbox
+}
+
 func (m *terminalSessionManager) cleanupSession(session *terminalSession) {
 	if session == nil {
 		return
 	}
-	m.killSandbox(session.sandbox)
+	m.killSandbox(m.sessionSandbox(session))
 	m.pool.ReleaseReservation(session)
 }
 

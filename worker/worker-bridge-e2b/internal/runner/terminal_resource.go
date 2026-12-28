@@ -109,7 +109,8 @@ func (m *terminalSessionManager) resolveResource(
 	req workerbase.ValidatedResourceRequest,
 	headers map[string]string,
 ) (workerbase.TerminalResourceResult, error) {
-	probe, err := m.probeResource(ctx, session, req.FilePath)
+	sandbox := m.sessionSandbox(session)
+	probe, err := m.probeResource(ctx, sandbox, req.FilePath)
 	if err != nil {
 		return workerbase.TerminalResourceResult{}, err
 	}
@@ -123,7 +124,7 @@ func (m *terminalSessionManager) resolveResource(
 	case workerbase.ActionValidate:
 		return result, nil
 	case workerbase.ActionRead:
-		file, err := m.backend.ReadFile(ctx, session.sandbox, req.FilePath, int64(m.outputLimitBytes))
+		file, err := m.backend.ReadFile(ctx, sandbox, req.FilePath, int64(m.outputLimitBytes))
 		if errors.Is(err, e2b.ErrFileNotFound) {
 			return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(workerbase.CodeFileNotFound, "file not found")
 		}
@@ -141,7 +142,7 @@ func (m *terminalSessionManager) resolveResource(
 		if m.exportMaxBytes > 0 && probe.Size > int64(m.exportMaxBytes) {
 			return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(workerbase.CodeFileTooLarge, "file exceeds export limit")
 		}
-		if err := m.exportResource(ctx, session.sandbox, req.FilePath, req.SignedURL, headers); err != nil {
+		if err := m.exportResource(ctx, sandbox, req.FilePath, req.SignedURL, headers); err != nil {
 			return workerbase.TerminalResourceResult{}, err
 		}
 		return result, nil
@@ -150,14 +151,14 @@ func (m *terminalSessionManager) resolveResource(
 	}
 }
 
-func (m *terminalSessionManager) probeResource(ctx context.Context, session *terminalSession, filePath string) (workerbase.ResourceProbe, error) {
+func (m *terminalSessionManager) probeResource(ctx context.Context, sandbox *e2b.Sandbox, filePath string) (workerbase.ResourceProbe, error) {
 	encodedPath := base64.StdEncoding.EncodeToString([]byte(filePath))
 	script := `import base64,json,mimetypes,os; p=base64.b64decode("` + encodedPath + `").decode(); ` +
 		`print(json.dumps(({"error":"file_not_found","message":"file not found"} if not os.path.exists(p) else ` +
 		`({"error":"path_is_directory","message":"path is directory"} if os.path.isdir(p) else ` +
 		`{"mime_type":mimetypes.guess_type(p)[0] or "application/octet-stream","size_bytes":os.path.getsize(p)}))))`
 	command := "python3 -c '" + script + "'"
-	output, err := m.backend.Run(ctx, session.sandbox, command, 64*1024)
+	output, err := m.backend.Run(ctx, sandbox, command, 64*1024)
 	if err != nil {
 		return workerbase.ResourceProbe{}, err
 	}

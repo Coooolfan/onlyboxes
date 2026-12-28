@@ -34,6 +34,7 @@ const (
 	connectFlagCompressed = 0x01
 	connectFlagEndStream  = 0x02
 	connectCodeNotFound   = "not_found"
+	maxConnectFrameBytes  = 16 << 20 // 16 MiB
 )
 
 type Config struct {
@@ -396,6 +397,7 @@ func (c *Client) Run(
 	req.Header.Set("Content-Type", "application/connect+json")
 	req.Header.Set("Connect-Protocol-Version", "1")
 	req.Header.Set("Keepalive-Ping-Interval", "50")
+	applyConnectTimeoutHeader(ctx, req.Header)
 	c.applySandboxHeaders(req.Header, sandbox)
 
 	resp, err := c.sandboxHTTP.Do(req)
@@ -410,11 +412,17 @@ func (c *Client) Run(
 		}
 		return CommandResult{}, fmt.Errorf("start E2B command: %w", err)
 	}
+	mediaType, _, mediaErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if mediaErr != nil || !strings.EqualFold(mediaType, "application/connect+json") {
+		resp.Body.Close()
+		return CommandResult{}, fmt.Errorf("start E2B command: unexpected response content-type %q", resp.Header.Get("Content-Type"))
+	}
+	contentEncoding := resp.Header.Get("Connect-Content-Encoding")
 
 	var pid uint32
 	ended := false
 	defer func() {
-		if ended {
+		if ended || errors.Is(runErr, ErrSandboxNotFound) {
 			return
 		}
 		if err := c.stopProcess(sandbox, pid, tag); err != nil {
@@ -431,7 +439,7 @@ func (c *Client) Run(
 	stdout.limit = maxOutputBytes
 	stderr.limit = maxOutputBytes
 	for {
-		flags, msgBytes, err := readConnectFrame(resp.Body)
+		flags, msgBytes, err := readConnectFrame(resp.Body, contentEncoding)
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -447,6 +455,7 @@ func (c *Client) Run(
 			}
 			if endStream.Error != nil && (endStream.Error.Code != "" || endStream.Error.Message != "") {
 				if isConnectNotFound(endStream.Error) {
+					ended = true
 					return CommandResult{}, fmt.Errorf("%w: %v", ErrSandboxNotFound, endStream.Error)
 				}
 				return CommandResult{}, fmt.Errorf("receive E2B command output: %w", endStream.Error)
@@ -490,30 +499,58 @@ func (c *Client) Run(
 	return result, nil
 }
 
-func readConnectFrame(r io.Reader) (byte, []byte, error) {
+func readConnectFrame(r io.Reader, contentEncoding string) (byte, []byte, error) {
 	var header [5]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return 0, nil, err
 	}
 	flags := header[0]
 	length := binary.BigEndian.Uint32(header[1:5])
+	if uint64(length) > uint64(maxConnectFrameBytes) {
+		return 0, nil, fmt.Errorf("connect frame size %d exceeds limit %d", length, maxConnectFrameBytes)
+	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(r, payload); err != nil {
 		return 0, nil, err
 	}
 	if flags&connectFlagCompressed != 0 {
+		if !strings.EqualFold(strings.TrimSpace(contentEncoding), "gzip") {
+			return 0, nil, fmt.Errorf("unsupported connect content encoding %q", contentEncoding)
+		}
 		gz, err := gzip.NewReader(bytes.NewReader(payload))
 		if err != nil {
 			return 0, nil, fmt.Errorf("decompress connect frame: %w", err)
 		}
-		decompressed, err := io.ReadAll(gz)
-		_ = gz.Close()
+		decompressed, err := io.ReadAll(io.LimitReader(gz, int64(maxConnectFrameBytes)+1))
+		closeErr := gz.Close()
 		if err != nil {
 			return 0, nil, fmt.Errorf("decompress connect frame: %w", err)
+		}
+		if len(decompressed) > maxConnectFrameBytes {
+			return 0, nil, fmt.Errorf("decompressed connect frame exceeds limit %d", maxConnectFrameBytes)
+		}
+		if closeErr != nil {
+			return 0, nil, fmt.Errorf("decompress connect frame: %w", closeErr)
 		}
 		payload = decompressed
 	}
 	return flags, payload, nil
+}
+
+func applyConnectTimeoutHeader(ctx context.Context, header http.Header) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return
+	}
+	ms := remaining.Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	header.Set("Connect-Timeout-Ms", strconv.FormatInt(ms, 10))
 }
 
 func (c *Client) sendSignal(ctx context.Context, sandbox *Sandbox, selector envdProcessSelector, signal string) error {
@@ -531,6 +568,7 @@ func (c *Client) sendSignal(ctx context.Context, sandbox *Sandbox, selector envd
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Connect-Protocol-Version", "1")
+	applyConnectTimeoutHeader(ctx, req.Header)
 	c.applySandboxHeaders(req.Header, sandbox)
 
 	resp, err := c.sandboxHTTP.Do(req)

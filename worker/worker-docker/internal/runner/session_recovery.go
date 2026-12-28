@@ -20,6 +20,8 @@ func (m *terminalSessionManager) Recover(
 	ctx context.Context,
 	candidates []*registryv1.TerminalSessionRecoveryCandidate,
 ) []*registryv1.TerminalSessionRecoveryResult {
+	m.recoveryMu.Lock()
+	defer m.recoveryMu.Unlock()
 	return workerbase.RunTerminalRecovery(ctx, candidates, workerbase.TerminalRecoveryHooks{
 		ExecutorKind: "docker",
 		RecoverOne: func(ctx context.Context, sessionID string, leaseExpiresAt time.Time) (registryv1.TerminalSessionRecoveryResult_Status, int) {
@@ -29,16 +31,18 @@ func (m *terminalSessionManager) Recover(
 			forceRemoveContainer("terminalExec", terminalSessionResourceName(sessionID), terminalExecCleanupTimeout)
 		},
 		CleanupOrphans: func(ctx context.Context, recoveredSessionIDs map[string]struct{}) (int, int) {
+			if ctx.Err() != nil {
+				return 0, 0
+			}
 			expectedNames := make(map[string]struct{}, len(recoveredSessionIDs))
 			for sessionID := range recoveredSessionIDs {
 				expectedNames[terminalSessionResourceName(sessionID)] = struct{}{}
 			}
-			discovered, cleaned := m.cleanupOrphanContainers(ctx, expectedNames)
 			m.pool.EvictOrphans(func(_ string, session *terminalSession) bool {
 				_, expected := expectedNames[session.containerName]
 				return expected
 			})
-			return discovered, cleaned
+			return m.cleanupOrphanContainers(ctx, expectedNames)
 		},
 	})
 }
@@ -90,7 +94,7 @@ func (m *terminalSessionManager) recoverOneAttempt(
 			m.pool.Evict(sessionID)
 			return registryv1.TerminalSessionRecoveryResult_MISSING, false
 		}
-		return registryv1.TerminalSessionRecoveryResult_MISSING, true
+		return registryv1.TerminalSessionRecoveryResult_INVALID, true
 	}
 	parts := strings.SplitN(strings.TrimSpace(inspect.Stdout), "\t", 2)
 	if len(parts) != 2 {
@@ -204,12 +208,18 @@ func nonEmptyLines(value string) []string {
 }
 
 func (m *terminalSessionManager) cleanupOrphanContainers(ctx context.Context, expectedNames map[string]struct{}) (int, int) {
+	if ctx.Err() != nil {
+		return 0, 0
+	}
 	listed := runDockerCommand(ctx,
 		"ps", "-a",
 		"--filter", "label="+terminalExecSessionLabelKey,
 		"--filter", "label="+terminalExecSchemaLabelKey+"="+terminalExecSchemaVersion,
 		"--format", "{{.Names}}",
 	)
+	if ctx.Err() != nil {
+		return 0, 0
+	}
 	if listed.Err != nil || listed.ExitCode != 0 {
 		workerbase.Warnf("terminal recovery orphan discovery failed")
 		return 0, 0
@@ -217,6 +227,9 @@ func (m *terminalSessionManager) cleanupOrphanContainers(ctx context.Context, ex
 	discovered := 0
 	cleaned := 0
 	for _, line := range strings.Split(listed.Stdout, "\n") {
+		if ctx.Err() != nil {
+			break
+		}
 		name := strings.TrimSpace(line)
 		if !strings.HasPrefix(name, terminalExecContainerPrefix) {
 			continue
@@ -225,8 +238,31 @@ func (m *terminalSessionManager) cleanupOrphanContainers(ctx context.Context, ex
 		if _, expected := expectedNames[name]; expected {
 			continue
 		}
+		if m.isContainerProtected(name) {
+			continue
+		}
 		forceRemoveContainer("terminalExec", name, terminalExecCleanupTimeout)
 		cleaned++
 	}
 	return discovered, cleaned
+}
+
+func (m *terminalSessionManager) isContainerProtected(containerName string) bool {
+	m.pool.Lock()
+	defer m.pool.Unlock()
+	protected := false
+	m.pool.ForEachLocked(func(_ string, s *terminalSession) {
+		if s != nil && s.containerName == containerName {
+			protected = true
+		}
+	})
+	if protected {
+		return true
+	}
+	for _, s := range m.retiringVolumes {
+		if s != nil && s.containerName == containerName {
+			return true
+		}
+	}
+	return false
 }

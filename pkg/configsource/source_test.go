@@ -200,3 +200,61 @@ func TestFlattenDeterministicKeyCollision(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadEncodesNonFiniteFloatsInArraysAndTables(t *testing.T) {
+	writeTOML(t, "TEST_CONFIG_FILE", `
+scalar_nan = nan
+scalar_inf = inf
+scalar_ninf = -inf
+values = [1.5, nan, inf, -inf]
+nested = [[nan], [2.25, -inf]]
+
+[[metrics]]
+name = "latency"
+threshold = nan
+limit = inf
+`)
+
+	src := Load("TEST_", "TEST_CONFIG_FILE")
+
+	if got := src.Get("TEST_SCALAR_NAN"); got != "NaN" {
+		t.Fatalf("unexpected scalar_nan: %q", got)
+	}
+	if got := src.Get("TEST_SCALAR_INF"); got != "+Inf" {
+		t.Fatalf("unexpected scalar_inf: %q", got)
+	}
+	if got := src.Get("TEST_SCALAR_NINF"); got != "-Inf" {
+		t.Fatalf("unexpected scalar_ninf: %q", got)
+	}
+
+	rawValues, ok := src.Lookup("TEST_VALUES")
+	if !ok {
+		t.Fatal("expected TEST_VALUES key to be preserved instead of dropped")
+	}
+	if rawValues != `[1.5,"NaN","+Inf","-Inf"]` {
+		t.Fatalf("unexpected TEST_VALUES encoding: %q", rawValues)
+	}
+
+	rawNested, ok := src.Lookup("TEST_NESTED")
+	if !ok {
+		t.Fatal("expected TEST_NESTED key to be preserved instead of dropped")
+	}
+	if rawNested != `[["NaN"],[2.25,"-Inf"]]` {
+		t.Fatalf("unexpected TEST_NESTED encoding: %q", rawNested)
+	}
+
+	rawMetrics, ok := src.Lookup("TEST_METRICS")
+	if !ok {
+		t.Fatal("expected TEST_METRICS key to be preserved instead of dropped")
+	}
+	var metrics []map[string]any
+	if err := json.Unmarshal([]byte(rawMetrics), &metrics); err != nil {
+		t.Fatalf("unmarshal TEST_METRICS (%q): %v", rawMetrics, err)
+	}
+	wantMetrics := []map[string]any{
+		{"name": "latency", "threshold": "NaN", "limit": "+Inf"},
+	}
+	if !reflect.DeepEqual(metrics, wantMetrics) {
+		t.Fatalf("unexpected metrics:\nwant=%#v\ngot =%#v", wantMetrics, metrics)
+	}
+}

@@ -2,8 +2,10 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -351,7 +353,7 @@ func TestTerminalRecoveryAbandonsSessionAfterTwoDockerRetries(t *testing.T) {
 	results := manager.Recover(context.Background(), []*registryv1.TerminalSessionRecoveryCandidate{{
 		SessionId: "owner-a:session-retry-exhausted", LeaseExpiresUnixMs: time.Now().Add(time.Minute).UnixMilli(),
 	}})
-	if len(results) != 1 || results[0].GetStatus() != registryv1.TerminalSessionRecoveryResult_MISSING {
+	if len(results) != 1 || results[0].GetStatus() != registryv1.TerminalSessionRecoveryResult_INVALID {
 		t.Fatalf("unexpected recovery result: %#v", results)
 	}
 	if inspectCalls != terminalRecoveryDockerMaxAttempts {
@@ -399,4 +401,319 @@ func TestConcurrentTerminalRecoveryUsesOneReservation(t *testing.T) {
 	if manager.ActiveSessionCount() != 1 {
 		t.Fatalf("concurrent recovery reserved %d sessions, want 1", manager.ActiveSessionCount())
 	}
+}
+
+func TestTerminalRecoveryCanceledSkipsOrphanCleanupAndEviction(t *testing.T) {
+	original := runDockerCommand
+	t.Cleanup(func() { runDockerCommand = original })
+
+	sessionID := "owner-a:existing"
+	name := terminalSessionResourceName(sessionID)
+	psCalled := false
+	rmCalled := false
+	runDockerCommand = func(_ context.Context, args ...string) dockerCommandResult {
+		switch args[0] {
+		case "ps":
+			psCalled = true
+		case "rm":
+			rmCalled = true
+		}
+		return dockerCommandResult{ExitCode: 0}
+	}
+
+	manager := newTerminalSessionManager(terminalSessionManagerConfig{PreserveOnClose: true})
+	defer manager.Close()
+
+	ready := make(chan struct{})
+	close(ready)
+	manager.pool.Lock()
+	session := &terminalSession{
+		SessionState:   workerbase.SessionState{Ready: ready},
+		sessionID:      sessionID,
+		containerName:  name,
+		leaseExpiresAt: time.Now().Add(time.Minute),
+	}
+	manager.pool.PutLocked(sessionID, session)
+	manager.pool.ReserveCapacityLocked(session)
+	manager.pool.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	manager.Recover(ctx, nil)
+
+	if psCalled || rmCalled {
+		t.Fatalf("canceled recovery ran orphan docker commands: ps=%t rm=%t", psCalled, rmCalled)
+	}
+	if manager.ActiveSessionCount() != 1 {
+		t.Fatalf("canceled recovery evicted existing session: active=%d", manager.ActiveSessionCount())
+	}
+}
+
+func TestTerminalRecoveryProtectsInflightCreatingAndRetiringContainers(t *testing.T) {
+	original := runDockerCommand
+	t.Cleanup(func() { runDockerCommand = original })
+
+	inflightID := "owner-a:inflight"
+	creatingID := "owner-a:creating"
+	retiringID := "owner-a:retiring"
+	orphanName := terminalExecContainerPrefix + "orphan-only"
+
+	inflightName := terminalSessionResourceName(inflightID)
+	creatingName := terminalSessionResourceName(creatingID)
+	retiringName := terminalSessionResourceName(retiringID)
+
+	removed := map[string]bool{}
+	runDockerCommand = func(_ context.Context, args ...string) dockerCommandResult {
+		switch args[0] {
+		case "ps":
+			return dockerCommandResult{
+				ExitCode: 0,
+				Stdout: strings.Join([]string{
+					inflightName,
+					creatingName,
+					retiringName,
+					orphanName,
+				}, "\n") + "\n",
+			}
+		case "rm":
+			removed[args[len(args)-1]] = true
+			return dockerCommandResult{ExitCode: 0}
+		default:
+			t.Fatalf("unexpected docker command: %v", args)
+			return dockerCommandResult{ExitCode: 1}
+		}
+	}
+
+	manager := newTerminalSessionManager(terminalSessionManagerConfig{PreserveOnClose: true})
+	defer manager.Close()
+
+	closedReady := make(chan struct{})
+	close(closedReady)
+	openReady := make(chan struct{})
+
+	manager.pool.Lock()
+	inflightSession := &terminalSession{
+		SessionState:   workerbase.SessionState{Inflight: 1, Ready: closedReady},
+		sessionID:      inflightID,
+		containerName:  inflightName,
+		leaseExpiresAt: time.Now().Add(time.Minute),
+	}
+	creatingSession := &terminalSession{
+		SessionState:   workerbase.SessionState{Inflight: 0, Ready: openReady},
+		sessionID:      creatingID,
+		containerName:  creatingName,
+		leaseExpiresAt: time.Now().Add(time.Minute),
+	}
+	retiringSession := &terminalSession{
+		SessionState:   workerbase.SessionState{Ready: closedReady, Destroying: true},
+		sessionID:      retiringID,
+		containerName:  retiringName,
+		volumeKey:      strings.Repeat("b", 64),
+		volumeLease:    "lease-retiring",
+		leaseExpiresAt: time.Now().Add(time.Minute),
+	}
+	manager.pool.PutLocked(inflightID, inflightSession)
+	manager.pool.ReserveCapacityLocked(inflightSession)
+	manager.pool.PutLocked(creatingID, creatingSession)
+	manager.pool.ReserveCapacityLocked(creatingSession)
+	manager.retiringVolumes[retiringID] = retiringSession
+	manager.pool.Unlock()
+
+	manager.Recover(context.Background(), nil)
+
+	if !removed[orphanName] {
+		t.Fatalf("expected orphan container %s to be removed: %#v", orphanName, removed)
+	}
+	if removed[inflightName] || removed[creatingName] || removed[retiringName] {
+		t.Fatalf("orphan cleanup removed protected container: %#v", removed)
+	}
+	if manager.ActiveSessionCount() != 2 {
+		t.Fatalf("protected sessions were evicted: active=%d, want 2", manager.ActiveSessionCount())
+	}
+}
+
+func TestTerminalRecoveryEvictsVolumeBackedSessionViaRetiringVolumes(t *testing.T) {
+	originalDocker := runDockerCommand
+	originalRelease := releaseVolume
+	t.Cleanup(func() {
+		runDockerCommand = originalDocker
+		releaseVolume = originalRelease
+	})
+
+	sessionID := "owner-a:vol-evict"
+	name := terminalSessionResourceName(sessionID)
+	volumeKey := strings.Repeat("c", 64)
+
+	runDockerCommand = func(_ context.Context, args ...string) dockerCommandResult {
+		switch args[0] {
+		case "ps":
+			return dockerCommandResult{ExitCode: 0, Stdout: name + "\n"}
+		case "rm":
+			return dockerCommandResult{ExitCode: 0}
+		default:
+			return dockerCommandResult{ExitCode: 0}
+		}
+	}
+
+	failRelease := true
+	releasedLeases := 0
+	releaseVolume = func(_ context.Context, _ string) error {
+		if failRelease {
+			return errors.New("sync failed")
+		}
+		releasedLeases++
+		return nil
+	}
+
+	manager := newTerminalSessionManager(terminalSessionManagerConfig{PreserveOnClose: true})
+	defer manager.Close()
+
+	ready := make(chan struct{})
+	close(ready)
+	manager.pool.Lock()
+	session := &terminalSession{
+		SessionState:   workerbase.SessionState{Ready: ready},
+		sessionID:      sessionID,
+		containerName:  name,
+		volumeKey:      volumeKey,
+		volumeLease:    "lease-1",
+		leaseExpiresAt: time.Now().Add(time.Minute),
+	}
+	manager.pool.PutLocked(sessionID, session)
+	manager.pool.ReserveCapacityLocked(session)
+	manager.pool.Unlock()
+
+	// Evict via recovery with no candidates while volume release fails.
+	manager.Recover(context.Background(), nil)
+
+	if manager.ActiveSessionCount() != 1 {
+		t.Fatalf("expected capacity reservation held while volume release pending, active=%d", manager.ActiveSessionCount())
+	}
+	var coded *workerbase.CodedError
+	if _, _, err := manager.claimSession(sessionID, time.Now().Add(time.Minute), true, volumeKey); !errors.As(err, &coded) || coded.Code() != workerbase.CodeSessionBusy {
+		t.Fatalf("expected CodeSessionBusy while retiringVolumes tracks session, got %v", err)
+	}
+
+	// Once release succeeds, janitor retry clears retiringVolumes and releases reservation.
+	failRelease = false
+	manager.releaseUnusedVolumes()
+	if releasedLeases != 1 || manager.ActiveSessionCount() != 0 {
+		t.Fatalf("expected volume released and reservation freed: released=%d active=%d", releasedLeases, manager.ActiveSessionCount())
+	}
+}
+
+func TestTerminalSessionNonCreatorAwaitReadyReleasesInflightWhenInactive(t *testing.T) {
+	original := runDockerCommand
+	t.Cleanup(func() { runDockerCommand = original })
+
+	runDockerCommand = func(_ context.Context, _ ...string) dockerCommandResult {
+		return dockerCommandResult{ExitCode: 0}
+	}
+
+	manager := newTerminalSessionManager(terminalSessionManagerConfig{
+		SessionMaxInflight: 4,
+	})
+	defer manager.Close()
+
+	ready := make(chan struct{})
+	session := &terminalSession{
+		SessionState:   workerbase.SessionState{Inflight: 1, Ready: ready},
+		sessionID:      "owner-a:non-creator-inactive",
+		containerName:  terminalSessionResourceName("owner-a:non-creator-inactive"),
+		leaseExpiresAt: time.Now().Add(time.Minute),
+	}
+	manager.pool.Lock()
+	manager.pool.PutLocked(session.sessionID, session)
+	manager.pool.ReserveCapacityLocked(session)
+	manager.pool.Unlock()
+
+	// Non-creator waiter claims the session (Inflight becomes 2) and waits on Ready.
+	claimed, created, err := manager.claimSession(session.sessionID, time.Now().Add(time.Minute), false, "")
+	if err != nil || created || claimed != session {
+		t.Fatalf("claimSession failed: claimed=%v created=%t err=%v", claimed, created, err)
+	}
+
+	waitErrCh := make(chan error, 1)
+	go func() {
+		waitErrCh <- manager.awaitSessionReady(context.Background(), claimed, false)
+	}()
+
+	// Creator releases and destroys the session (Inflight drops 2 -> 1, Destroying=true), then closes Ready.
+	manager.pool.ReleaseAndDestroy(session.sessionID)
+	close(ready)
+
+	err = <-waitErrCh
+	var coded *workerbase.CodedError
+	if !errors.As(err, &coded) || coded.Code() != workerbase.CodeSessionNotFound {
+		t.Fatalf("expected CodeSessionNotFound, got %v", err)
+	}
+
+	manager.pool.Lock()
+	inflight := session.Inflight
+	_, stillInPool := manager.pool.GetLocked(session.sessionID)
+	manager.pool.Unlock()
+	if inflight != 0 || stillInPool || manager.ActiveSessionCount() != 0 {
+		t.Fatalf("non-creator leaked inflight or session: inflight=%d stillInPool=%t active=%d", inflight, stillInPool, manager.ActiveSessionCount())
+	}
+}
+
+func TestTerminalSessionConcurrentCreateAndRecoveryContainerIPRace(t *testing.T) {
+	original := runDockerCommand
+	t.Cleanup(func() { runDockerCommand = original })
+
+	sessionID := "owner-a:race-ip"
+	name := terminalSessionResourceName(sessionID)
+	hash := workerbase.SessionIDHash(sessionID)
+
+	createReadyToFinish := make(chan struct{})
+	inInspectIP := make(chan struct{}, 1)
+	runDockerCommand = func(_ context.Context, args ...string) dockerCommandResult {
+		joined := strings.Join(args, " ")
+		switch {
+		case args[0] == "create" || args[0] == "start" || args[0] == "rm" || args[0] == "exec":
+			return dockerCommandResult{ExitCode: 0}
+		case args[0] == "inspect" && strings.Contains(joined, "NetworkSettings.Networks"):
+			select {
+			case inInspectIP <- struct{}{}:
+			default:
+			}
+			<-createReadyToFinish
+			return dockerCommandResult{ExitCode: 0, Stdout: "172.20.0.15\n"}
+		case args[0] == "inspect":
+			return dockerCommandResult{ExitCode: 0, Stdout: fmt.Sprintf("{\"%s\":\"%s\",\"%s\":\"1\"}\trunning\n", terminalExecSessionLabelKey, hash, terminalExecSchemaLabelKey)}
+		case strings.Contains(joined, "label="+terminalExecSessionLabelKey+"="+hash):
+			return dockerCommandResult{ExitCode: 0, Stdout: name + "\n"}
+		case args[0] == "ps":
+			return dockerCommandResult{ExitCode: 0, Stdout: name + "\n"}
+		default:
+			return dockerCommandResult{ExitCode: 0}
+		}
+	}
+
+	manager := newTerminalSessionManager(terminalSessionManagerConfig{
+		DockerNetwork:      terminalProxyDockerNetwork,
+		PreserveOnClose:    true,
+		SessionMaxInflight: 2,
+	})
+	defer manager.Close()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = manager.Execute(context.Background(), workerbase.TerminalExecPayload{
+			Command:         "echo ok",
+			SessionID:       sessionID,
+			CreateIfMissing: true,
+		})
+	}()
+	<-inInspectIP
+	close(createReadyToFinish)
+	go func() {
+		defer wg.Done()
+		manager.Recover(context.Background(), []*registryv1.TerminalSessionRecoveryCandidate{{
+			SessionId: sessionID, LeaseExpiresUnixMs: time.Now().Add(time.Minute).UnixMilli(),
+		}})
+	}()
+	wg.Wait()
 }
