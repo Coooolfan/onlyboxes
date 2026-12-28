@@ -168,4 +168,24 @@ describe('docs routing', () => {
     expect(await view.findByRole('heading', { name: 'Page not found' })).toBeInTheDocument()
     await waitFor(() => expect(view.getByTestId('location')).toHaveTextContent('/404'))
   })
+
+  it('links mcp-tools override anchor to the exact rehype-slug heading id in console-config', async () => {
+    const mcpView = renderRoutes('/en/docs/mcp-tools')
+    expect(await mcpView.findByRole('heading', { name: 'MCP Tools Reference' })).toBeInTheDocument()
+
+    const overrideLink = mcpView
+      .getAllByRole('link', { name: 'Console Configuration' })
+      .find((link) => link.getAttribute('href')?.includes('#'))
+    expect(overrideLink).toHaveAttribute(
+      'href',
+      '/en/docs/console-config#tool-description--parameter-overrides',
+    )
+    mcpView.unmount()
+
+    const configView = renderRoutes('/en/docs/console-config')
+    expect(await configView.findByRole('heading', { name: 'Console Configuration' })).toBeInTheDocument()
+    const targetHeading = configView.container.querySelector('#tool-description--parameter-overrides')
+    expect(targetHeading).not.toBeNull()
+    expect(targetHeading?.textContent).toBe('Tool description / parameter overrides')
+  })
 })

@@ -1169,7 +1169,7 @@ Console 在后台调度支持持久化存储的 Worker 初始化卷。新卷的�
 | `400` | `invalid_request` | 请求体非法，或包含额外字段 |
 | `400` | `invalid_volume_id` | 卷名不符合约束 |
 | `401` | — | Bearer Token 缺失或无效 |
-| `409` | `volume_not_ready` | 同名卷正在删除 |
+| `409` | `volume_not_ready` | 同名卷处于 `deleting` 或 `recovery_required` |
 | `500` | `volume_operation_failed` | Console 未能保存或读取卷记录 |
 | `503` | `volume_unavailable` | Console 未配置卷存储且卷不存在，或卷服务不可用 |
 
@@ -1237,11 +1237,11 @@ Console 在后台调度支持持久化存储的 Worker 初始化卷。新卷的�
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `volume_id` | string | 当前账号的卷名 |
-| `status` | string | `creating` 正在初始化，`ready` 已就绪，`deleting` 正在清理。已就绪的卷在空闲时可挂载 |
-| `size_bytes` | int | 建卷时记录的逻辑容量，单位为字节。创建中省略，就绪和删除中均返回 |
+| `status` | string | `creating` 正在初始化，`ready` 已就绪，`deleting` 正在清理，`recovery_required` 暂停重试并等待人工恢复。已就绪的卷在空闲时可挂载 |
+| `size_bytes` | int | 建卷时记录的逻辑容量，单位为字节。初始化完成前省略 |
 | `created_at` | string | 创建时间，RFC3339 |
 | `updated_at` | string | 最近一次更新记录的时间，RFC3339 |
-| `error_code` | string | 可选。最近一次后台操作的错误码。`volume_manual_recovery_required` 表示执行操作的 Worker 已移除，Console 已暂停重试。参见[管理员手动恢复卷](/zh-CN/docs/persistent-storage)。 |
+| `error_code` | string | 可选。最近一次后台操作的错误码。执行操作的 Worker 移除后，卷会进入 `recovery_required` 并返回 `volume_manual_recovery_required`。参见[管理员手动恢复卷](/zh-CN/docs/persistent-storage)。 |
 
 **错误码**
 
@@ -1280,7 +1280,7 @@ Console 在后台调度支持持久化存储的 Worker 初始化卷。新卷的�
 | `401` | — | Bearer Token 缺失或无效 |
 | `404` | `volume_not_found` | 当前账号下没有该卷，或已完成删除 |
 | `409` | `volume_in_use` | 卷仍被挂载，或仍有待完成的挂载 |
-| `409` | `volume_not_ready` | 卷仍在创建 |
+| `409` | `volume_not_ready` | 卷处于 `creating` 或 `recovery_required` |
 | `500` | `volume_operation_failed` | Console 未能读取或更新卷记录 |
 | `503` | `volume_unavailable` | 卷服务不可用，或 Console 无法让 Worker 确认卷已释放 |
 

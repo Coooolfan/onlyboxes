@@ -28,11 +28,38 @@ function renderSeoHead(seo) {
   ].filter(Boolean).join('\n    ')
 }
 
+function replaceRequired(source, pattern, replacement, label) {
+  let matched = false
+  const result = source.replace(pattern, () => {
+    matched = true
+    return replacement
+  })
+  if (!matched) {
+    throw new Error(`Prerender template is missing required placeholder: ${label}`)
+  }
+  return result
+}
+
 function renderDocument({ appHtml, seo }) {
-  return template
-    .replace(/<html lang="[^"]*">/, () => `<html lang="${escapeMarkup(seo.lang)}">`)
-    .replace(/<title>[\s\S]*?<\/title>/, () => renderSeoHead(seo))
-    .replace('<div id="root"></div>', () => `<div id="root">${appHtml}</div>`)
+  let html = replaceRequired(
+    template,
+    /<html lang="[^"]*">/,
+    `<html lang="${escapeMarkup(seo.lang)}">`,
+    '<html lang="...">',
+  )
+  html = replaceRequired(
+    html,
+    /<title>[\s\S]*?<\/title>/,
+    renderSeoHead(seo),
+    '<title>...</title>',
+  )
+  html = replaceRequired(
+    html,
+    '<div id="root"></div>',
+    `<div id="root">${appHtml}</div>`,
+    '<div id="root"></div>',
+  )
+  return html
 }
 
 function renderRedirectDocument(page) {

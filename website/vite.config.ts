@@ -49,6 +49,46 @@ function syncSharedPublicAssetsPlugin(): Plugin {
   let publicDir = path.resolve(import.meta.dirname, 'public')
   let enabled = true
 
+  const copyAsset = (sourceFile: string, targetFile: string) => {
+    if (!fs.existsSync(sourceFile) || !fs.statSync(sourceFile).isFile()) {
+      throw new Error(`Missing shared public asset source: ${sourceFile}`)
+    }
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true })
+    fs.copyFileSync(sourceFile, targetFile)
+  }
+
+  const cleanStaleDocsAssets = (docsAssetsDir: string, expectedFiles: Set<string>) => {
+    if (!fs.existsSync(docsAssetsDir)) return
+    const pruneDir = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const entryPath = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          pruneDir(entryPath)
+          if (fs.readdirSync(entryPath).length === 0) {
+            fs.rmdirSync(entryPath)
+          }
+        } else if (!expectedFiles.has(path.resolve(entryPath))) {
+          fs.rmSync(entryPath, { force: true })
+        }
+      }
+    }
+    pruneDir(docsAssetsDir)
+  }
+
+  const syncAllAssets = () => {
+    const docsAssetsDir = path.resolve(publicDir, 'docs-assets')
+    const expectedDocsAssets = new Set<string>()
+    for (const [publicPath, sourcePath] of SHARED_PUBLIC_ASSETS) {
+      const sourceFile = path.resolve(rootDir, sourcePath)
+      const targetFile = path.resolve(publicDir, ...publicPath.split('/'))
+      copyAsset(sourceFile, targetFile)
+      if (targetFile.startsWith(`${docsAssetsDir}${path.sep}`)) {
+        expectedDocsAssets.add(targetFile)
+      }
+    }
+    cleanStaleDocsAssets(docsAssetsDir, expectedDocsAssets)
+  }
+
   return {
     name: 'sync-shared-public-assets',
     configResolved(config) {
@@ -58,15 +98,29 @@ function syncSharedPublicAssetsPlugin(): Plugin {
     },
     buildStart() {
       if (!enabled) return
+      syncAllAssets()
+    },
+    configureServer(server) {
+      if (!enabled) return
+      const sourceToTarget = new Map<string, string>()
       for (const [publicPath, sourcePath] of SHARED_PUBLIC_ASSETS) {
         const sourceFile = path.resolve(rootDir, sourcePath)
-        if (!fs.existsSync(sourceFile) || !fs.statSync(sourceFile).isFile()) {
-          throw new Error(`Missing shared public asset source: ${sourceFile}`)
-        }
-        const targetFile = path.join(publicDir, ...publicPath.split('/'))
-        fs.mkdirSync(path.dirname(targetFile), { recursive: true })
-        fs.copyFileSync(sourceFile, targetFile)
+        const targetFile = path.resolve(publicDir, ...publicPath.split('/'))
+        sourceToTarget.set(sourceFile, targetFile)
       }
+      server.watcher.add(Array.from(sourceToTarget.keys()))
+
+      const handleSourceChange = (changedFile: string) => {
+        const resolvedChanged = path.resolve(changedFile)
+        const targetFile = sourceToTarget.get(resolvedChanged)
+        if (!targetFile) return
+        if (!fs.existsSync(resolvedChanged) || !fs.statSync(resolvedChanged).isFile()) return
+        copyAsset(resolvedChanged, targetFile)
+        server.ws.send({ type: 'full-reload' })
+      }
+
+      server.watcher.on('change', handleSourceChange)
+      server.watcher.on('add', handleSourceChange)
     },
   }
 }

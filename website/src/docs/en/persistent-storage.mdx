@@ -110,7 +110,7 @@ Key operational boundaries:
 ## Manually recover a blocked volume
 
 - **Original Worker is temporarily offline**: Reconnect it with its original Worker ID and runtime directory, then end the active session or wait for its lease to expire so it can sync and release the volume automatically. No manual recovery is needed.
-- **Original Worker has retired**: Follow the steps below to confirm writes have stopped and clear the stale S3 marker. For a `ready` volume with no unresolved rows in `persistent_volume_mount_attempts`, clearing the S3 marker and removing the retired Worker from Console is sufficient—**no Console database edit is required**. Stop Console and run the recovery SQL below only if unresolved mount attempts remain or the volume is stuck in `creating` / `deleting` with `volume_manual_recovery_required`.
+- **Original Worker has retired**: Follow the steps below to confirm writes have stopped and clear the stale S3 marker. For a `ready` volume with no unresolved rows in `persistent_volume_mount_attempts`, clearing the S3 marker and removing the retired Worker from Console is sufficient—**no Console database edit is required**. Stop Console and run the recovery SQL below only if unresolved mount attempts remain or the volume is in `recovery_required` (`volume_manual_recovery_required`).
 
 ### Pre-checks and cleanup
 
@@ -148,21 +148,24 @@ COMMIT;
 
 Restart Console and connect a Worker using the original S3 backend. Start a new session with the affected account and the same `volume_id` (omitting the old `session_id`) to verify files in `/workspace`, or call the delete API and confirm the details endpoint eventually returns `404`.
 
-### Recover a `creating` or `deleting` volume
+### Recover a `recovery_required` volume
 
-After completing the pre-checks and backups, confirm Console is pointing to the original S3 backend and handle existing objects by status:
+After completing the pre-checks and backups, confirm Console is pointing to the original S3 backend and choose the target state to resume:
 
-- **`deleting`**: Keep remaining objects under the prefix so the Worker can finish deleting them.
-- **`creating`**: If no data exists under the prefix, the Worker will initialize the volume; if data exists, confirm ext4 initialization completed before resuming. If initialization was partial, keep your backup and clear the volume prefix only after confirming the data can be discarded.
+- **Resume deletion (`'deleting'`)**: Keep remaining objects under the prefix so the Worker can finish deleting them.
+- **Resume creation (`'creating'`)**: If no data exists under the prefix, the Worker will initialize the volume; if data exists, confirm ext4 initialization completed before resuming. If initialization was partial, keep your backup and clear the volume prefix only after confirming the data can be discarded.
 
-Keep Console stopped, replace the account ID, volume name, and original Worker node ID in the SQL below, confirm it returns `1`, and restart Console. The background task will schedule a Worker to finish the operation (`ready` on creation, `404` on deletion):
+Keep Console stopped, replace the target status (`'creating'` or `'deleting'`), account ID, volume name, and original Worker node ID in the SQL below, confirm it returns `1`, and restart Console. The background task will schedule a Worker to finish the operation (`ready` on creation, `404` on deletion):
 
 ```sql
 BEGIN IMMEDIATE;
 UPDATE persistent_volumes
-SET operation_node = '', operation_until_unix_ms = 0, last_error = ''
+SET status = 'creating', -- or 'deleting'
+    operation_node = '',
+    operation_until_unix_ms = 0,
+    last_error = ''
 WHERE owner_id = 'acc_example' AND volume_id = 'project'
-  AND status IN ('creating', 'deleting')
+  AND status = 'recovery_required'
   AND operation_node = 'old-worker-id'
   AND last_error = 'volume_manual_recovery_required'
   AND operation_until_unix_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000
