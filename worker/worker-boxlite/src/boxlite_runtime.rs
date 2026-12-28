@@ -665,7 +665,10 @@ async fn run_command_in_box(
         output_drain_grace(deadline_unix_ms),
     )
     .await;
-    append_execution_error_message(&mut stderr.output, execution_result.error_message.as_deref());
+    append_execution_error_message(
+        &mut stderr.output,
+        execution_result.error_message.as_deref(),
+    );
 
     Ok(CollectedExecOutput {
         stdout: stdout.output,
@@ -1189,7 +1192,8 @@ mod tests {
             )),
             0,
         );
-        let empty_collector = StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None, 0);
+        let empty_collector =
+            StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None, 0);
 
         let (stdout, stderr) =
             finish_stream_collectors(stdout_collector, empty_collector, Duration::ZERO).await;

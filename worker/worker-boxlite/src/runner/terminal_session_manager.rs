@@ -4211,7 +4211,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_orphan_cleanup_evicts_idle_and_skips_active_pending_destroying_and_retiring() {
+    async fn recovery_orphan_cleanup_evicts_idle_and_skips_active_pending_destroying_and_retiring()
+    {
         let backend = MockBackend::new();
         let manager = manager_with_limit(backend.clone(), 2);
         let lease = add_duration(SystemTime::now(), Duration::from_secs(60));
@@ -4351,9 +4352,8 @@ mod tests {
             },
             backend.clone(),
         );
-        let future_ms = boxlite_runtime::system_time_to_unix_ms(
-            SystemTime::now() + Duration::from_secs(60),
-        );
+        let future_ms =
+            boxlite_runtime::system_time_to_unix_ms(SystemTime::now() + Duration::from_secs(60));
 
         manager.seed_session("ephem-gone", "box-ephem-gone").await;
         let mut vol_req = exec_req("vol-gone", "echo hi", true);
@@ -4410,9 +4410,8 @@ mod tests {
             b.recovery_blocked = AtomicBool::new(true);
         });
         let manager = manager_with_limit(backend.clone(), 2);
-        let future_ms = boxlite_runtime::system_time_to_unix_ms(
-            SystemTime::now() + Duration::from_secs(60),
-        );
+        let future_ms =
+            boxlite_runtime::system_time_to_unix_ms(SystemTime::now() + Duration::from_secs(60));
 
         // 1. Existing in-flight session where backend returns Ok(None)
         manager
@@ -4481,7 +4480,10 @@ mod tests {
 
         backend.create_blocked.store(false, Ordering::SeqCst);
         backend.create_gate.open();
-        create_task.await.unwrap().expect("pending creation completes");
+        create_task
+            .await
+            .unwrap()
+            .expect("pending creation completes");
 
         manager.close().await;
     }
@@ -4493,7 +4495,11 @@ mod tests {
             b.recovery_outcomes = Mutex::new(HashMap::from([
                 (
                     "inflight-ok".to_owned(),
-                    Ok(Some(("box-inflight".to_owned(), String::new(), String::new()))),
+                    Ok(Some((
+                        "box-inflight".to_owned(),
+                        String::new(),
+                        String::new(),
+                    ))),
                 ),
                 (
                     "vol-session".to_owned(),
@@ -4505,7 +4511,9 @@ mod tests {
                 ),
                 (
                     "backend-err".to_owned(),
-                    Err(TerminalOperationError::ExecutionFailed("inspect boom".into())),
+                    Err(TerminalOperationError::ExecutionFailed(
+                        "inspect boom".into(),
+                    )),
                 ),
             ]));
         });
@@ -4611,7 +4619,9 @@ mod tests {
         // Volume session restored volume metadata accurately.
         {
             let sessions = manager.sessions.lock().await;
-            let vol = sessions.get("vol-session").expect("volume session recovered");
+            let vol = sessions
+                .get("vol-session")
+                .expect("volume session recovered");
             assert_eq!(vol.box_id, "box-vol");
             assert_eq!(vol.volume_key, vol_key);
             assert_eq!(vol.volume_lease, "lease-vol");
