@@ -9,12 +9,12 @@ export default function DocsIndexPage() {
   return (
     <div
       className={`flex min-h-screen items-center justify-center px-6 transition-colors duration-300 ${
-        isDark ? 'bg-black text-white selection:bg-neutral-800' : 'bg-white text-black selection:bg-neutral-200'
+        isDark ? 'bg-neutral-950 text-white selection:bg-neutral-800' : 'bg-white text-black selection:bg-neutral-200'
       }`}
     >
       <div
         className={`w-full max-w-3xl rounded-3xl border p-10 shadow-xl transition-colors duration-300 ${
-          isDark ? 'border-neutral-900 bg-neutral-950' : 'border-neutral-200 bg-white'
+          isDark ? 'border-neutral-800 bg-neutral-900/50' : 'border-neutral-200 bg-white'
         }`}
       >
         <div className="mb-6 flex items-center gap-3 text-sm font-semibold tracking-[0.18em] uppercase text-neutral-500">

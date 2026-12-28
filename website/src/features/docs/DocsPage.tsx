@@ -12,6 +12,7 @@ import {
 } from './registry'
 import { mdxComponents } from './mdx-components'
 import { useSiteContext } from '../site/SiteContext'
+import { CommunityMenu } from '../site/CommunityMenu'
 
 interface TocItem {
   id: string
@@ -30,14 +31,12 @@ const docsCopy = {
     docs: 'Docs',
     menu: 'Menu',
     onThisPage: 'On this page',
-    languageSwitch: 'Language',
     github: 'GitHub',
   },
   'zh-CN': {
     docs: '文档',
     menu: '目录',
     onThisPage: '本页内容',
-    languageSwitch: '语言',
     github: 'GitHub',
   },
 } as const
@@ -343,7 +342,7 @@ export function DocsPage({ entry }: { entry: DocEntry }) {
 
   const alternateHref = getAlternateDocHref(locale, currentSlug)
 
-  const headerBtnClass = `inline-flex items-center gap-2 rounded px-3 py-2 text-sm font-medium transition-colors duration-300 ${
+  const headerBtnClass = `items-center gap-2 rounded px-3 py-2 text-sm font-medium transition-colors duration-300 ${
     isDark
       ? 'text-neutral-400 hover:text-white'
       : 'text-neutral-500 hover:text-black'
@@ -353,12 +352,12 @@ export function DocsPage({ entry }: { entry: DocEntry }) {
     <div
       data-docs-theme={isDark ? 'dark' : 'light'}
       className={`min-h-screen transition-colors duration-300 ${
-        isDark ? 'bg-black text-white selection:bg-neutral-800' : 'bg-white text-black selection:bg-neutral-200'
+        isDark ? 'bg-neutral-950 text-white selection:bg-neutral-800' : 'bg-white text-black selection:bg-neutral-200'
       }`}
     >
       <header
         className={`sticky top-0 z-40 border-b backdrop-blur-sm transition-colors duration-300 ${
-          isDark ? 'border-neutral-900 bg-black/90' : 'border-neutral-100 bg-white/90'
+          isDark ? 'border-neutral-900 bg-neutral-950/90' : 'border-neutral-100 bg-white/90'
         }`}
       >
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-4 sm:px-6 lg:px-8">
@@ -395,12 +394,12 @@ export function DocsPage({ entry }: { entry: DocEntry }) {
             <Link
               to={alternateHref}
               aria-label={docsLocaleLabels[targetLocale]}
-              className={headerBtnClass}
+              className={`inline-flex ${headerBtnClass}`}
             >
               <Languages className="h-4 w-4" />
               <span className="hidden sm:inline">{docsLocaleLabels[targetLocale]}</span>
-              <span className="sm:hidden">{copy.languageSwitch}</span>
             </Link>
+            <CommunityMenu isDark={isDark} locale={locale} />
             <a
               href="https://github.com/Coooolfan/onlyboxes"
               target="_blank"
@@ -413,10 +412,11 @@ export function DocsPage({ entry }: { entry: DocEntry }) {
             <button
               type="button"
               onClick={() => setIsMenuOpen(true)}
-              className={`lg:hidden ${headerBtnClass}`}
+              aria-label={copy.menu}
+              className={`inline-flex lg:hidden ${headerBtnClass}`}
             >
               <List className="h-4 w-4" />
-              {copy.menu}
+              <span className="hidden sm:inline">{copy.menu}</span>
             </button>
           </div>
         </div>
@@ -453,7 +453,7 @@ export function DocsPage({ entry }: { entry: DocEntry }) {
         <div className="fixed inset-0 z-50 bg-neutral-950/50 backdrop-blur-sm lg:hidden">
           <div
             className={`ml-auto h-full w-full max-w-sm p-6 shadow-2xl transition-colors duration-300 ${
-              isDark ? 'bg-black' : 'bg-white'
+              isDark ? 'bg-neutral-950' : 'bg-white'
             }`}
           >
             <div className="mb-6 flex items-center justify-between">

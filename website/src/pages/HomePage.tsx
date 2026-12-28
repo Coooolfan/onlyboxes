@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { BookOpen, Github, Languages, Moon, Sun } from 'lucide-react'
 import { useSiteContext } from '../features/site/SiteContext'
+import { CommunityMenu } from '../features/site/CommunityMenu'
 import { CopyButton } from '../features/site/CopyButton'
 import { ArchitectureDiagram } from '../features/site/Diagrams'
 import { docsLocaleLabels, getDocsRootHref, getOtherDocsLocale } from '../features/docs/registry'
@@ -87,7 +88,7 @@ function HomePage() {
   return (
     <div
       className={`relative flex min-h-screen flex-col overflow-hidden font-sans ${
-        isDark ? 'bg-black text-white selection:bg-neutral-800' : 'bg-white text-black selection:bg-neutral-200'
+        isDark ? 'bg-neutral-950 text-white selection:bg-neutral-800' : 'bg-white text-black selection:bg-neutral-200'
       } transition-colors duration-300`}
     >
       <header
@@ -109,6 +110,7 @@ function HomePage() {
           >
             {isDark ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
           </button>
+          <CommunityMenu isDark={isDark} locale={locale} />
           <button
             onClick={() => setLocale(targetLocale)}
             className={`flex items-center gap-2 rounded-md px-3 py-2 text-sm font-medium ${

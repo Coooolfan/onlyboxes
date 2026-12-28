@@ -6,6 +6,11 @@ Onlyboxes is a self-hosted code execution sandbox platform for individuals and s
 
 It uses a control-plane (`console`) and execution-plane (`worker`) architecture, and exposes both REST APIs and MCP tools.
 
+## Community / 社区
+
+- Join the QQ group / 加入 QQ 群：[1141980470](https://qm.qq.com/q/CdFn5zRvgY)
+- Join the Discord server / 加入 Discord 服务器：[discord.gg/9SHVn5WkAw](https://discord.gg/9SHVn5WkAw)
+
 ## Key Features
 
 - Self-hosted all components: control node (`console`) + worker nodes (`worker`)
@@ -18,6 +23,8 @@ It uses a control-plane (`console`) and execution-plane (`worker`) architecture,
   - `pythonExec`: Python code execution
   - `terminalExec`: stateful terminal sessions
   - `readImage`: model-readable images
+- Public preview: stable subdomain URLs for sandbox HTTP services
+- Persistent volumes: S3-backed `/workspace` volumes with cross-worker handoff
 - REST API: all MCP tools also available via HTTP + async task API
 
 > [!WARNING]
