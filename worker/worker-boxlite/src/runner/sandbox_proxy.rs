@@ -255,6 +255,10 @@ fn sanitize_header(data: &[u8]) -> Result<(Vec<u8>, String), u16> {
 }
 
 fn verify_token(key: &[u8], token: &str) -> Result<RouteClaims, ()> {
+    verify_token_at(key, token, SystemTime::now())
+}
+
+fn verify_token_at(key: &[u8], token: &str, now: SystemTime) -> Result<RouteClaims, ()> {
     if token.len() > 4096 {
         return Err(());
     }
@@ -274,7 +278,7 @@ fn verify_token(key: &[u8], token: &str) -> Result<RouteClaims, ()> {
         .decode(payload)
         .map_err(|_| ())?;
     let claims: RouteClaims = serde_json::from_slice(&payload).map_err(|_| ())?;
-    let now = boxlite_runtime::now_unix_ms();
+    let now = boxlite_runtime::try_system_time_to_unix_ms(now).ok_or(())?;
     if claims.worker_id.trim().is_empty()
         || claims.session_id.trim().is_empty()
         || claims.port == 0
@@ -338,6 +342,22 @@ mod tests {
         assert_eq!(claims.worker_id, "worker-a");
         assert_eq!(claims.session_id, "obx:owner:session");
         assert_eq!(claims.port, 8080);
+    }
+
+    #[test]
+    fn verify_token_fails_closed_on_pre_epoch_clock_and_expiry_boundary() {
+        let key = derive_key("worker-secret").unwrap();
+        let token = signed_token(&key, 1_000);
+
+        let pre_epoch = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
+        assert!(verify_token_at(&key, &token, pre_epoch).is_err());
+
+        let exact_expiry = SystemTime::UNIX_EPOCH + Duration::from_millis(1_000);
+        assert!(verify_token_at(&key, &token, exact_expiry).is_err());
+
+        let before_expiry = SystemTime::UNIX_EPOCH + Duration::from_millis(999);
+        let claims = verify_token_at(&key, &token, before_expiry).unwrap();
+        assert_eq!(claims.worker_id, "worker-a");
     }
 
     #[test]

@@ -141,7 +141,7 @@ impl Config {
                 "WORKER_PYTHON_EXEC_MAX_PROCESSES",
                 DEFAULT_PYTHON_EXEC_MAX_PROCESSES,
             ),
-            python_exec_disk_size_gb: src.positive(
+            python_exec_disk_size_gb: src.non_negative(
                 "WORKER_PYTHON_EXEC_DISK_SIZE_GB",
                 DEFAULT_PYTHON_EXEC_DISK_SIZE_GB,
             ),
@@ -159,7 +159,7 @@ impl Config {
                 "WORKER_TERMINAL_EXEC_MAX_PROCESSES",
                 DEFAULT_TERMINAL_EXEC_MAX_PROCESSES,
             ),
-            terminal_exec_disk_size_gb: src.positive(
+            terminal_exec_disk_size_gb: src.non_negative(
                 "WORKER_TERMINAL_EXEC_DISK_SIZE_GB",
                 DEFAULT_TERMINAL_EXEC_DISK_SIZE_GB,
             ),
@@ -170,12 +170,12 @@ impl Config {
                 "WORKER_TERMINAL_OUTPUT_LIMIT_BYTES",
                 DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES,
             ),
-            terminal_export_max_bytes: src.positive("WORKER_TERMINAL_EXPORT_MAX_BYTES", 0),
+            terminal_export_max_bytes: src.non_negative("WORKER_TERMINAL_EXPORT_MAX_BYTES", 0),
             terminal_session_max_inflight: src.positive(
                 "WORKER_TERMINAL_SESSION_MAX_INFLIGHT",
                 DEFAULT_TERMINAL_SESSION_MAX_INFLIGHT,
             ),
-            terminal_max_active_sessions: src.positive(
+            terminal_max_active_sessions: src.non_negative(
                 "WORKER_TERMINAL_MAX_ACTIVE_SESSIONS",
                 DEFAULT_TERMINAL_MAX_ACTIVE_SESSIONS,
             ),

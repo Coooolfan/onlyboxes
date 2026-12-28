@@ -17,7 +17,9 @@ use crate::config::Config;
 
 const BOX_CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
 const OUTPUT_DRAIN_GRACE_TIMEOUT: Duration = Duration::from_millis(250);
-const POST_CANCEL_DRAIN_CHUNK_LIMIT: usize = 64;
+const POST_CANCEL_DRAIN_CHUNK_LIMIT: usize = 512;
+const PYTHON_EXEC_OUTPUT_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+const RESOURCE_PROBE_OUTPUT_OVERHEAD_BYTES: usize = 64 * 1024;
 pub(crate) const TERMINAL_SESSION_BOX_PREFIX: &str = "onlyboxes-terminal-v1-";
 const TERMINAL_EXEC_IDLE_COMMAND: &str = "while true; do sleep 3600; done";
 const TERMINAL_SESSION_CREATE_CANCELLED_MESSAGE: &str = "terminal session manager is closed";
@@ -40,6 +42,8 @@ pub(crate) struct CollectedExecOutput {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -78,6 +82,7 @@ pub(crate) async fn run_python_exec(
         &box_id,
         &litebox,
         python_command(code),
+        PYTHON_EXEC_OUTPUT_LIMIT_BYTES,
         deadline_unix_ms,
     )
     .await
@@ -315,11 +320,20 @@ async fn exec_in_terminal_box(
     cfg: &Config,
     box_id: &str,
     command: BoxCommand,
+    output_limit_bytes: usize,
     deadline_unix_ms: i64,
 ) -> Result<CollectedExecOutput, BoxliteCommandError> {
     let runtime = runtime(cfg)?;
     let litebox = get_terminal_session_box(runtime, box_id).await?;
-    run_command_in_box(runtime, box_id, litebox.as_ref(), command, deadline_unix_ms).await
+    run_command_in_box(
+        runtime,
+        box_id,
+        litebox.as_ref(),
+        command,
+        output_limit_bytes,
+        deadline_unix_ms,
+    )
+    .await
 }
 
 pub(crate) async fn exec_terminal_shell(
@@ -332,6 +346,7 @@ pub(crate) async fn exec_terminal_shell(
         cfg,
         box_id,
         BoxCommand::new("sh").args(["-lc", command]),
+        cfg.terminal_output_limit_bytes,
         deadline_unix_ms,
     )
     .await
@@ -345,10 +360,15 @@ pub(crate) async fn exec_terminal_resource_probe(
     max_read_bytes: usize,
     deadline_unix_ms: i64,
 ) -> Result<CollectedExecOutput, BoxliteCommandError> {
+    let probe_output_limit = max_read_bytes
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(RESOURCE_PROBE_OUTPUT_OVERHEAD_BYTES);
     exec_in_terminal_box(
         cfg,
         box_id,
         resource_probe_command(action, file_path, max_read_bytes),
+        probe_output_limit,
         deadline_unix_ms,
     )
     .await
@@ -592,11 +612,22 @@ fn cache_terminal_session_box(litebox: LiteBox) {
     }
 }
 
+pub(crate) fn evict_terminal_session_box(box_id: &str) {
+    let box_id = box_id.trim();
+    if box_id.is_empty() {
+        return;
+    }
+    if let Ok(mut boxes) = TERMINAL_SESSION_BOXES.lock() {
+        boxes.remove(box_id);
+    }
+}
+
 async fn run_command_in_box(
     runtime: &BoxliteRuntime,
     box_id: &str,
     litebox: &LiteBox,
     command: BoxCommand,
+    output_limit_bytes: usize,
     deadline_unix_ms: i64,
 ) -> Result<CollectedExecOutput, BoxliteCommandError> {
     if remaining_until_deadline(deadline_unix_ms) == Some(Duration::ZERO) {
@@ -607,8 +638,8 @@ async fn run_command_in_box(
         BoxliteCommandError::ExecutionFailed(format!("start command failed: {err}"))
     })?;
 
-    let stdout_task = StreamCollector::spawn(execution.stdout());
-    let stderr_task = StreamCollector::spawn(execution.stderr());
+    let stdout_task = StreamCollector::spawn(execution.stdout(), output_limit_bytes);
+    let stderr_task = StreamCollector::spawn(execution.stderr(), output_limit_bytes);
 
     let execution_result = match run_with_deadline(deadline_unix_ms, execution.wait()).await {
         Ok(Ok(result)) => result,
@@ -634,12 +665,14 @@ async fn run_command_in_box(
         output_drain_grace(deadline_unix_ms),
     )
     .await;
-    append_execution_error_message(&mut stderr, execution_result.error_message.as_deref());
+    append_execution_error_message(&mut stderr.output, execution_result.error_message.as_deref());
 
     Ok(CollectedExecOutput {
-        stdout,
-        stderr,
+        stdout: stdout.output,
+        stderr: stderr.output,
         exit_code: execution_result.exit_code,
+        stdout_truncated: stdout.truncated,
+        stderr_truncated: stderr.truncated,
     })
 }
 
@@ -671,13 +704,54 @@ fn resource_probe_command(action: &str, file_path: &str, max_read_bytes: usize) 
     ])
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CollectedStream {
+    output: String,
+    truncated: bool,
+}
+
+fn push_bounded_chunk(collected: &mut CollectedStream, chunk: &str, max_bytes: usize) {
+    if chunk.is_empty() || collected.truncated {
+        return;
+    }
+    if max_bytes == 0 {
+        collected.output.push_str(chunk);
+        return;
+    }
+    let remaining = max_bytes.saturating_sub(collected.output.len());
+    if chunk.len() <= remaining {
+        collected.output.push_str(chunk);
+        return;
+    }
+    if remaining > 0 {
+        let boundary = chunk.floor_char_boundary(remaining);
+        collected.output.push_str(&chunk[..boundary]);
+    }
+    collected.truncated = true;
+}
+
+/// Polls a single already-ready chunk without being prematurely cut off by
+/// Tokio's per-task cooperative scheduling budget.
+async fn poll_ready_chunk<S>(stream: &mut S) -> Option<Option<String>>
+where
+    S: Stream<Item = String> + Unpin,
+{
+    tokio::task::unconstrained(std::future::poll_fn(|cx| {
+        match std::pin::Pin::new(&mut *stream).poll_next(cx) {
+            std::task::Poll::Ready(item) => std::task::Poll::Ready(Some(item)),
+            std::task::Poll::Pending => std::task::Poll::Ready(None),
+        }
+    }))
+    .await
+}
+
 struct StreamCollector {
-    handle: JoinHandle<String>,
+    handle: JoinHandle<CollectedStream>,
     cancel: CancellationToken,
 }
 
 impl StreamCollector {
-    fn spawn<S>(stream: Option<S>) -> Self
+    fn spawn<S>(stream: Option<S>, max_bytes: usize) -> Self
     where
         S: Stream<Item = String> + Unpin + Send + 'static,
     {
@@ -685,32 +759,49 @@ impl StreamCollector {
         let task_cancel = cancel.clone();
         let handle = tokio::spawn(async move {
             let Some(mut stream) = stream else {
-                return String::new();
+                return CollectedStream::default();
             };
-            let mut output = String::new();
+            let mut collected = CollectedStream::default();
             loop {
                 tokio::select! {
                     biased;
                     _ = task_cancel.cancelled() => {
-                        for _ in 0..POST_CANCEL_DRAIN_CHUNK_LIMIT {
-                            tokio::select! {
-                                biased;
-                                maybe_chunk = stream.next() => match maybe_chunk {
-                                    Some(chunk) => output.push_str(&chunk),
+                        if !collected.truncated {
+                            let mut drained = 0;
+                            let mut stream_closed = false;
+                            while drained < POST_CANCEL_DRAIN_CHUNK_LIMIT {
+                                match poll_ready_chunk(&mut stream).await {
+                                    Some(Some(chunk)) => {
+                                        push_bounded_chunk(&mut collected, &chunk, max_bytes);
+                                        drained += 1;
+                                        if collected.truncated {
+                                            break;
+                                        }
+                                    }
+                                    Some(None) => {
+                                        stream_closed = true;
+                                        break;
+                                    }
                                     None => break,
-                                },
-                                _ = std::future::ready(()) => break,
+                                }
+                            }
+                            if !stream_closed
+                                && !collected.truncated
+                                && drained >= POST_CANCEL_DRAIN_CHUNK_LIMIT
+                                && matches!(poll_ready_chunk(&mut stream).await, Some(Some(_)))
+                            {
+                                collected.truncated = true;
                             }
                         }
                         break;
                     }
                     maybe_chunk = stream.next() => match maybe_chunk {
-                        Some(chunk) => output.push_str(&chunk),
+                        Some(chunk) => push_bounded_chunk(&mut collected, &chunk, max_bytes),
                         None => break,
                     },
                 }
             }
-            output
+            collected
         });
         Self { handle, cancel }
     }
@@ -718,7 +809,7 @@ impl StreamCollector {
     async fn finish_with_deadline(
         mut self,
         grace_deadline: Option<tokio::time::Instant>,
-    ) -> String {
+    ) -> CollectedStream {
         let result = match grace_deadline {
             Some(deadline) => match tokio::time::timeout_at(deadline, &mut self.handle).await {
                 Ok(result) => result,
@@ -734,10 +825,10 @@ impl StreamCollector {
         };
 
         match result {
-            Ok(output) => output,
+            Ok(collected) => collected,
             Err(err) => {
                 tracing::warn!(error = %err, "boxlite output collector failed");
-                String::new()
+                CollectedStream::default()
             }
         }
     }
@@ -754,7 +845,7 @@ async fn finish_stream_collectors(
     stdout: StreamCollector,
     stderr: StreamCollector,
     grace: Duration,
-) -> (String, String) {
+) -> (CollectedStream, CollectedStream) {
     let grace_deadline = (!grace.is_zero()).then(|| tokio::time::Instant::now() + grace);
     tokio::join!(
         stdout.finish_with_deadline(grace_deadline),
@@ -854,10 +945,13 @@ pub(crate) fn remaining_until_deadline(deadline_unix_ms: i64) -> Option<Duration
     Some(Duration::from_millis((deadline_unix_ms - now_ms) as u64))
 }
 
+pub(crate) fn try_system_time_to_unix_ms(time: std::time::SystemTime) -> Option<i64> {
+    let millis = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    i64::try_from(millis).ok()
+}
+
 pub(crate) fn system_time_to_unix_ms(time: std::time::SystemTime) -> i64 {
-    time.duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or_default()
+    try_system_time_to_unix_ms(time).unwrap_or_default()
 }
 
 pub(crate) fn now_unix_ms() -> i64 {
@@ -976,16 +1070,33 @@ mod tests {
         assert!(short_grace <= Duration::from_millis(60));
     }
 
+    #[test]
+    fn try_system_time_to_unix_ms_rejects_pre_epoch_clock() {
+        let pre_epoch = std::time::UNIX_EPOCH - Duration::from_secs(1);
+        assert_eq!(try_system_time_to_unix_ms(pre_epoch), None);
+        assert_eq!(try_system_time_to_unix_ms(std::time::UNIX_EPOCH), Some(0));
+        assert_eq!(
+            try_system_time_to_unix_ms(std::time::UNIX_EPOCH + Duration::from_millis(1234)),
+            Some(1234)
+        );
+    }
+
     #[tokio::test]
     async fn stream_collectors_preserve_output_when_streams_stay_open() {
         let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (stderr_tx, stderr_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let stdout_collector = StreamCollector::spawn(Some(
-            tokio_stream::wrappers::UnboundedReceiverStream::new(stdout_rx),
-        ));
-        let stderr_collector = StreamCollector::spawn(Some(
-            tokio_stream::wrappers::UnboundedReceiverStream::new(stderr_rx),
-        ));
+        let stdout_collector = StreamCollector::spawn(
+            Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
+                stdout_rx,
+            )),
+            0,
+        );
+        let stderr_collector = StreamCollector::spawn(
+            Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
+                stderr_rx,
+            )),
+            0,
+        );
 
         stdout_tx.send("hello ".to_owned()).unwrap();
         stdout_tx.send("world\n".to_owned()).unwrap();
@@ -1002,8 +1113,10 @@ mod tests {
         let elapsed = started.elapsed();
 
         drop((stdout_tx, stderr_tx));
-        assert_eq!(stdout, "hello world\n");
-        assert_eq!(stderr, "warn\n");
+        assert_eq!(stdout.output, "hello world\n");
+        assert!(!stdout.truncated);
+        assert_eq!(stderr.output, "warn\n");
+        assert!(!stderr.truncated);
         assert!(
             elapsed < Duration::from_millis(200),
             "collector should stop promptly after grace window, elapsed={elapsed:?}"
@@ -1013,11 +1126,14 @@ mod tests {
     #[tokio::test]
     async fn stream_collectors_stop_promptly_on_continuous_stream_and_zero_grace() {
         let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let stdout_collector = StreamCollector::spawn(Some(
-            tokio_stream::wrappers::UnboundedReceiverStream::new(stdout_rx),
-        ));
+        let stdout_collector = StreamCollector::spawn(
+            Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
+                stdout_rx,
+            )),
+            0,
+        );
         let stderr_collector =
-            StreamCollector::spawn(Some(tokio_stream::iter(vec!["err".to_owned()])));
+            StreamCollector::spawn(Some(tokio_stream::iter(vec!["err".to_owned()])), 0);
 
         stdout_tx.send("already-buffered".to_owned()).unwrap();
         // Yield once so the collector reads the buffered chunk before zero-grace stop.
@@ -1029,25 +1145,32 @@ mod tests {
         let elapsed = started.elapsed();
 
         drop(stdout_tx);
-        assert_eq!(stdout, "already-buffered");
-        assert_eq!(stderr, "err");
+        assert_eq!(stdout.output, "already-buffered");
+        assert!(!stdout.truncated);
+        assert_eq!(stderr.output, "err");
+        assert!(!stderr.truncated);
         assert!(
             elapsed < Duration::from_millis(50),
             "zero grace should stop immediately, elapsed={elapsed:?}"
         );
 
-        let flood_collector =
-            StreamCollector::spawn(Some(tokio_stream::iter(std::iter::repeat_with(|| {
+        let flood_collector = StreamCollector::spawn(
+            Some(tokio_stream::iter(std::iter::repeat_with(|| {
                 "x".to_owned()
-            }))));
-        let empty_collector = StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None);
+            }))),
+            1024,
+        );
+        let empty_collector =
+            StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None, 1024);
         let started = tokio::time::Instant::now();
         let (flood_out, empty_out) =
             finish_stream_collectors(flood_collector, empty_collector, Duration::from_millis(30))
                 .await;
         let elapsed = started.elapsed();
-        assert!(!flood_out.is_empty());
-        assert!(empty_out.is_empty());
+        assert_eq!(flood_out.output.len(), 1024);
+        assert!(flood_out.truncated);
+        assert!(empty_out.output.is_empty());
+        assert!(!empty_out.truncated);
         assert!(
             elapsed < Duration::from_millis(200),
             "flood stream must stop promptly when grace expires, elapsed={elapsed:?}"
@@ -1060,16 +1183,83 @@ mod tests {
         stdout_tx.send("chunk-1\n".to_owned()).unwrap();
         stdout_tx.send("chunk-2\n".to_owned()).unwrap();
 
-        let stdout_collector = StreamCollector::spawn(Some(
-            tokio_stream::wrappers::UnboundedReceiverStream::new(stdout_rx),
-        ));
-        let empty_collector = StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None);
+        let stdout_collector = StreamCollector::spawn(
+            Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
+                stdout_rx,
+            )),
+            0,
+        );
+        let empty_collector = StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None, 0);
 
         let (stdout, stderr) =
             finish_stream_collectors(stdout_collector, empty_collector, Duration::ZERO).await;
 
         drop(stdout_tx);
-        assert_eq!(stdout, "chunk-1\nchunk-2\n");
-        assert!(stderr.is_empty());
+        assert_eq!(stdout.output, "chunk-1\nchunk-2\n");
+        assert!(!stdout.truncated);
+        assert!(stderr.output.is_empty());
+        assert!(!stderr.truncated);
+    }
+
+    #[tokio::test]
+    async fn stream_collector_enforces_memory_bound_and_utf8_boundaries() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tx.send("你".to_owned()).unwrap();
+        tx.send("好".to_owned()).unwrap();
+        tx.send("a".to_owned()).unwrap();
+        drop(tx);
+
+        let collector = StreamCollector::spawn(
+            Some(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)),
+            5,
+        );
+        let empty = StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None, 5);
+        let (collected, _) =
+            finish_stream_collectors(collector, empty, Duration::from_millis(50)).await;
+
+        assert_eq!(collected.output, "你");
+        assert!(collected.truncated);
+        assert!(collected.output.len() <= 5);
+    }
+
+    #[tokio::test]
+    async fn stream_collector_drains_past_tokio_coop_budget_without_premature_exit() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let chunk_count = 200;
+        for _ in 0..chunk_count {
+            tx.send("a".to_owned()).unwrap();
+        }
+        // Keep sender alive so post-cancel drain must pull all buffered chunks
+        // across Tokio's 128-poll coop budget before seeing Pending.
+        let collector = StreamCollector::spawn(
+            Some(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)),
+            0,
+        );
+        let empty = StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None, 0);
+
+        let (collected, _) = finish_stream_collectors(collector, empty, Duration::ZERO).await;
+        drop(tx);
+
+        assert_eq!(collected.output.len(), chunk_count);
+        assert!(!collected.truncated);
+    }
+
+    #[tokio::test]
+    async fn stream_collector_marks_truncated_when_post_cancel_drain_hits_chunk_limit() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        for _ in 0..(POST_CANCEL_DRAIN_CHUNK_LIMIT + 10) {
+            tx.send("a".to_owned()).unwrap();
+        }
+        let collector = StreamCollector::spawn(
+            Some(tokio_stream::wrappers::UnboundedReceiverStream::new(rx)),
+            0,
+        );
+        let empty = StreamCollector::spawn(Option::<tokio_stream::Empty<String>>::None, 0);
+
+        let (collected, _) = finish_stream_collectors(collector, empty, Duration::ZERO).await;
+        drop(tx);
+
+        assert_eq!(collected.output.len(), POST_CANCEL_DRAIN_CHUNK_LIMIT);
+        assert!(collected.truncated);
     }
 }

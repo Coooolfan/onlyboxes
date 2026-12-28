@@ -146,6 +146,18 @@ impl Source {
             .unwrap_or(default_value)
     }
 
+    pub fn non_negative<T>(&self, env_key: &str, default_value: T) -> T
+    where
+        T: std::str::FromStr + PartialOrd + Default,
+    {
+        self.get(env_key)
+            .trim()
+            .parse::<T>()
+            .ok()
+            .filter(|value| *value >= T::default())
+            .unwrap_or(default_value)
+    }
+
     pub fn percent_u8(&self, env_key: &str, default_value: u8) -> u8 {
         self.get(env_key)
             .trim()
@@ -379,6 +391,28 @@ region = "cn"
             Source::from_file(&path),
             Err(LoadFileError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn non_negative_accepts_zero_even_when_default_is_non_zero() {
+        let src = Source::from_env_map([
+            ("WORKER_ZERO_U32", "0"),
+            ("WORKER_ZERO_SPACED", " 0 "),
+            ("WORKER_POSITIVE", "42"),
+            ("WORKER_NEGATIVE", "-1"),
+            ("WORKER_INVALID", "abc"),
+            ("WORKER_EMPTY", ""),
+        ]);
+
+        assert_eq!(src.non_negative::<u32>("WORKER_ZERO_U32", 10), 0);
+        assert_eq!(src.non_negative::<usize>("WORKER_ZERO_SPACED", 10), 0);
+        assert_eq!(src.non_negative::<i32>("WORKER_ZERO_U32", 10), 0);
+        assert_eq!(src.non_negative::<u32>("WORKER_POSITIVE", 10), 42);
+        assert_eq!(src.non_negative::<u32>("WORKER_NEGATIVE", 10), 10);
+        assert_eq!(src.non_negative::<i32>("WORKER_NEGATIVE", 10), 10);
+        assert_eq!(src.non_negative::<u32>("WORKER_INVALID", 10), 10);
+        assert_eq!(src.non_negative::<u32>("WORKER_EMPTY", 10), 10);
+        assert_eq!(src.non_negative::<u32>("WORKER_MISSING", 10), 10);
     }
 
     #[test]

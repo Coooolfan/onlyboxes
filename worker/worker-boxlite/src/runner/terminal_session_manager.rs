@@ -337,6 +337,7 @@ pub(crate) trait TerminalBackend: Send + Sync + 'static {
         deadline_unix_ms: i64,
     ) -> impl Future<Output = Result<(), BoxliteCommandError>> + Send;
     fn remove_box(&self, box_id: &str) -> impl Future<Output = bool> + Send;
+    fn evict_cached_session_box(&self, _box_id: &str) {}
     fn release_volume(&self, _lease_id: &str) -> impl Future<Output = bool> + Send {
         async { true }
     }
@@ -409,6 +410,7 @@ pub(crate) struct TerminalSessionManager<B: TerminalBackend = BoxliteTerminalBac
     backend: Arc<B>,
     sessions: Mutex<HashMap<String, TerminalSession>>,
     retiring_volumes: Mutex<HashMap<String, RetiringVolume>>,
+    recovery_lock: Mutex<()>,
     cfg: TerminalSessionManagerConfig,
     active_session_reservations: AtomicU32,
     pending_creations: AtomicU32,
@@ -509,6 +511,7 @@ impl<B: TerminalBackend> TerminalSessionManager<B> {
             backend,
             sessions: Mutex::new(HashMap::new()),
             retiring_volumes: Mutex::new(HashMap::new()),
+            recovery_lock: Mutex::new(()),
             cfg,
             active_session_reservations: AtomicU32::new(0),
             pending_creations: AtomicU32::new(0),
@@ -622,9 +625,9 @@ impl<B: TerminalBackend> TerminalSessionManager<B> {
 
         match exec_result {
             Ok(output) => {
-                let (stdout, stdout_truncated) =
+                let (stdout, stdout_limit_truncated) =
                     truncate_by_bytes(&output.stdout, self.cfg.output_limit_bytes);
-                let (stderr, stderr_truncated) =
+                let (stderr, stderr_limit_truncated) =
                     truncate_by_bytes(&output.stderr, self.cfg.output_limit_bytes);
                 let lease_expires_at = self
                     .release_session(&claimed.session_id)
@@ -637,8 +640,8 @@ impl<B: TerminalBackend> TerminalSessionManager<B> {
                     stdout,
                     stderr,
                     exit_code: output.exit_code,
-                    stdout_truncated,
-                    stderr_truncated,
+                    stdout_truncated: output.stdout_truncated || stdout_limit_truncated,
+                    stderr_truncated: output.stderr_truncated || stderr_limit_truncated,
                     lease_expires_unix_ms: boxlite_runtime::system_time_to_unix_ms(
                         lease_expires_at,
                     ),
@@ -943,11 +946,22 @@ impl<B: TerminalBackend> TerminalSessionManager<B> {
         &self,
         candidates: &[TerminalSessionRecoveryCandidate],
     ) -> Vec<TerminalSessionRecoveryResult> {
+        let _recovery_guard = self.recovery_lock.lock().await;
         let started_at = std::time::Instant::now();
         let now = SystemTime::now();
         let mut results = Vec::with_capacity(candidates.len());
         let mut recovered_names = HashSet::with_capacity(candidates.len());
         let (mut missing, mut invalid) = (0_usize, 0_usize);
+
+        if self.closed.load(Ordering::SeqCst) {
+            for candidate in candidates {
+                results.push(TerminalSessionRecoveryResult {
+                    session_id: candidate.session_id.clone(),
+                    status: terminal_session_recovery_result::Status::Invalid as i32,
+                });
+            }
+            return results;
+        }
 
         for candidate in candidates {
             let session_id = candidate.session_id.trim();
@@ -986,22 +1000,57 @@ impl<B: TerminalBackend> TerminalSessionManager<B> {
             });
         }
 
-        let orphan_cleaned = self
-            .backend
-            .cleanup_orphan_session_boxes(&recovered_names)
-            .await;
-        {
+        if self.closed.load(Ordering::SeqCst) {
+            return results;
+        }
+
+        let (expected_names, retired_orphans) = {
             let mut sessions = self.sessions.lock().await;
+            let mut retiring = self.retiring_volumes.lock().await;
+
             let orphan_ids: Vec<String> = sessions
-                .keys()
-                .filter(|id| !recovered_names.contains(&terminal_session_resource_name(id)))
-                .cloned()
+                .iter()
+                .filter(|(id, session)| {
+                    !recovered_names.contains(&terminal_session_resource_name(id))
+                        && session.inflight == 0
+                        && !session.destroying
+                        && !session.box_id.trim().is_empty()
+                })
+                .map(|(id, _)| id.clone())
                 .collect();
+
+            let mut retired_orphans = Vec::new();
             for id in orphan_ids {
-                if sessions.remove(&id).is_some() {
-                    self.release_capacity_reservation();
+                if let Some(session) = sessions.remove(&id) {
+                    self.backend.evict_cached_session_box(&session.box_id);
+                    if !session.volume_key.is_empty() {
+                        retired_orphans.push(self.retire_session_locked(
+                            &mut retiring,
+                            id,
+                            session,
+                        ));
+                    } else {
+                        self.release_capacity_reservation();
+                    }
                 }
             }
+
+            let mut expected_names = recovered_names.clone();
+            for id in sessions.keys() {
+                expected_names.insert(terminal_session_resource_name(id));
+            }
+            for id in retiring.keys() {
+                expected_names.insert(terminal_session_resource_name(id));
+            }
+            (expected_names, retired_orphans)
+        };
+
+        let orphan_cleaned = self
+            .backend
+            .cleanup_orphan_session_boxes(&expected_names)
+            .await;
+        for retired in retired_orphans {
+            self.cleanup_retired_session(retired).await;
         }
         tracing::info!(
             executor_kind = crate::config::EXECUTOR_KIND,
@@ -1025,6 +1074,11 @@ impl<B: TerminalBackend> TerminalSessionManager<B> {
     ) -> Result<bool, TerminalOperationError> {
         {
             let sessions = self.sessions.lock().await;
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(TerminalOperationError::ExecutionFailed(
+                    TERMINAL_MANAGER_CLOSED_MESSAGE.to_owned(),
+                ));
+            }
             if let Some(session) = sessions.get(session_id) {
                 if session.destroying || session.box_id.trim().is_empty() {
                     return Err(TerminalOperationError::ExecutionFailed(
@@ -1041,9 +1095,45 @@ impl<B: TerminalBackend> TerminalSessionManager<B> {
         let Some((box_id, volume_key, volume_lease)) =
             self.backend.recover_session_box(session_id).await?
         else {
-            let mut sessions = self.sessions.lock().await;
-            if sessions.remove(session_id).is_some() {
-                self.release_capacity_reservation();
+            let retired = {
+                let mut sessions = self.sessions.lock().await;
+                if self.closed.load(Ordering::SeqCst) {
+                    return Err(TerminalOperationError::ExecutionFailed(
+                        TERMINAL_MANAGER_CLOSED_MESSAGE.to_owned(),
+                    ));
+                }
+                if let Some(session) = sessions.get(session_id) {
+                    if session.inflight > 0
+                        || session.destroying
+                        || session.box_id.trim().is_empty()
+                    {
+                        return Err(TerminalOperationError::ExecutionFailed(
+                            "terminal session is not recoverable".to_owned(),
+                        ));
+                    }
+                    let session = sessions.remove(session_id).expect("checked present");
+                    self.backend.evict_cached_session_box(&session.box_id);
+                    if !session.volume_key.is_empty() {
+                        let mut retiring = self.retiring_volumes.lock().await;
+                        Some(self.retire_session_locked(
+                            &mut retiring,
+                            session_id.to_owned(),
+                            session,
+                        ))
+                    } else {
+                        self.release_capacity_reservation();
+                        None
+                    }
+                } else if self.retiring_volumes.lock().await.contains_key(session_id) {
+                    return Err(TerminalOperationError::ExecutionFailed(
+                        "terminal session is not recoverable".to_owned(),
+                    ));
+                } else {
+                    None
+                }
+            };
+            if let Some(retired) = retired {
+                self.cleanup_retired_session(retired).await;
             }
             return Ok(false);
         };
@@ -1056,6 +1146,7 @@ impl<B: TerminalBackend> TerminalSessionManager<B> {
         }
         if let Some(session) = sessions.get_mut(session_id) {
             if session.destroying
+                || session.box_id.trim().is_empty()
                 || session.box_id != box_id
                 || session.volume_key != volume_key
                 || session.volume_lease != volume_lease
@@ -1735,6 +1826,10 @@ impl TerminalBackend for BoxliteTerminalBackend {
         boxlite_runtime::remove_box(&self.cfg, box_id).await
     }
 
+    fn evict_cached_session_box(&self, box_id: &str) {
+        boxlite_runtime::evict_terminal_session_box(box_id);
+    }
+
     async fn release_volume(&self, lease_id: &str) -> bool {
         match crate::volume::release(lease_id).await {
             Ok(()) => true,
@@ -1977,6 +2072,8 @@ mod tests {
         Domain { stdout: String, exit_code: i32 },
     }
 
+    type RecoveryOutcome = Result<Option<(String, String, String)>, TerminalOperationError>;
+
     struct MockBackend {
         create_behavior: CreateBehavior,
         exec_behavior: ExecBehavior,
@@ -1991,6 +2088,10 @@ mod tests {
         remove_blocked: AtomicBool,
         remove_box_ok: AtomicBool,
         release_volume_ok: AtomicBool,
+        recovery_blocked: AtomicBool,
+        recovery_active: AtomicU32,
+        recovery_max_concurrent: AtomicU32,
+        cleanup_orphan_calls: AtomicU32,
 
         create_started: Gate,
         create_gate: Gate,
@@ -2000,14 +2101,18 @@ mod tests {
         exec_gate: Gate,
         resource_started: Gate,
         resource_gate: Gate,
+        recovery_started: Gate,
+        recovery_gate: Gate,
 
         next_box: Mutex<u32>,
         persisted: Mutex<HashMap<String, String>>,
         removed: Mutex<Vec<String>>,
+        evicted_boxes: std::sync::Mutex<Vec<String>>,
         released_leases: Mutex<Vec<String>>,
         exec_box_ids: Mutex<Vec<String>>,
         started_execs: Mutex<u32>,
         recovery_boxes: Mutex<HashMap<String, String>>,
+        recovery_outcomes: Mutex<HashMap<String, RecoveryOutcome>>,
         expected_names: Mutex<HashSet<String>>,
     }
 
@@ -2026,6 +2131,10 @@ mod tests {
                 remove_blocked: AtomicBool::new(false),
                 remove_box_ok: AtomicBool::new(true),
                 release_volume_ok: AtomicBool::new(true),
+                recovery_blocked: AtomicBool::new(false),
+                recovery_active: AtomicU32::new(0),
+                recovery_max_concurrent: AtomicU32::new(0),
+                cleanup_orphan_calls: AtomicU32::new(0),
                 create_started: Gate::new(),
                 create_gate: Gate::new(),
                 remove_started: Gate::new(),
@@ -2034,13 +2143,17 @@ mod tests {
                 exec_gate: Gate::new(),
                 resource_started: Gate::new(),
                 resource_gate: Gate::new(),
+                recovery_started: Gate::new(),
+                recovery_gate: Gate::new(),
                 next_box: Mutex::new(0),
                 persisted: Mutex::new(HashMap::new()),
                 removed: Mutex::new(Vec::new()),
+                evicted_boxes: std::sync::Mutex::new(Vec::new()),
                 released_leases: Mutex::new(Vec::new()),
                 exec_box_ids: Mutex::new(Vec::new()),
                 started_execs: Mutex::new(0),
                 recovery_boxes: Mutex::new(HashMap::new()),
+                recovery_outcomes: Mutex::new(HashMap::new()),
                 expected_names: Mutex::new(HashSet::new()),
             }
         }
@@ -2077,6 +2190,8 @@ mod tests {
             stdout: stdout.into(),
             stderr: String::new(),
             exit_code: 0,
+            stdout_truncated: false,
+            stderr_truncated: false,
         }
     }
 
@@ -2174,16 +2289,32 @@ mod tests {
             &self,
             session_id: &str,
         ) -> Result<Option<(String, String, String)>, TerminalOperationError> {
-            Ok(self
-                .recovery_boxes
-                .lock()
-                .await
-                .get(session_id)
-                .cloned()
-                .map(|id| (id, String::new(), String::new())))
+            let active = self.recovery_active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.recovery_max_concurrent
+                .fetch_max(active, Ordering::SeqCst);
+            if self.recovery_blocked.load(Ordering::SeqCst) {
+                self.recovery_started.open();
+                self.recovery_gate.wait().await;
+            }
+            let result = if let Some(outcome) =
+                self.recovery_outcomes.lock().await.get(session_id).cloned()
+            {
+                outcome
+            } else {
+                Ok(self
+                    .recovery_boxes
+                    .lock()
+                    .await
+                    .get(session_id)
+                    .cloned()
+                    .map(|id| (id, String::new(), String::new())))
+            };
+            self.recovery_active.fetch_sub(1, Ordering::SeqCst);
+            result
         }
 
         async fn cleanup_orphan_session_boxes(&self, expected_names: &HashSet<String>) -> usize {
+            self.cleanup_orphan_calls.fetch_add(1, Ordering::SeqCst);
             *self.expected_names.lock().await = expected_names.clone();
             0
         }
@@ -2210,6 +2341,15 @@ mod tests {
                             stdout: "1234567890".to_owned(),
                             stderr: "abcdefghij".to_owned(),
                             exit_code: 0,
+                            stdout_truncated: false,
+                            stderr_truncated: false,
+                        }),
+                        "pre-truncated" => Ok(CollectedExecOutput {
+                            stdout: "short".to_owned(),
+                            stderr: "err".to_owned(),
+                            exit_code: 0,
+                            stdout_truncated: true,
+                            stderr_truncated: true,
                         }),
                         other => Ok(ok_output(other)),
                     }
@@ -2272,6 +2412,8 @@ mod tests {
                     stdout: stdout.clone(),
                     stderr: String::new(),
                     exit_code: *exit_code,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
                 }),
             }
         }
@@ -2297,6 +2439,10 @@ mod tests {
             }
             self.removed.lock().await.push(box_id.to_owned());
             self.remove_box_ok.load(Ordering::SeqCst)
+        }
+
+        fn evict_cached_session_box(&self, box_id: &str) {
+            self.evicted_boxes.lock().unwrap().push(box_id.to_owned());
         }
 
         async fn release_volume(&self, lease_id: &str) -> bool {
@@ -3999,5 +4145,514 @@ mod tests {
         manager.retry_retiring_volumes().await;
         assert_eq!(manager.active_session_count().await, 0);
         manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn exec_propagates_collector_truncation_flags() {
+        let manager = manager_with_backend(MockBackend::new(), 1024);
+
+        let result = manager
+            .execute(exec_req("", "pre-truncated", false))
+            .await
+            .unwrap();
+        assert_eq!(result.stdout, "short");
+        assert_eq!(result.stderr, "err");
+        assert!(result.stdout_truncated);
+        assert!(result.stderr_truncated);
+
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn recover_sessions_serializes_concurrent_calls() {
+        let backend = MockBackend::with(|b| {
+            b.recovery_blocked = AtomicBool::new(true);
+            b.recovery_boxes = Mutex::new(HashMap::from([(
+                "sess-serial".to_owned(),
+                "box-serial".to_owned(),
+            )]));
+        });
+        let manager = manager_with_limit(backend.clone(), 1);
+        let candidates = vec![TerminalSessionRecoveryCandidate {
+            session_id: "sess-serial".to_owned(),
+            lease_expires_unix_ms: boxlite_runtime::system_time_to_unix_ms(
+                SystemTime::now() + Duration::from_secs(60),
+            ),
+        }];
+
+        let m1 = manager.clone();
+        let c1 = candidates.clone();
+        let t1 = tokio::spawn(async move { m1.recover_sessions(&c1).await });
+        backend.recovery_started.wait().await;
+
+        let m2 = manager.clone();
+        let c2 = candidates.clone();
+        let t2 = tokio::spawn(async move { m2.recover_sessions(&c2).await });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(backend.recovery_max_concurrent.load(Ordering::SeqCst), 1);
+
+        backend.recovery_blocked.store(false, Ordering::SeqCst);
+        backend.recovery_gate.open();
+
+        let (r1, r2) = tokio::join!(t1, t2);
+        assert_eq!(
+            r1.unwrap()[0].status,
+            terminal_session_recovery_result::Status::Recovered as i32
+        );
+        assert_eq!(
+            r2.unwrap()[0].status,
+            terminal_session_recovery_result::Status::Recovered as i32
+        );
+        assert_eq!(backend.recovery_max_concurrent.load(Ordering::SeqCst), 1);
+        assert_eq!(manager.active_session_count().await, 1);
+
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_orphan_cleanup_evicts_idle_and_skips_active_pending_destroying_and_retiring() {
+        let backend = MockBackend::new();
+        let manager = manager_with_limit(backend.clone(), 2);
+        let lease = add_duration(SystemTime::now(), Duration::from_secs(60));
+
+        manager
+            .insert_test_session("idle-orphan", "box-idle", lease, 0)
+            .await;
+        manager
+            .insert_test_session("inflight-orphan", "box-inflight", lease, 1)
+            .await;
+        manager
+            .insert_test_session("pending-orphan", "", lease, 1)
+            .await;
+        manager
+            .insert_test_session("destroying-orphan", "box-destroying", lease, 0)
+            .await;
+        manager
+            .sessions
+            .lock()
+            .await
+            .get_mut("destroying-orphan")
+            .unwrap()
+            .destroying = true;
+        {
+            let mut retiring = manager.retiring_volumes.lock().await;
+            retiring.insert(
+                "retiring-orphan".to_owned(),
+                RetiringVolume {
+                    box_id: "box-retiring".to_owned(),
+                    volume_lease: "lease-retiring".to_owned(),
+                    cleaning: Arc::new(AtomicBool::new(false)),
+                },
+            );
+            manager
+                .active_session_reservations
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        assert_eq!(manager.active_session_count().await, 5);
+
+        let results = manager.recover_sessions(&[]).await;
+        assert!(results.is_empty());
+
+        // Idle orphan evicted from memory & cache, and not preserved on backend.
+        assert!(manager.get_test_session("idle-orphan").await.is_none());
+        assert_eq!(
+            backend.evicted_boxes.lock().unwrap().as_slice(),
+            &["box-idle"]
+        );
+        assert_eq!(manager.active_session_count().await, 4);
+
+        // In-flight, pending-creation, destroying, and retiring sessions are preserved.
+        assert!(manager.get_test_session("inflight-orphan").await.is_some());
+        assert!(manager.get_test_session("pending-orphan").await.is_some());
+        assert!(manager
+            .get_test_session("destroying-orphan")
+            .await
+            .is_some());
+        assert!(manager
+            .retiring_volumes
+            .lock()
+            .await
+            .contains_key("retiring-orphan"));
+
+        let expected = backend.expected_names.lock().await.clone();
+        assert!(!expected.contains(&terminal_session_resource_name("idle-orphan")));
+        assert!(expected.contains(&terminal_session_resource_name("inflight-orphan")));
+        assert!(expected.contains(&terminal_session_resource_name("pending-orphan")));
+        assert!(expected.contains(&terminal_session_resource_name("destroying-orphan")));
+        assert!(expected.contains(&terminal_session_resource_name("retiring-orphan")));
+
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_volume_orphan_retires_and_retains_capacity_until_cleanup_succeeds() {
+        let backend = MockBackend::with(|b| b.create_behavior = CreateBehavior::Volume);
+        let manager = TerminalSessionManager::new(
+            TerminalSessionManagerConfig {
+                max_active_sessions: 1,
+                ..Default::default()
+            },
+            backend.clone(),
+        );
+
+        let mut create_req = exec_req("vol-orphan", "echo hi", true);
+        create_req.volume_key = "c".repeat(64);
+        manager
+            .execute(create_req)
+            .await
+            .expect("create volume session");
+        assert_eq!(manager.active_session_count().await, 1);
+
+        backend.remove_box_ok.store(false, Ordering::SeqCst);
+        backend.release_volume_ok.store(false, Ordering::SeqCst);
+
+        manager.recover_sessions(&[]).await;
+
+        assert!(manager.get_test_session("vol-orphan").await.is_none());
+        assert!(manager
+            .retiring_volumes
+            .lock()
+            .await
+            .contains_key("vol-orphan"));
+        assert_eq!(
+            backend.evicted_boxes.lock().unwrap().as_slice(),
+            &["vol-box-vol-orphan"]
+        );
+        assert!(backend
+            .expected_names
+            .lock()
+            .await
+            .contains(&terminal_session_resource_name("vol-orphan")));
+        assert_eq!(
+            manager.active_session_count().await,
+            1,
+            "volume orphan must retain capacity until box and volume lease cleanup succeed"
+        );
+
+        backend.remove_box_ok.store(true, Ordering::SeqCst);
+        backend.release_volume_ok.store(true, Ordering::SeqCst);
+        manager.retry_retiring_volumes().await;
+        assert_eq!(manager.active_session_count().await, 0);
+
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_ok_none_evicts_idle_and_retires_volume_while_evicting_cache() {
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Volume;
+            b.release_volume_ok = AtomicBool::new(false);
+        });
+        let manager = TerminalSessionManager::new(
+            TerminalSessionManagerConfig {
+                max_active_sessions: 2,
+                ..Default::default()
+            },
+            backend.clone(),
+        );
+        let future_ms = boxlite_runtime::system_time_to_unix_ms(
+            SystemTime::now() + Duration::from_secs(60),
+        );
+
+        manager.seed_session("ephem-gone", "box-ephem-gone").await;
+        let mut vol_req = exec_req("vol-gone", "echo hi", true);
+        vol_req.volume_key = "d".repeat(64);
+        manager.execute(vol_req).await.unwrap();
+        assert_eq!(manager.active_session_count().await, 2);
+
+        let results = manager
+            .recover_sessions(&[
+                TerminalSessionRecoveryCandidate {
+                    session_id: "ephem-gone".to_owned(),
+                    lease_expires_unix_ms: future_ms,
+                },
+                TerminalSessionRecoveryCandidate {
+                    session_id: "vol-gone".to_owned(),
+                    lease_expires_unix_ms: future_ms,
+                },
+            ])
+            .await;
+
+        assert_eq!(
+            results[0].status,
+            terminal_session_recovery_result::Status::Missing as i32
+        );
+        assert_eq!(
+            results[1].status,
+            terminal_session_recovery_result::Status::Missing as i32
+        );
+        assert!(manager.get_test_session("ephem-gone").await.is_none());
+        assert!(manager.get_test_session("vol-gone").await.is_none());
+        assert!(manager
+            .retiring_volumes
+            .lock()
+            .await
+            .contains_key("vol-gone"));
+        assert_eq!(manager.active_session_count().await, 1);
+
+        let evicted = backend.evicted_boxes.lock().unwrap().clone();
+        assert!(evicted.contains(&"box-ephem-gone".to_owned()));
+        assert!(evicted.contains(&"vol-box-vol-gone".to_owned()));
+
+        backend.release_volume_ok.store(true, Ordering::SeqCst);
+        manager.retry_retiring_volumes().await;
+        assert_eq!(manager.active_session_count().await, 0);
+
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_ok_none_preserves_inflight_and_pending_creation_sessions() {
+        let backend = MockBackend::with(|b| {
+            b.create_behavior = CreateBehavior::Fixed("box-racing".into());
+            b.create_blocked = AtomicBool::new(true);
+            b.recovery_blocked = AtomicBool::new(true);
+        });
+        let manager = manager_with_limit(backend.clone(), 2);
+        let future_ms = boxlite_runtime::system_time_to_unix_ms(
+            SystemTime::now() + Duration::from_secs(60),
+        );
+
+        // 1. Existing in-flight session where backend returns Ok(None)
+        manager
+            .insert_test_session(
+                "inflight-none",
+                "box-inflight",
+                add_duration(SystemTime::now(), Duration::from_secs(60)),
+                1,
+            )
+            .await;
+        backend.recovery_blocked.store(false, Ordering::SeqCst);
+        let inflight_res = manager
+            .recover_sessions(&[TerminalSessionRecoveryCandidate {
+                session_id: "inflight-none".to_owned(),
+                lease_expires_unix_ms: future_ms,
+            }])
+            .await;
+        assert_eq!(
+            inflight_res[0].status,
+            terminal_session_recovery_result::Status::Invalid as i32
+        );
+        assert!(manager.get_test_session("inflight-none").await.is_some());
+        assert!(backend.evicted_boxes.lock().unwrap().is_empty());
+        assert_eq!(manager.active_session_count().await, 1);
+        assert!(backend
+            .expected_names
+            .lock()
+            .await
+            .contains(&terminal_session_resource_name("inflight-none")));
+
+        // 2. Session begins pending creation concurrently while recover_session_box returns Ok(None)
+        backend.recovery_blocked.store(true, Ordering::SeqCst);
+        let m_rec = manager.clone();
+        let rec_task = tokio::spawn(async move {
+            m_rec
+                .recover_sessions(&[TerminalSessionRecoveryCandidate {
+                    session_id: "racing-pending".to_owned(),
+                    lease_expires_unix_ms: future_ms,
+                }])
+                .await
+        });
+        backend.recovery_started.wait().await;
+
+        let m_create = manager.clone();
+        let create_task = tokio::spawn(async move {
+            m_create
+                .execute(exec_req("racing-pending", "echo ok", true))
+                .await
+        });
+        backend.create_started.wait().await;
+
+        backend.recovery_blocked.store(false, Ordering::SeqCst);
+        backend.recovery_gate.open();
+        let rec_res = rec_task.await.unwrap();
+        assert_eq!(
+            rec_res[0].status,
+            terminal_session_recovery_result::Status::Invalid as i32
+        );
+        assert!(manager.get_test_session("racing-pending").await.is_some());
+        assert!(backend
+            .expected_names
+            .lock()
+            .await
+            .contains(&terminal_session_resource_name("racing-pending")));
+        assert_eq!(manager.active_session_count().await, 2);
+
+        backend.create_blocked.store(false, Ordering::SeqCst);
+        backend.create_gate.open();
+        create_task.await.unwrap().expect("pending creation completes");
+
+        manager.close().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_edge_cases_inflight_volume_mismatch_backend_error_and_closed() {
+        let vol_key = "e".repeat(64);
+        let backend = MockBackend::with(|b| {
+            b.recovery_outcomes = Mutex::new(HashMap::from([
+                (
+                    "inflight-ok".to_owned(),
+                    Ok(Some(("box-inflight".to_owned(), String::new(), String::new()))),
+                ),
+                (
+                    "vol-session".to_owned(),
+                    Ok(Some((
+                        "box-vol".to_owned(),
+                        vol_key.clone(),
+                        "lease-vol".to_owned(),
+                    ))),
+                ),
+                (
+                    "backend-err".to_owned(),
+                    Err(TerminalOperationError::ExecutionFailed("inspect boom".into())),
+                ),
+            ]));
+        });
+        let manager = manager_with_limit(backend.clone(), 2);
+        let new_lease = SystemTime::now() + Duration::from_secs(300);
+        let new_lease_ms = boxlite_runtime::system_time_to_unix_ms(new_lease);
+
+        manager
+            .insert_test_session(
+                "inflight-ok",
+                "box-inflight",
+                add_duration(SystemTime::now(), Duration::from_secs(60)),
+                1,
+            )
+            .await;
+        manager
+            .insert_test_session(
+                "destroying-sess",
+                "box-destroying",
+                add_duration(SystemTime::now(), Duration::from_secs(60)),
+                0,
+            )
+            .await;
+        manager
+            .sessions
+            .lock()
+            .await
+            .get_mut("destroying-sess")
+            .unwrap()
+            .destroying = true;
+        manager
+            .insert_test_session(
+                "pending-sess",
+                "",
+                add_duration(SystemTime::now(), Duration::from_secs(60)),
+                1,
+            )
+            .await;
+
+        let results = manager
+            .recover_sessions(&[
+                TerminalSessionRecoveryCandidate {
+                    session_id: "inflight-ok".to_owned(),
+                    lease_expires_unix_ms: new_lease_ms,
+                },
+                TerminalSessionRecoveryCandidate {
+                    session_id: "destroying-sess".to_owned(),
+                    lease_expires_unix_ms: new_lease_ms,
+                },
+                TerminalSessionRecoveryCandidate {
+                    session_id: "pending-sess".to_owned(),
+                    lease_expires_unix_ms: new_lease_ms,
+                },
+                TerminalSessionRecoveryCandidate {
+                    session_id: "vol-session".to_owned(),
+                    lease_expires_unix_ms: new_lease_ms,
+                },
+                TerminalSessionRecoveryCandidate {
+                    session_id: "backend-err".to_owned(),
+                    lease_expires_unix_ms: new_lease_ms,
+                },
+                TerminalSessionRecoveryCandidate {
+                    session_id: "   ".to_owned(),
+                    lease_expires_unix_ms: new_lease_ms,
+                },
+            ])
+            .await;
+
+        assert_eq!(
+            results[0].status,
+            terminal_session_recovery_result::Status::Recovered as i32
+        );
+        assert_eq!(
+            results[1].status,
+            terminal_session_recovery_result::Status::Invalid as i32
+        );
+        assert_eq!(
+            results[2].status,
+            terminal_session_recovery_result::Status::Invalid as i32
+        );
+        assert_eq!(
+            results[3].status,
+            terminal_session_recovery_result::Status::Recovered as i32
+        );
+        assert_eq!(
+            results[4].status,
+            terminal_session_recovery_result::Status::Invalid as i32
+        );
+        assert_eq!(
+            results[5].status,
+            terminal_session_recovery_result::Status::Invalid as i32
+        );
+
+        // In-flight session kept inflight count and updated lease.
+        let (_, inflight_lease, inflight_count) =
+            manager.get_test_session("inflight-ok").await.unwrap();
+        assert_eq!(inflight_count, 1);
+        assert_eq!(
+            boxlite_runtime::system_time_to_unix_ms(inflight_lease),
+            new_lease_ms
+        );
+
+        // Volume session restored volume metadata accurately.
+        {
+            let sessions = manager.sessions.lock().await;
+            let vol = sessions.get("vol-session").expect("volume session recovered");
+            assert_eq!(vol.box_id, "box-vol");
+            assert_eq!(vol.volume_key, vol_key);
+            assert_eq!(vol.volume_lease, "lease-vol");
+        }
+
+        // Subsequent recovery with mismatched volume lease returns Invalid.
+        backend.recovery_outcomes.lock().await.insert(
+            "vol-session".to_owned(),
+            Ok(Some((
+                "box-vol".to_owned(),
+                vol_key,
+                "lease-different".to_owned(),
+            ))),
+        );
+        let mismatch = manager
+            .recover_sessions(&[TerminalSessionRecoveryCandidate {
+                session_id: "vol-session".to_owned(),
+                lease_expires_unix_ms: new_lease_ms,
+            }])
+            .await;
+        assert_eq!(
+            mismatch[0].status,
+            terminal_session_recovery_result::Status::Invalid as i32
+        );
+
+        // Closed manager returns Invalid and skips orphan cleanup.
+        manager.close().await;
+        let calls_before = backend.cleanup_orphan_calls.load(Ordering::SeqCst);
+        let closed_results = manager
+            .recover_sessions(&[TerminalSessionRecoveryCandidate {
+                session_id: "inflight-ok".to_owned(),
+                lease_expires_unix_ms: new_lease_ms,
+            }])
+            .await;
+        assert_eq!(
+            closed_results[0].status,
+            terminal_session_recovery_result::Status::Invalid as i32
+        );
+        assert_eq!(
+            backend.cleanup_orphan_calls.load(Ordering::SeqCst),
+            calls_before
+        );
     }
 }

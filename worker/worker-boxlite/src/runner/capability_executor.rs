@@ -485,6 +485,193 @@ mod tests {
         assert_eq!(result.error.unwrap().code, "invalid_payload");
     }
 
+    #[tokio::test]
+    async fn build_command_result_rejects_empty_command_id() {
+        for command_id in ["", "   "] {
+            let result = unwrap_command_result(
+                build_command_result(
+                    &Config::default(),
+                    dispatch(command_id, "echo", br#"{"message":"hello"}"#),
+                )
+                .await,
+            );
+            assert_eq!(result.command_id, "");
+            assert_eq!(result.error.unwrap().code, "invalid_command_id");
+        }
+    }
+
+    #[tokio::test]
+    async fn build_command_result_rejects_expired_deadline() {
+        let mut req = dispatch("cmd-expired", "echo", br#"{"message":"hello"}"#);
+        req.deadline_unix_ms = boxlite_runtime::now_unix_ms() - 1;
+        let result = unwrap_command_result(build_command_result(&Config::default(), req).await);
+        assert_eq!(result.command_id, "cmd-expired");
+        assert_eq!(result.error.unwrap().code, "deadline_exceeded");
+    }
+
+    #[tokio::test]
+    async fn build_command_result_rejects_unsupported_capability() {
+        let result = unwrap_command_result(
+            build_command_result(
+                &Config::default(),
+                dispatch("cmd-unknown", "unknownCap", b"{}"),
+            )
+            .await,
+        );
+        let err = result.error.expect("expected error");
+        assert_eq!(err.code, "unsupported_capability");
+        assert!(err.message.contains("unknownCap"));
+    }
+
+    #[tokio::test]
+    async fn build_command_result_rejects_invalid_payloads_for_all_capabilities() {
+        let cfg = Config::default();
+        let future_deadline = boxlite_runtime::now_unix_ms() + 60_000;
+
+        let cases: &[(&str, &[u8], i64)] = &[
+            ("echo", b"{}", 0),
+            ("echo", br#"{"message":"  "}"#, 0),
+            ("pythonExec", b"", 0),
+            ("pythonExec", b"not-json", 0),
+            ("terminalExec", b"", 0),
+            ("terminalExec", b"not-json", 0),
+            ("terminalExec", br#"{"command":"   "}"#, 0),
+            ("terminalLeaseRenew", b"not-json", 0),
+            (
+                "terminalLeaseRenew",
+                br#"{"session_id":" ","lease_ttl_sec":60}"#,
+                0,
+            ),
+            (
+                "terminalLeaseRenew",
+                br#"{"session_id":"sess-1","lease_ttl_sec":0}"#,
+                0,
+            ),
+            ("terminalResource", b"", 0),
+            ("terminalResource", b"not-json", 0),
+            (
+                "terminalResource",
+                br#"{"session_id":"","file_path":"/a"}"#,
+                0,
+            ),
+            (
+                "terminalResource",
+                br#"{"session_id":"sess-1","file_path":" "}"#,
+                0,
+            ),
+            (
+                "terminalResource",
+                br#"{"session_id":"sess-1","file_path":"/a","action":"export"}"#,
+                0,
+            ),
+            ("volumeLifecycle", br#"{"operation":"create"}"#, 0),
+            ("volumeLifecycle", b"not-json", future_deadline),
+        ];
+
+        for (index, &(capability, payload, deadline_unix_ms)) in cases.iter().enumerate() {
+            let mut req = dispatch(&format!("cmd-invalid-{index}"), capability, payload);
+            req.deadline_unix_ms = deadline_unix_ms;
+            let result = unwrap_command_result(build_command_result(&cfg, req).await);
+            assert_eq!(
+                result.error.expect("expected invalid_payload").code,
+                "invalid_payload",
+                "case {index} capability={capability}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_command_result_routes_capabilities_case_insensitively() {
+        let cfg = Config::default();
+        let future_deadline = boxlite_runtime::now_unix_ms() + 60_000;
+
+        // Trimmed + case-insensitive echo
+        let echo = unwrap_command_result(
+            build_command_result(
+                &cfg,
+                dispatch(" cmd-echo ", "  ECHO  ", br#"{"message":"ok"}"#),
+            )
+            .await,
+        );
+        assert_eq!(echo.command_id, "cmd-echo");
+        assert!(echo.error.is_none());
+        assert_eq!(echo.payload_json, br#"{"message":"ok"}"#.to_vec());
+
+        // terminalExec routes to volume_backend verification and terminal manager
+        let vol_err = unwrap_command_result(
+            build_command_result(
+                &cfg,
+                dispatch(
+                    "cmd-term-vol",
+                    "TerminalExec",
+                    br#"{"command":"echo hi","volume_backend":"s3"}"#,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(vol_err.error.unwrap().code, "volume_unavailable");
+
+        let term_missing = unwrap_command_result(
+            build_command_result(
+                &cfg,
+                dispatch(
+                    "cmd-term-missing",
+                    "TERMINALEXEC",
+                    br#"{"command":"echo hi","session_id":"missing-cap-test","create_if_missing":false}"#,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(term_missing.error.unwrap().code, "session_not_found");
+
+        // terminalLeaseRenew routes to terminal manager
+        let renew_missing = unwrap_command_result(
+            build_command_result(
+                &cfg,
+                dispatch(
+                    "cmd-renew-missing",
+                    "TerminalLeaseRenew",
+                    br#"{"session_id":"missing-cap-test","lease_ttl_sec":60}"#,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(renew_missing.error.unwrap().code, "session_not_found");
+
+        // terminalResource routes to terminal manager
+        let res_disallowed = unwrap_command_result(
+            build_command_result(
+                &cfg,
+                dispatch(
+                    "cmd-res-tmp",
+                    "TerminalResource",
+                    br#"{"session_id":"missing-cap-test","file_path":"/tmp/x","action":"export","signed_url":"https://example.com/put"}"#,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(res_disallowed.error.unwrap().code, "path_not_allowed");
+
+        let res_missing = unwrap_command_result(
+            build_command_result(
+                &cfg,
+                dispatch(
+                    "cmd-res-missing",
+                    "terminalResource",
+                    br#"{"session_id":"missing-cap-test","file_path":"/workspace/a.txt","action":"validate"}"#,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(res_missing.error.unwrap().code, "session_not_found");
+
+        // volumeLifecycle routes to volume::manage
+        let mut vol_req = dispatch("cmd-vol", "VolumeLifecycle", br#"{"operation":"delete"}"#);
+        vol_req.deadline_unix_ms = future_deadline;
+        let vol_res = unwrap_command_result(build_command_result(&cfg, vol_req).await);
+        assert_eq!(vol_res.error.unwrap().code, "volume_operation_failed");
+    }
+
     #[test]
     fn finish_python_exec_result_encodes_success_and_maps_errors() {
         let ok = unwrap_command_result(finish_python_exec_result(
