@@ -205,7 +205,11 @@ func TestOpenCreatesParentDirectoryWhenMissing(t *testing.T) {
 func TestMultipleWorkerSysMigrationRejectsRollbackWithDuplicateOwner(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "console-rollback.db")
-	rawDB, err := sql.Open("sqlite", buildSQLiteDSN(dbPath, 5000))
+	dsn, err := buildSQLiteDSN(dbPath, 5000)
+	if err != nil {
+		t.Fatalf("build sqlite dsn: %v", err)
+	}
+	rawDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatalf("open raw db: %v", err)
 	}
@@ -278,7 +282,11 @@ func TestUpgradeFrom0150ToSchemaCleanup(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "console-upgrade-0150.db")
 
-	rawDB, err := sql.Open("sqlite", buildSQLiteDSN(dbPath, 5000))
+	dsn, err := buildSQLiteDSN(dbPath, 5000)
+	if err != nil {
+		t.Fatalf("build sqlite dsn: %v", err)
+	}
+	rawDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatalf("open raw sqlite: %v", err)
 	}
@@ -595,17 +603,46 @@ func TestBuildSQLiteDSNAndOpenSpecialPaths(t *testing.T) {
 	ctx := context.Background()
 
 	// Verify URI formatting for :memory: and file: URIs (with query and #fragment).
-	memDSN := buildSQLiteDSN(":memory:", 5000)
-	if !strings.HasPrefix(memDSN, ":memory:?") || !strings.Contains(memDSN, "_pragma=foreign_keys") {
-		t.Fatalf("unexpected :memory: DSN: %q", memDSN)
+	memDSN, err := buildSQLiteDSN(":memory:", 5000)
+	if err != nil || !strings.HasPrefix(memDSN, ":memory:?") || !strings.Contains(memDSN, "_pragma=foreign_keys") {
+		t.Fatalf("unexpected :memory: DSN: %q err=%v", memDSN, err)
 	}
-	fragDSN := buildSQLiteDSN("file:memdb1?mode=memory&cache=shared#frag", 5000)
-	if !strings.HasPrefix(fragDSN, "file:memdb1?mode=memory&cache=shared&") || !strings.HasSuffix(fragDSN, "#frag") {
-		t.Fatalf("unexpected file: URI with fragment DSN: %q", fragDSN)
+	fragDSN, err := buildSQLiteDSN("file:memdb1?mode=memory&cache=shared#frag", 5000)
+	if err != nil || !strings.HasPrefix(fragDSN, "file:memdb1?mode=memory&cache=shared&") || !strings.HasSuffix(fragDSN, "#frag") {
+		t.Fatalf("unexpected file: URI with fragment DSN: %q err=%v", fragDSN, err)
 	}
-	noQueryFragDSN := buildSQLiteDSN("file:memdb2#frag", 5000)
-	if !strings.HasPrefix(noQueryFragDSN, "file:memdb2?") || !strings.HasSuffix(noQueryFragDSN, "#frag") {
-		t.Fatalf("unexpected file: URI with fragment (no query) DSN: %q", noQueryFragDSN)
+	noQueryFragDSN, err := buildSQLiteDSN("file:memdb2#frag", 5000)
+	if err != nil || !strings.HasPrefix(noQueryFragDSN, "file:memdb2?") || !strings.HasSuffix(noQueryFragDSN, "#frag") {
+		t.Fatalf("unexpected file: URI with fragment (no query) DSN: %q err=%v", noQueryFragDSN, err)
+	}
+
+	// Open real SQLite databases at relative paths (including the default "./db/onlyboxes-console.db").
+	t.Chdir(t.TempDir())
+	for _, relPath := range []string{"", "./db/onlyboxes-console.db", "db/relative.db"} {
+		db, err := Open(ctx, Options{
+			Path:             relPath,
+			BusyTimeoutMS:    4321,
+			HashKey:          "test-hash-key",
+			TaskRetentionDay: 30,
+		})
+		if err != nil {
+			t.Fatalf("open db at relative path %q: %v", relPath, err)
+		}
+		var fkEnabled int
+		if err := db.SQL.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fkEnabled); err != nil || fkEnabled != 1 {
+			_ = db.Close()
+			t.Fatalf("expected foreign_keys=1 for %q, got %d err=%v", relPath, fkEnabled, err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("close db at %q: %v", relPath, err)
+		}
+		expectedPath := relPath
+		if expectedPath == "" {
+			expectedPath = defaultDBPath
+		}
+		if _, err := os.Stat(expectedPath); err != nil {
+			t.Fatalf("expected db file to exist at %q: %v", expectedPath, err)
+		}
 	}
 
 	// Open real SQLite databases at paths containing ?, #, %, and spaces.

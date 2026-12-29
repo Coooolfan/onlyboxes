@@ -60,7 +60,11 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 		return nil, err
 	}
 
-	db, err := sql.Open("sqlite", buildSQLiteDSN(path, busyTimeout))
+	dsn, err := buildSQLiteDSN(path, busyTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("build sqlite dsn: %w", err)
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -108,7 +112,7 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 	}, nil
 }
 
-func buildSQLiteDSN(path string, busyTimeoutMS int) string {
+func buildSQLiteDSN(path string, busyTimeoutMS int) (string, error) {
 	params := url.Values{}
 	params.Add("_pragma", "foreign_keys(1)")
 	params.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busyTimeoutMS))
@@ -117,7 +121,7 @@ func buildSQLiteDSN(path string, busyTimeoutMS int) string {
 	encodedParams := params.Encode()
 
 	if path == ":memory:" {
-		return path + "?" + encodedParams
+		return path + "?" + encodedParams, nil
 	}
 	if strings.HasPrefix(path, "file:") {
 		base, frag, hasFrag := strings.Cut(path, "#")
@@ -129,15 +133,23 @@ func buildSQLiteDSN(path string, busyTimeoutMS int) string {
 		if hasFrag {
 			dsn += "#" + frag
 		}
-		return dsn
+		return dsn, nil
 	}
 
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	slashed := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
 	u := &url.URL{
 		Scheme:   "file",
-		Path:     filepath.ToSlash(path),
+		Path:     slashed,
 		RawQuery: encodedParams,
 	}
-	return u.String()
+	return u.String(), nil
 }
 
 func verifyForeignKeys(ctx context.Context, db *sql.DB) error {
