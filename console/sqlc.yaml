@@ -1,32 +1,13 @@
 version: "2"
+# Both drivers bind $1, $2, ... through database/sql. Keep queries portable
+# and exercise them against both migration sets in CI.
 sql:
-  - engine: sqlite
-    schema:
-      - "db/migrations/00001_init.sql"
-      - "db/migrations/00002_dashboard_credentials.sql"
-      - "db/migrations/00003_accounts_and_token_binding.sql"
-      - "db/migrations/00004_worker_sys_owner_claims.sql"
-      - "db/migrations/00005_api_keys.sql"
-      - "db/migrations/00006_terminal_session_routes.sql"
-      - "db/migrations/00007_proxy_routes.sql"
-      - "db/migrations/00009_multiple_worker_sys_per_owner.sql"
-      - "db/migrations/00010_persistent_volumes.sql"
-      - "db/migrations/00011_schema_cleanup.sql"
-    queries:
-      - "db/queries/accounts.sql"
-      - "db/queries/dashboard_sessions.sql"
-      - "db/queries/workers.sql"
-      - "db/queries/access_credentials.sql"
-      - "db/queries/tasks.sql"
-      - "db/queries/maintenance.sql"
-      - "db/queries/terminal_session_routes.sql"
-      - "db/queries/proxy_routes.sql"
-      - "db/queries/persistent_volumes.sql"
+  - engine: postgresql
+    schema: "db/migrations/postgres"
+    queries: "db/queries"
     gen:
       go:
         package: "sqlc"
         out: "internal/persistence/sqlc"
         emit_json_tags: true
-        emit_interface: false
-        emit_exact_table_names: false
         omit_unused_structs: true

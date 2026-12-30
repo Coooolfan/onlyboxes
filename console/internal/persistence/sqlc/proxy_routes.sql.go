@@ -12,7 +12,7 @@ import (
 const countActiveProxyRoutesByOwner = `-- name: CountActiveProxyRoutesByOwner :one
 SELECT COUNT(*)
 FROM proxy_routes
-WHERE owner_id = ? AND expires_at_unix_ms > ?
+WHERE owner_id = $1 AND expires_at_unix_ms > $2
 `
 
 type CountActiveProxyRoutesByOwnerParams struct {
@@ -30,7 +30,7 @@ func (q *Queries) CountActiveProxyRoutesByOwner(ctx context.Context, arg CountAc
 const countActiveProxyRoutesByOwnerAndSession = `-- name: CountActiveProxyRoutesByOwnerAndSession :one
 SELECT COUNT(*)
 FROM proxy_routes
-WHERE owner_id = ? AND session_id = ? AND expires_at_unix_ms > ?
+WHERE owner_id = $1 AND session_id = $2 AND expires_at_unix_ms > $3
 `
 
 type CountActiveProxyRoutesByOwnerAndSessionParams struct {
@@ -48,7 +48,7 @@ func (q *Queries) CountActiveProxyRoutesByOwnerAndSession(ctx context.Context, a
 
 const deleteActiveProxyRouteByKeyAndOwner = `-- name: DeleteActiveProxyRouteByKeyAndOwner :execrows
 DELETE FROM proxy_routes
-WHERE route_key = ? AND owner_id = ? AND expires_at_unix_ms > ?
+WHERE route_key = $1 AND owner_id = $2 AND expires_at_unix_ms > $3
 `
 
 type DeleteActiveProxyRouteByKeyAndOwnerParams struct {
@@ -67,7 +67,7 @@ func (q *Queries) DeleteActiveProxyRouteByKeyAndOwner(ctx context.Context, arg D
 
 const deleteExpiredProxyRoutes = `-- name: DeleteExpiredProxyRoutes :execrows
 DELETE FROM proxy_routes
-WHERE expires_at_unix_ms <= ?
+WHERE expires_at_unix_ms <= $1
 `
 
 func (q *Queries) DeleteExpiredProxyRoutes(ctx context.Context, expiresAtUnixMs int64) (int64, error) {
@@ -88,7 +88,7 @@ SELECT
     created_at_unix_ms,
     expires_at_unix_ms
 FROM proxy_routes
-WHERE route_key = ? AND expires_at_unix_ms > ?
+WHERE route_key = $1 AND expires_at_unix_ms > $2
 LIMIT 1
 `
 
@@ -121,7 +121,7 @@ INSERT INTO proxy_routes (
     port,
     created_at_unix_ms,
     expires_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?)
+) VALUES ($1, $2, $3, $4, $5, $6, $7)
 ON CONFLICT(route_key) DO NOTHING
 `
 
@@ -161,7 +161,7 @@ SELECT
     created_at_unix_ms,
     expires_at_unix_ms
 FROM proxy_routes
-WHERE (?1 = '' OR owner_id = ?1) AND expires_at_unix_ms > ?2
+WHERE (owner_id = $1 OR $1 = '') AND expires_at_unix_ms > $2
 ORDER BY created_at_unix_ms DESC, route_key ASC
 `
 

@@ -2,7 +2,12 @@ package migrations
 
 import "embed"
 
-// Files contains goose migration files.
+// SQLite contains goose migration files for SQLite.
 //
-//go:embed *.sql
-var Files embed.FS
+//go:embed sqlite/*.sql
+var SQLite embed.FS
+
+// Postgres contains goose migration files for PostgreSQL.
+//
+//go:embed postgres/*.sql
+var Postgres embed.FS

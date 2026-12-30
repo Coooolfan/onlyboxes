@@ -84,6 +84,20 @@ jobs:
     needs: changes
     if: needs.changes.outputs.console == 'true'
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: onlyboxes
+          POSTGRES_PASSWORD: onlyboxes
+          POSTGRES_DB: onlyboxes_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U onlyboxes -d onlyboxes_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     defaults:
       run:
         working-directory: ./console
@@ -115,8 +129,14 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Unit tests
+      - name: Unit tests (SQLite)
         run: go test ./...
+
+      - name: Unit tests (PostgreSQL)
+        env:
+          CONSOLE_TEST_DB_DRIVER: postgres
+          CONSOLE_TEST_PG_DSN: postgres://onlyboxes:onlyboxes@127.0.0.1:5432/onlyboxes_test?sslmode=disable
+        run: go test -count=1 ./...
 
   worker-docker:
     name: Check worker-docker

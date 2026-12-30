@@ -47,13 +47,7 @@ console 只在**首次初始化数据库**时生成管理员账号并打印一�
 scripts/dev.sh creds
 ```
 
-若凭据已丢失，删库重建：
-
-```bash
-scripts/dev.sh stop console
-rm console/db/onlyboxes-console.db
-scripts/dev.sh start console && scripts/dev.sh creds
-```
+若凭据已丢失且需要全新的开发环境，先执行 `scripts/dev.sh stop console`，再在 `scripts/dev.env` 中指定新的 SQLite 文件或空的 PostgreSQL 数据库。启动后用 `scripts/dev.sh creds` 查看初始管理员凭据。切换数据库不会复制原有数据。
 
 ### 配置
 
@@ -63,7 +57,7 @@ tmux server 的环境与调用方 shell 是隔离的，`FOO=bar scripts/dev.sh s
 cp scripts/dev.env.example scripts/dev.env
 ```
 
-改动后 `restart` 对应服务生效。
+改动后 `restart` 对应服务生效。如需在本地连接 PostgreSQL，可自行启动 PostgreSQL 实例并在 `scripts/dev.env` 中配置 `CONSOLE_DB_DRIVER=postgres` 与 `CONSOLE_DB_DSN`（`dev.sh` 不负责托管 PostgreSQL 进程）。
 
 Worker 凭据和运行参数使用独立文件 `scripts/.dev/<worker>.env`，由 `dev.sh` 自动管理，不应手动复制到 `scripts/dev.env`。
 

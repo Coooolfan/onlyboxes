@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,16 +12,17 @@ import (
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 )
 
 func seedAccountForTest(t *testing.T, store *Store, accountID string) {
 	t.Helper()
 	nowMS := time.Now().UnixMilli()
 	if _, err := store.Persistence().SQL.ExecContext(context.Background(), `
-		INSERT OR IGNORE INTO accounts (
+		INSERT INTO accounts (
 			account_id, username, username_key, password_hash, hash_algo,
 			is_admin, created_at_unix_ms, updated_at_unix_ms
-		) VALUES (?, ?, ?, 'hash', 'test', 0, ?, ?)
+		) VALUES ($1, $2, $3, 'hash', 'test', 0, $4, $5) ON CONFLICT DO NOTHING
 	`, accountID, accountID, strings.ToLower(accountID), nowMS, nowMS); err != nil {
 		t.Fatalf("seed account %q: %v", accountID, err)
 	}
@@ -33,10 +33,10 @@ func upsertWorkerForTest(store *Store, hello *registryv1.ConnectHello, now time.
 	nowMS := now.UnixMilli()
 	ctx := context.Background()
 	if _, err := store.Persistence().SQL.ExecContext(ctx, `
-		INSERT OR IGNORE INTO worker_nodes (
+		INSERT INTO worker_nodes (
 			node_id, provisioned, owner_id, worker_type,
 			node_name, executor_kind, version, registered_at_unix_ms, last_seen_at_unix_ms
-		) VALUES (?, 0, NULL, '', ?, '', '', ?, ?)
+		) VALUES ($1, 0, NULL, '', $2, '', '', $3, $4) ON CONFLICT DO NOTHING
 	`, nodeID, nodeID, nowMS, nowMS); err != nil {
 		return err
 	}
@@ -233,12 +233,14 @@ func TestStoreSeedProvisionedWorkersCountsAsOffline(t *testing.T) {
 func TestStoreListsMultipleWorkerSysForOwner(t *testing.T) {
 	store := newTestStore(t)
 	now := time.Unix(1_700_003_500, 0)
-	var claimTableCount int
-	if err := store.Persistence().SQL.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'worker_sys_owner_claims'").Scan(&claimTableCount); err != nil {
-		t.Fatalf("inspect migrated schema: %v", err)
-	}
-	if claimTableCount != 0 {
-		t.Fatalf("worker_sys_owner_claims must be removed by migration 00009")
+	if store.Persistence().Driver == persistence.DriverSQLite {
+		var claimTableCount int
+		if err := store.Persistence().SQL.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'worker_sys_owner_claims'").Scan(&claimTableCount); err != nil {
+			t.Fatalf("inspect migrated schema: %v", err)
+		}
+		if claimTableCount != 0 {
+			t.Fatalf("worker_sys_owner_claims must be removed by migration 00009")
+		}
 	}
 
 	seedAccountForTest(t, store, "owner-a")
@@ -345,16 +347,7 @@ func TestStoreUpsertReturnsErrorOnTxFailure(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert credential: %v", err)
 	}
-	if _, err := store.Persistence().SQL.ExecContext(
-		context.Background(),
-		`CREATE TRIGGER fail_upsert_worker_capability
-BEFORE INSERT ON worker_capabilities
-BEGIN
-  SELECT RAISE(FAIL, 'forced upsert failure');
-END`,
-	); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, store.Persistence(), "fail_upsert_worker_capability", "INSERT", "worker_capabilities", "", "forced upsert failure")
 
 	err := store.UpsertIfCredentialExists(&registryv1.ConnectHello{
 		NodeId:       "node-upsert-fail",
@@ -366,7 +359,10 @@ END`,
 	}
 }
 
-func TestProxyRoutesUseTerminalSessionForeignKey(t *testing.T) {
+func TestSQLiteProxyRouteMigration(t *testing.T) {
+	if dbtest.Driver(t) != persistence.DriverSQLite {
+		t.Skip("SQLite schema inspection")
+	}
 	store := newTestStore(t)
 	ctx := context.Background()
 	rows, err := store.Persistence().SQL.QueryContext(ctx, "PRAGMA foreign_key_list(proxy_routes)")
@@ -595,7 +591,7 @@ func TestStoreListFiltersWorkerTypeWithoutOwnerID(t *testing.T) {
 	ctx := context.Background()
 
 	for _, accID := range []string{"owner-1", "owner-2"} {
-		if err := store.Persistence().Queries.InsertAccount(ctx, sqlc.InsertAccountParams{
+		if _, err := store.Persistence().Queries.InsertAccount(ctx, sqlc.InsertAccountParams{
 			AccountID:       accID,
 			Username:        accID,
 			UsernameKey:     accID,
@@ -672,21 +668,52 @@ func TestStoreWorkerTypeByNodeIDPropagatesDBError(t *testing.T) {
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 
-	db, err := persistence.Open(context.Background(), persistence.Options{
-		Path:             filepath.Join(t.TempDir(), "registry-store.db"),
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open test registry db: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = db.Close()
-	})
+	db := dbtest.Open(t)
 	store, err := NewStoreWithPersistence(db)
 	if err != nil {
 		t.Fatalf("new store with persistence: %v", err)
 	}
 	return store
+}
+
+func TestConcurrentProxyRouteQuota(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	seedAccountForTest(t, store, "owner")
+	seedProvisionedWorkersForTest(t, store, []ProvisionedWorker{{NodeID: "node"}}, now, time.Second)
+	if _, err := store.Persistence().Queries.UpsertTerminalSessionRoute(ctx, sqlc.UpsertTerminalSessionRouteParams{
+		OwnerID: "owner", SessionID: "session", NodeID: "node", LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const attempts = 8
+	start := make(chan struct{})
+	results := make(chan error, attempts)
+	for i := range attempts {
+		go func() {
+			<-start
+			ok, err := store.InsertProxyRoute(ctx, sqlc.ProxyRoute{
+				RouteKey: fmt.Sprintf("route%d", i), OwnerID: "owner", SessionID: "session", NodeID: "node",
+				Port: 8080, CreatedAtUnixMs: now.UnixMilli(), ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli(),
+			}, 1, 0)
+			if !ok && err == nil {
+				err = errors.New("unexpected key collision")
+			}
+			results <- err
+		}()
+	}
+	close(start)
+	created := 0
+	for range attempts {
+		if err := <-results; err == nil {
+			created++
+		} else if !errors.Is(err, ErrProxyRouteAccountLimitReached) {
+			t.Errorf("insert proxy route: %v", err)
+		}
+	}
+	if created != 1 {
+		t.Fatalf("expected one route, created %d", created)
+	}
 }

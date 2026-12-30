@@ -11,7 +11,7 @@ import (
 
 const deleteAccessCredentialByIDKindAndAccount = `-- name: DeleteAccessCredentialByIDKindAndAccount :execrows
 DELETE FROM access_credentials
-WHERE credential_id = ? AND kind = ? AND account_id = ?
+WHERE credential_id = $1 AND kind = $2 AND account_id = $3
 `
 
 type DeleteAccessCredentialByIDKindAndAccountParams struct {
@@ -41,7 +41,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM access_credentials
-WHERE account_id = ? AND kind = ? AND name_key = ?
+WHERE account_id = $1 AND kind = $2 AND name_key = $3
 LIMIT 1
 `
 
@@ -82,7 +82,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM access_credentials
-WHERE credential_id = ?
+WHERE credential_id = $1
 LIMIT 1
 `
 
@@ -117,7 +117,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM access_credentials
-WHERE kind = ? AND secret_hash = ?
+WHERE kind = $1 AND secret_hash = $2
 LIMIT 1
 `
 
@@ -144,7 +144,7 @@ func (q *Queries) GetAccessCredentialByKindAndHash(ctx context.Context, arg GetA
 	return i, err
 }
 
-const insertAccessCredential = `-- name: InsertAccessCredential :exec
+const insertAccessCredential = `-- name: InsertAccessCredential :execrows
 INSERT INTO access_credentials (
     credential_id,
     kind,
@@ -156,7 +156,8 @@ INSERT INTO access_credentials (
     generated,
     created_at_unix_ms,
     updated_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT DO NOTHING
 `
 
 type InsertAccessCredentialParams struct {
@@ -172,8 +173,8 @@ type InsertAccessCredentialParams struct {
 	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
 }
 
-func (q *Queries) InsertAccessCredential(ctx context.Context, arg InsertAccessCredentialParams) error {
-	_, err := q.db.ExecContext(ctx, insertAccessCredential,
+func (q *Queries) InsertAccessCredential(ctx context.Context, arg InsertAccessCredentialParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, insertAccessCredential,
 		arg.CredentialID,
 		arg.Kind,
 		arg.AccountID,
@@ -185,7 +186,10 @@ func (q *Queries) InsertAccessCredential(ctx context.Context, arg InsertAccessCr
 		arg.CreatedAtUnixMs,
 		arg.UpdatedAtUnixMs,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const listAccessCredentialsByAccountAndKind = `-- name: ListAccessCredentialsByAccountAndKind :many
@@ -201,7 +205,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM access_credentials
-WHERE account_id = ? AND kind = ?
+WHERE account_id = $1 AND kind = $2
 ORDER BY created_at_unix_ms ASC, credential_id ASC
 `
 

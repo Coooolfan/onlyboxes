@@ -614,11 +614,11 @@ func TestWorkerHandlersFailClosedWithoutValidSession(t *testing.T) {
 
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
-		name           string
-		injectInvalid  bool
-		method         string
-		path           string
-		body           string
+		name          string
+		injectInvalid bool
+		method        string
+		path          string
+		body          string
 	}{
 		{name: "list_missing_session", method: http.MethodGet, path: "/workers"},
 		{name: "list_invalid_session", injectInvalid: true, method: http.MethodGet, path: "/workers"},
@@ -662,7 +662,7 @@ func TestRequireAuthFailsClosedOnInvalidSessionAccount(t *testing.T) {
 	nowMS := time.Now().UnixMilli()
 	if _, err := bundle.DB.SQL.ExecContext(context.Background(), `
 		INSERT INTO accounts (account_id, username, username_key, password_hash, hash_algo, is_admin, created_at_unix_ms, updated_at_unix_ms)
-		VALUES ('acc-corrupted', '   ', 'corrupted-key', 'hash', 'bcrypt', 0, ?, ?)
+		VALUES ('acc-corrupted', '   ', 'corrupted-key', 'hash', 'bcrypt', 0, $1, $2)
 	`, nowMS, nowMS); err != nil {
 		t.Fatalf("insert corrupted account: %v", err)
 	}

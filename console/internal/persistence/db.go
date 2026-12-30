@@ -4,55 +4,76 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/onlyboxes/onlyboxes/console/db/migrations"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite"
 )
 
+type Driver string
+
 const (
-	defaultDBPath         = "./db/onlyboxes-console.db"
-	defaultBusyTimeoutMS  = 5000
-	defaultTaskRetentionD = 30
+	DriverSQLite   Driver = "sqlite"
+	DriverPostgres Driver = "postgres"
+
+	defaultDBPath             = "./db/onlyboxes-console.db"
+	defaultBusyTimeoutMS      = 5000
+	defaultTaskRetentionD     = 30
+	DefaultPGMaxOpenConns     = 25
+	DefaultPGMaxIdleConns     = 5
+	DefaultPGConnMaxLifetimeS = 300
+	DefaultPGConnMaxIdleTimeS = 60
 )
 
+func NormalizeDriver(raw string) (Driver, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "sqlite", "sqlite3":
+		return DriverSQLite, nil
+	case "postgres", "postgresql":
+		return DriverPostgres, nil
+	default:
+		return "", fmt.Errorf("unsupported database driver %q (expected sqlite or postgres)", raw)
+	}
+}
+
 type Options struct {
-	Path             string
-	BusyTimeoutMS    int
-	HashKey          string
-	TaskRetentionDay int
+	Driver             string
+	Path               string
+	DSN                string
+	BusyTimeoutMS      int
+	MaxOpenConns       int
+	MaxIdleConns       int
+	ConnMaxLifetimeSec int
+	ConnMaxIdleTimeSec int
+	HashKey            string
+	TaskRetentionDay   int
 }
 
 type DB struct {
+	Driver  Driver
 	SQL     *sql.DB
 	Queries *sqlc.Queries
 	Hasher  *Hasher
 }
 
-var gooseSetupOnce sync.Once
-
 func Open(ctx context.Context, opts Options) (*DB, error) {
-	path := strings.TrimSpace(opts.Path)
-	if path == "" {
-		path = defaultDBPath
+	driver, err := NormalizeDriver(opts.Driver)
+	if err != nil {
+		return nil, err
 	}
-	busyTimeout := opts.BusyTimeoutMS
-	if busyTimeout <= 0 {
-		busyTimeout = defaultBusyTimeoutMS
-	}
+
 	taskRetentionDays := opts.TaskRetentionDay
 	if taskRetentionDays <= 0 {
 		taskRetentionDays = defaultTaskRetentionD
-	}
-	if err := ensureParentDir(path); err != nil {
-		return nil, err
 	}
 
 	hasher, err := NewHasher(opts.HashKey)
@@ -60,14 +81,16 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 		return nil, err
 	}
 
-	dsn, err := buildSQLiteDSN(path, busyTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("build sqlite dsn: %w", err)
+	var db *sql.DB
+	if driver == DriverPostgres {
+		db, err = openPostgres(ctx, opts)
+	} else {
+		db, err = openSQLite(opts)
 	}
-	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
+		return nil, err
 	}
+
 	cleanupOnErr := true
 	defer func() {
 		if cleanupOnErr {
@@ -75,15 +98,14 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 		}
 	}()
 
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	db.SetConnMaxLifetime(0)
-
-	if err := runMigrations(ctx, db); err != nil {
+	if err := runMigrations(ctx, driver, db); err != nil {
 		return nil, err
 	}
-	if err := verifyForeignKeys(ctx, db); err != nil {
-		return nil, err
+
+	if driver == DriverSQLite {
+		if err := verifyForeignKeys(ctx, db); err != nil {
+			return nil, err
+		}
 	}
 
 	queries := sqlc.New(db)
@@ -106,10 +128,79 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 
 	cleanupOnErr = false
 	return &DB{
+		Driver:  driver,
 		SQL:     db,
 		Queries: queries,
 		Hasher:  hasher,
 	}, nil
+}
+
+func openSQLite(opts Options) (*sql.DB, error) {
+	path := strings.TrimSpace(opts.Path)
+	if path == "" {
+		path = defaultDBPath
+	}
+	busyTimeout := opts.BusyTimeoutMS
+	if busyTimeout <= 0 {
+		busyTimeout = defaultBusyTimeoutMS
+	}
+	if err := ensureParentDir(path); err != nil {
+		return nil, err
+	}
+
+	dsn, err := buildSQLiteDSN(path, busyTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("build sqlite dsn: %w", err)
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	return db, nil
+}
+
+func openPostgres(ctx context.Context, opts Options) (*sql.DB, error) {
+	dsn := strings.TrimSpace(opts.DSN)
+	if dsn == "" {
+		return nil, fmt.Errorf("CONSOLE_DB_DSN is required when CONSOLE_DB_DRIVER=postgres")
+	}
+
+	pgCfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		// pgx parse errors may include credentials from malformed connection strings.
+		return nil, fmt.Errorf("invalid PostgreSQL connection string in CONSOLE_DB_DSN")
+	}
+	db := stdlib.OpenDB(*pgCfg)
+
+	maxOpen := opts.MaxOpenConns
+	if maxOpen <= 0 {
+		maxOpen = DefaultPGMaxOpenConns
+	}
+	maxIdle := opts.MaxIdleConns
+	if maxIdle <= 0 {
+		maxIdle = DefaultPGMaxIdleConns
+	}
+	connMaxLifetime := opts.ConnMaxLifetimeSec
+	if connMaxLifetime <= 0 {
+		connMaxLifetime = DefaultPGConnMaxLifetimeS
+	}
+	connMaxIdleTime := opts.ConnMaxIdleTimeSec
+	if connMaxIdleTime <= 0 {
+		connMaxIdleTime = DefaultPGConnMaxIdleTimeS
+	}
+
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(min(maxOpen, maxIdle))
+	db.SetConnMaxLifetime(time.Duration(connMaxLifetime) * time.Second)
+	db.SetConnMaxIdleTime(time.Duration(connMaxIdleTime) * time.Second)
+
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping postgres: %w", err)
+	}
+	return db, nil
 }
 
 func buildSQLiteDSN(path string, busyTimeoutMS int) (string, error) {
@@ -178,16 +269,41 @@ func verifyForeignKeys(ctx context.Context, db *sql.DB) error {
 	return rows.Err()
 }
 
-func runMigrations(ctx context.Context, db *sql.DB) error {
-	gooseSetupOnce.Do(func() {
-		goose.SetBaseFS(migrations.Files)
-		goose.SetVerbose(false)
-	})
-	if err := goose.SetDialect("sqlite3"); err != nil {
-		return fmt.Errorf("set goose dialect: %w", err)
+// NewMigrationProvider constructs a goose migration provider scoped to the
+// given database driver without mutating package-level goose state.
+func NewMigrationProvider(driver Driver, db *sql.DB) (*goose.Provider, error) {
+	var (
+		dialect goose.Dialect
+		subFS   fs.FS
+		err     error
+	)
+	switch driver {
+	case DriverSQLite:
+		dialect = goose.DialectSQLite3
+		subFS, err = fs.Sub(migrations.SQLite, "sqlite")
+	case DriverPostgres:
+		dialect = goose.DialectPostgres
+		subFS, err = fs.Sub(migrations.Postgres, "postgres")
+	default:
+		return nil, fmt.Errorf("unsupported database driver %q", driver)
 	}
-	if err := goose.UpContext(ctx, db, "."); err != nil {
-		return fmt.Errorf("goose up: %w", err)
+	if err != nil {
+		return nil, fmt.Errorf("load %s migrations: %w", driver, err)
+	}
+	provider, err := goose.NewProvider(dialect, db, subFS, goose.WithLogger(goose.NopLogger()))
+	if err != nil {
+		return nil, fmt.Errorf("create goose provider (%s): %w", driver, err)
+	}
+	return provider, nil
+}
+
+func runMigrations(ctx context.Context, driver Driver, db *sql.DB) error {
+	provider, err := NewMigrationProvider(driver, db)
+	if err != nil {
+		return err
+	}
+	if _, err := provider.Up(ctx); err != nil {
+		return fmt.Errorf("goose up (%s): %w", driver, err)
 	}
 	return nil
 }
@@ -222,9 +338,9 @@ func (d *DB) WithTx(ctx context.Context, fn func(q *sqlc.Queries) error) error {
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
 	qtx := d.Queries.WithTx(tx)
 	if err := fn(qtx); err != nil {
-		_ = tx.Rollback()
 		return err
 	}
 	return tx.Commit()

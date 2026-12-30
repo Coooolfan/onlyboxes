@@ -1,4 +1,4 @@
--- name: InsertTask :exec
+-- name: InsertTask :execrows
 INSERT INTO tasks (
     task_id,
     owner_id,
@@ -15,7 +15,8 @@ INSERT INTO tasks (
     deadline_at_unix_ms,
     completed_at_unix_ms,
     expires_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+ON CONFLICT (owner_id, request_id) WHERE request_id <> '' DO NOTHING;
 
 -- name: GetTaskByID :one
 SELECT
@@ -35,7 +36,7 @@ SELECT
     completed_at_unix_ms,
     expires_at_unix_ms
 FROM tasks
-WHERE task_id = ?
+WHERE task_id = $1
 LIMIT 1;
 
 -- name: GetTaskByOwnerAndRequest :one
@@ -56,31 +57,31 @@ SELECT
     completed_at_unix_ms,
     expires_at_unix_ms
 FROM tasks
-WHERE owner_id = ? AND request_id = ?
+WHERE owner_id = $1 AND request_id = $2
 LIMIT 1;
 
 -- name: MarkTaskRunning :execrows
 UPDATE tasks
 SET status = 'running',
-    command_id = ?,
-    updated_at_unix_ms = ?
-WHERE task_id = ?
+    command_id = $1,
+    updated_at_unix_ms = $2
+WHERE task_id = $3
   AND status IN ('queued', 'dispatched', 'running');
 
 -- name: MarkTaskTerminal :execrows
 UPDATE tasks
-SET status = ?,
-    result_json = ?,
-    error_code = ?,
-    error_message = ?,
-    updated_at_unix_ms = ?,
-    completed_at_unix_ms = ?,
-    expires_at_unix_ms = ?
-WHERE task_id = ?
+SET status = $1,
+    result_json = $2,
+    error_code = $3,
+    error_message = $4,
+    updated_at_unix_ms = $5,
+    completed_at_unix_ms = $6,
+    expires_at_unix_ms = $7
+WHERE task_id = $8
   AND status IN ('queued', 'dispatched', 'running');
 
 -- name: DeleteExpiredTerminalTasks :execrows
 DELETE FROM tasks
 WHERE status IN ('succeeded', 'failed', 'timeout', 'canceled')
   AND expires_at_unix_ms > 0
-  AND expires_at_unix_ms <= ?;
+  AND expires_at_unix_ms <= $1;

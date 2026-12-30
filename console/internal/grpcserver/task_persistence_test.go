@@ -9,6 +9,7 @@ import (
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
@@ -19,7 +20,7 @@ func insertQueuedTaskForTest(t *testing.T, svc *RegistryService, taskID string, 
 	if queries == nil {
 		t.Fatalf("task queries must be available")
 	}
-	if err := queries.InsertTask(context.Background(), sqlc.InsertTaskParams{
+	if _, err := queries.InsertTask(context.Background(), sqlc.InsertTaskParams{
 		TaskID:            taskID,
 		OwnerID:           ownerID,
 		RequestID:         "",
@@ -60,17 +61,7 @@ func TestExecuteTaskMarksPersistenceErrorWhenMarkRunningFails(t *testing.T) {
 	const ownerID = "owner-a"
 	insertQueuedTaskForTest(t, svc, taskID, ownerID, "echo", now)
 
-	if _, err := svc.store.Persistence().SQL.ExecContext(
-		context.Background(),
-		`CREATE TRIGGER fail_mark_running
-BEFORE UPDATE OF status ON tasks
-WHEN NEW.status = 'running'
-BEGIN
-  SELECT RAISE(FAIL, 'forced mark running failure');
-END`,
-	); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, svc.store.Persistence(), "fail_mark_running", "UPDATE OF status", "tasks", "NEW.status = 'running'", "forced mark running failure")
 
 	runtime := &taskRecord{
 		done:   make(chan struct{}),
@@ -130,17 +121,7 @@ func TestCancelTaskReturnsErrorWhenTerminalWriteFails(t *testing.T) {
 	const ownerID = "owner-a"
 	insertQueuedTaskForTest(t, svc, taskID, ownerID, "echo", now)
 
-	if _, err := svc.store.Persistence().SQL.ExecContext(
-		context.Background(),
-		`CREATE TRIGGER fail_mark_canceled
-BEFORE UPDATE OF status ON tasks
-WHEN NEW.status = 'canceled'
-BEGIN
-  SELECT RAISE(FAIL, 'forced cancel terminal failure');
-END`,
-	); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, svc.store.Persistence(), "fail_mark_canceled", "UPDATE OF status", "tasks", "NEW.status = 'canceled'", "forced cancel terminal failure")
 
 	if _, err := svc.CancelTask(taskID, ownerID); err == nil {
 		t.Fatalf("expected CancelTask to return error when terminal write fails")

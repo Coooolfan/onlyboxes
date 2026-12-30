@@ -137,7 +137,7 @@ func TestProxyRouteListAdminScopeAndPagination(t *testing.T) {
 	}
 	if _, err := store.Persistence().SQL.ExecContext(context.Background(), `
 		INSERT INTO proxy_routes (route_key, owner_id, session_id, node_id, port, created_at_unix_ms, expires_at_unix_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`, "dddddddddddddddddddddddddd", "owner-a", "session-expired", "worker-1", 8080, now.Add(-2*time.Minute).UnixMilli(), now.Add(-time.Second).UnixMilli()); err != nil {
 		t.Fatalf("seed expired proxy route: %v", err)
 	}

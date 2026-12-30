@@ -35,47 +35,20 @@ func (s *Store) UpsertIfCredentialExists(req *registryv1.ConnectHello, expectedS
 	nowMS := now.UnixMilli()
 
 	return s.db.WithTx(ctx, func(q *sqlc.Queries) error {
-		cred, err := q.GetWorkerCredentialByNode(ctx, nodeID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrWorkerCredentialMissing
-		}
-		if err != nil {
-			return err
-		}
-		secretHash := strings.TrimSpace(cred.SecretHash)
-		if secretHash == "" || (expectedSecretHash != "" && secretHash != expectedSecretHash) {
-			return ErrWorkerCredentialMissing
-		}
-
-		existingNode, err := q.GetWorkerNodeByID(ctx, nodeID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrWorkerCredentialMissing
-		}
-		if err != nil {
-			return err
-		}
-		resolvedNodeName := nodeName
-		if resolvedNodeName == "" {
-			resolvedNodeName = existingNode.NodeName
-		}
-
-		provisioned := int64(0)
-		if existingNode.Provisioned != 0 {
-			provisioned = 1
-		}
-
-		if err := q.UpsertWorkerNode(ctx, sqlc.UpsertWorkerNodeParams{
+		rows, err := q.UpdateWorkerRegistration(ctx, sqlc.UpdateWorkerRegistrationParams{
 			NodeID:             nodeID,
-			Provisioned:        provisioned,
-			OwnerID:            existingNode.OwnerID,
-			WorkerType:         existingNode.WorkerType,
-			NodeName:           resolvedNodeName,
+			ExpectedHash:       expectedSecretHash,
+			NodeName:           nodeName,
 			ExecutorKind:       req.GetExecutorKind(),
 			Version:            req.GetVersion(),
 			RegisteredAtUnixMs: nowMS,
 			LastSeenAtUnixMs:   nowMS,
-		}); err != nil {
+		})
+		if err != nil {
 			return err
+		}
+		if rows == 0 {
+			return ErrWorkerCredentialMissing
 		}
 		if err := q.DeleteWorkerCapabilitiesByNode(ctx, nodeID); err != nil {
 			return err
