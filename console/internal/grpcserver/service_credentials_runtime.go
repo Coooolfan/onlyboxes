@@ -12,7 +12,6 @@ import (
 
 	"github.com/onlyboxes/onlyboxes/api/uuidv4"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
-	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -86,24 +85,11 @@ func (s *RegistryService) DeleteProvisionedWorker(nodeID string) (bool, error) {
 	}
 
 	ctx := context.Background()
-	deleted := false
-	if err := db.WithTx(ctx, func(q *sqlc.Queries) error {
-		if _, err := q.DeleteTerminalSessionRoutesByNode(ctx, trimmedNodeID); err != nil {
-			return fmt.Errorf("delete terminal session routes for worker: %w", err)
-		}
-		credRows, err := q.DeleteWorkerCredentialByNode(ctx, trimmedNodeID)
-		if err != nil {
-			return fmt.Errorf("delete worker credential: %w", err)
-		}
-		nodeRows, err := q.DeleteWorkerNodeByID(ctx, trimmedNodeID)
-		if err != nil {
-			return fmt.Errorf("delete worker node: %w", err)
-		}
-		deleted = credRows > 0 || nodeRows > 0
-		return nil
-	}); err != nil {
-		return false, err
+	nodeRows, err := db.Queries.DeleteWorkerNodeByID(ctx, trimmedNodeID)
+	if err != nil {
+		return false, fmt.Errorf("delete worker node: %w", err)
 	}
+	deleted := nodeRows > 0
 
 	s.clearTerminalRouteReservationsByNode(trimmedNodeID)
 	if !deleted {

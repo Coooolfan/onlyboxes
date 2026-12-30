@@ -166,6 +166,9 @@ func TestOpenPostgresErrorDoesNotLeakPassword(t *testing.T) {
 	for _, dsn := range []string{
 		"postgres://onlyboxes:" + secret + "@127.0.0.1:1/onlyboxes?sslmode=disable&connect_timeout=1",
 		"postgres://onlyboxes:" + secret + "@127.0.0.1:invalid/onlyboxes",
+		"postgres://onlyboxes:" + secret + ":suffix%ZZ@127.0.0.1:5432/onlyboxes",
+		"user=onlyboxes password = " + secret + " host=127.0.0.1 sslmode=invalid",
+		"user=onlyboxes password='a\\'" + secret + "' host=127.0.0.1 connect_timeout=invalid",
 	} {
 		_, err := persistence.Open(ctx, persistence.Options{Driver: "postgres", DSN: dsn, HashKey: "test-hash-key"})
 		if err == nil {

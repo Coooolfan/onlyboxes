@@ -468,6 +468,12 @@ func (s *RegistryService) applyTerminalSessionRecoveryReport(session *activeSess
 		}
 
 		if len(deleteRefs) > 0 {
+			slices.SortFunc(deleteRefs, func(a, b sqlc.DeleteTerminalSessionRouteBySessionAndNodeParams) int {
+				if c := cmp.Compare(a.OwnerID, b.OwnerID); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.SessionID, b.SessionID)
+			})
 			if err := db.WithTx(ctx, func(q *sqlc.Queries) error {
 				for _, ref := range deleteRefs {
 					if _, err := q.DeleteTerminalSessionRouteBySessionAndNode(ctx, ref); err != nil {

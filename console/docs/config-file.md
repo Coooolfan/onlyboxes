@@ -37,7 +37,7 @@ Secrets such as `dashboard_password`, `hash_key`, `jit_signing_key`, `db_dsn`, `
 
 - `CONSOLE_DB_DRIVER` / `db_driver`: database backend, `sqlite` (default) or `postgres`. Run one Console instance per database. An unknown driver or a missing PostgreSQL DSN stops startup.
 - SQLite options: `CONSOLE_DB_PATH` (`db_path`, default `./db/onlyboxes-console.db`), `CONSOLE_DB_BUSY_TIMEOUT_MS` (`db_busy_timeout_ms`, default `5000`).
-- PostgreSQL options: `CONSOLE_DB_DSN` (`db_dsn`, required when `db_driver = "postgres"`), `CONSOLE_DB_MAX_OPEN_CONNS` (default `25`), `CONSOLE_DB_MAX_IDLE_CONNS` (default `5`), `CONSOLE_DB_CONN_MAX_LIFETIME_SEC` (default `300`), `CONSOLE_DB_CONN_MAX_IDLE_TIME_SEC` (default `60`).
+- PostgreSQL options: `CONSOLE_DB_DSN` (`db_dsn`, required when `db_driver = "postgres"`), `CONSOLE_DB_MAX_OPEN_CONNS` (`db_max_open_conns`, default `25`), `CONSOLE_DB_MAX_IDLE_CONNS` (`db_max_idle_conns`, default `5`), `CONSOLE_DB_CONN_MAX_LIFETIME_SEC` (`db_conn_max_lifetime_sec`, default `300`), `CONSOLE_DB_CONN_MAX_IDLE_TIME_SEC` (`db_conn_max_idle_time_sec`, default `60`).
 
 ### Public preview proxy configuration
 

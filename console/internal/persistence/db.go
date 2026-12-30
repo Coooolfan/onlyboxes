@@ -11,7 +11,8 @@ import (
 	"strings"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/onlyboxes/onlyboxes/console/db/migrations"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/pressly/goose/v3"
@@ -166,11 +167,12 @@ func openPostgres(ctx context.Context, opts Options) (*sql.DB, error) {
 		return nil, fmt.Errorf("CONSOLE_DB_DSN is required when CONSOLE_DB_DRIVER=postgres")
 	}
 
-	db, err := sql.Open("pgx", dsn)
+	pgCfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
-		// pgx parse errors may include credentials from malformed connection URLs.
+		// pgx parse errors may include credentials from malformed connection strings.
 		return nil, fmt.Errorf("invalid PostgreSQL connection string in CONSOLE_DB_DSN")
 	}
+	db := stdlib.OpenDB(*pgCfg)
 
 	maxOpen := opts.MaxOpenConns
 	if maxOpen <= 0 {
