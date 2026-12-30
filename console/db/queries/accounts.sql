@@ -80,10 +80,6 @@ SET password_hash = ?,
     updated_at_unix_ms = ?
 WHERE account_id = ?;
 
--- name: DeleteAccountByID :execrows
-DELETE FROM accounts
-WHERE account_id = ?;
-
 -- name: DeleteNonAdminAccountByID :execrows
 DELETE FROM accounts
 WHERE account_id = ?

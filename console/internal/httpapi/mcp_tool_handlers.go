@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,23 +13,121 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/grpcserver"
 )
 
+type mcpTerminalResourcePayload struct {
+	SessionID string            `json:"session_id"`
+	FilePath  string            `json:"file_path"`
+	Action    string            `json:"action,omitempty"`
+	SignedURL string            `json:"signed_url,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
+}
+
+type mcpTerminalResourceResult struct {
+	SessionID string `json:"session_id"`
+	FilePath  string `json:"file_path"`
+	MIMEType  string `json:"mime_type"`
+	SizeBytes int64  `json:"size_bytes"`
+	Blob      []byte `json:"blob,omitempty"`
+}
+
+func parseBoundedMS(ptr *int, name string, def, minVal, maxVal int) (time.Duration, string) {
+	value := def
+	if ptr != nil {
+		value = *ptr
+	}
+	if value < minVal || value > maxVal {
+		return 0, fmt.Sprintf("%s must be between %d and %d", name, minVal, maxVal)
+	}
+	return time.Duration(value) * time.Millisecond, ""
+}
+
+func parseResourceToolInput(input mcpReadImageToolInput, computerUseSessionIDPrefix string) (sessionID, filePath, resourceCapability string, timeout time.Duration, err error) {
+	sessionID = strings.TrimSpace(input.SessionID)
+	if sessionID == "" {
+		return "", "", "", 0, invalidParamsError("session_id is required")
+	}
+	filePath = strings.TrimSpace(input.FilePath)
+	if filePath == "" {
+		return "", "", "", 0, invalidParamsError("file_path is required")
+	}
+	timeout, errMsg := parseBoundedMS(input.TimeoutMS, "timeout_ms", defaultTaskTimeoutMS, 1, maxTaskTimeoutMS)
+	if errMsg != "" {
+		return "", "", "", 0, invalidParamsError(errMsg)
+	}
+	resourceCapability = terminalResourceCapabilityName
+	if isComputerUseSessionID(sessionID, computerUseSessionIDPrefix) {
+		resourceCapability = readImageCapabilityName
+	}
+	return sessionID, filePath, resourceCapability, timeout, nil
+}
+
+func runSyncMCPTask[T any](
+	ctx context.Context,
+	dispatcher CommandDispatcher,
+	capability string,
+	payload any,
+	timeout time.Duration,
+	requestID string,
+) (T, error) {
+	var zero T
+	if dispatcher == nil {
+		return zero, errors.New("task dispatcher is unavailable")
+	}
+	ownerID := requestOwnerIDFromContext(ctx)
+	if ownerID == "" {
+		return zero, errors.New("request owner is required")
+	}
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		return zero, fmt.Errorf("failed to encode %s payload", capability)
+	}
+
+	result, err := dispatcher.SubmitTask(ctx, grpcserver.SubmitTaskRequest{
+		Capability: capability,
+		InputJSON:  payloadJSON,
+		Mode:       grpcserver.TaskModeSync,
+		Timeout:    timeout,
+		RequestID:  strings.TrimSpace(requestID),
+		OwnerID:    ownerID,
+	})
+	if err != nil {
+		return zero, mapMCPToolTaskSubmitError(err)
+	}
+	if !result.Completed {
+		return zero, fmt.Errorf("%s task did not complete", capability)
+	}
+
+	task := result.Task
+	switch task.Status {
+	case grpcserver.TaskStatusSucceeded:
+		var decoded T
+		if err := json.Unmarshal(task.ResultJSON, &decoded); err != nil {
+			return zero, fmt.Errorf("invalid %s result payload", capability)
+		}
+		return decoded, nil
+	case grpcserver.TaskStatusTimeout:
+		return zero, errors.New("task timed out")
+	case grpcserver.TaskStatusCanceled:
+		return zero, errors.New("task canceled")
+	case grpcserver.TaskStatusFailed:
+		return zero, formatTaskFailureError(task)
+	default:
+		return zero, fmt.Errorf("unexpected task status: %s", task.Status)
+	}
+}
+
 func handleMCPEchoTool(ctx context.Context, dispatcher CommandDispatcher, input mcpEchoToolInput) (*mcp.CallToolResult, mcpEchoToolOutput, error) {
 	if strings.TrimSpace(input.Message) == "" {
 		return nil, mcpEchoToolOutput{}, invalidParamsError("message is required")
 	}
-
-	timeoutMS := defaultMCPEchoTimeoutMS
-	if input.TimeoutMS != nil {
-		timeoutMS = *input.TimeoutMS
-	}
-	if timeoutMS < minEchoTimeoutMS || timeoutMS > maxEchoTimeoutMS {
-		return nil, mcpEchoToolOutput{}, invalidParamsError("timeout_ms must be between 1 and 60000")
+	timeout, errMsg := parseBoundedMS(input.TimeoutMS, "timeout_ms", defaultEchoTimeoutMS, minEchoTimeoutMS, maxEchoTimeoutMS)
+	if errMsg != "" {
+		return nil, mcpEchoToolOutput{}, invalidParamsError(errMsg)
 	}
 	if dispatcher == nil {
 		return nil, mcpEchoToolOutput{}, errors.New("echo command dispatcher is unavailable")
 	}
 
-	result, err := dispatcher.DispatchEcho(ctx, input.Message, time.Duration(timeoutMS)*time.Millisecond)
+	result, err := dispatcher.DispatchEcho(ctx, input.Message, timeout)
 	if err != nil {
 		return nil, mcpEchoToolOutput{}, mapMCPToolEchoError(err)
 	}
@@ -39,58 +138,12 @@ func handleMCPPythonExecTool(ctx context.Context, dispatcher CommandDispatcher, 
 	if strings.TrimSpace(input.Code) == "" {
 		return nil, mcpPythonExecToolOutput{}, invalidParamsError("code is required")
 	}
-
-	timeoutMS := defaultMCPTaskTimeoutMS
-	if input.TimeoutMS != nil {
-		timeoutMS = *input.TimeoutMS
+	timeout, errMsg := parseBoundedMS(input.TimeoutMS, "timeout_ms", defaultTaskTimeoutMS, 1, maxTaskTimeoutMS)
+	if errMsg != "" {
+		return nil, mcpPythonExecToolOutput{}, invalidParamsError(errMsg)
 	}
-	if timeoutMS < minMCPTaskTimeoutMS || timeoutMS > maxMCPTaskTimeoutMS {
-		return nil, mcpPythonExecToolOutput{}, invalidParamsError("timeout_ms must be between 1 and 600000")
-	}
-	if dispatcher == nil {
-		return nil, mcpPythonExecToolOutput{}, errors.New("task dispatcher is unavailable")
-	}
-	ownerID := requestOwnerIDFromContext(ctx)
-	if ownerID == "" {
-		return nil, mcpPythonExecToolOutput{}, errors.New("request owner is required")
-	}
-
-	payloadJSON, err := json.Marshal(pythonExecPayload{Code: input.Code})
-	if err != nil {
-		return nil, mcpPythonExecToolOutput{}, errors.New("failed to encode pythonExec payload")
-	}
-
-	result, err := dispatcher.SubmitTask(ctx, grpcserver.SubmitTaskRequest{
-		Capability: pythonExecCapabilityName,
-		InputJSON:  payloadJSON,
-		Mode:       grpcserver.TaskModeSync,
-		Timeout:    time.Duration(timeoutMS) * time.Millisecond,
-		OwnerID:    ownerID,
-	})
-	if err != nil {
-		return nil, mcpPythonExecToolOutput{}, mapMCPToolTaskSubmitError(err)
-	}
-	if !result.Completed {
-		return nil, mcpPythonExecToolOutput{}, errors.New("pythonExec task did not complete")
-	}
-
-	task := result.Task
-	switch task.Status {
-	case grpcserver.TaskStatusSucceeded:
-		decoded := mcpPythonExecToolOutput{}
-		if err := json.Unmarshal(task.ResultJSON, &decoded); err != nil {
-			return nil, mcpPythonExecToolOutput{}, errors.New("invalid pythonExec result payload")
-		}
-		return nil, decoded, nil
-	case grpcserver.TaskStatusTimeout:
-		return nil, mcpPythonExecToolOutput{}, errors.New("task timed out")
-	case grpcserver.TaskStatusCanceled:
-		return nil, mcpPythonExecToolOutput{}, errors.New("task canceled")
-	case grpcserver.TaskStatusFailed:
-		return nil, mcpPythonExecToolOutput{}, formatTaskFailureError(task)
-	default:
-		return nil, mcpPythonExecToolOutput{}, fmt.Errorf("unexpected task status: %s", task.Status)
-	}
+	out, err := runSyncMCPTask[mcpPythonExecToolOutput](ctx, dispatcher, pythonExecCapabilityName, pythonExecPayload{Code: input.Code}, timeout, "")
+	return nil, out, err
 }
 
 func handleMCPTerminalExecTool(ctx context.Context, dispatcher CommandDispatcher, input mcpTerminalExecToolInput) (*mcp.CallToolResult, mcpTerminalExecToolOutput, error) {
@@ -100,63 +153,18 @@ func handleMCPTerminalExecTool(ctx context.Context, dispatcher CommandDispatcher
 	if input.LeaseTTLSec != nil && *input.LeaseTTLSec < minMCPTerminalLeaseSec {
 		return nil, mcpTerminalExecToolOutput{}, invalidParamsError("lease_ttl_sec must be positive")
 	}
-
-	timeoutMS := defaultMCPTaskTimeoutMS
-	if input.TimeoutMS != nil {
-		timeoutMS = *input.TimeoutMS
+	timeout, errMsg := parseBoundedMS(input.TimeoutMS, "timeout_ms", defaultTaskTimeoutMS, 1, maxTaskTimeoutMS)
+	if errMsg != "" {
+		return nil, mcpTerminalExecToolOutput{}, invalidParamsError(errMsg)
 	}
-	if timeoutMS < minMCPTaskTimeoutMS || timeoutMS > maxMCPTaskTimeoutMS {
-		return nil, mcpTerminalExecToolOutput{}, invalidParamsError("timeout_ms must be between 1 and 600000")
-	}
-	if dispatcher == nil {
-		return nil, mcpTerminalExecToolOutput{}, errors.New("task dispatcher is unavailable")
-	}
-	ownerID := requestOwnerIDFromContext(ctx)
-	if ownerID == "" {
-		return nil, mcpTerminalExecToolOutput{}, errors.New("request owner is required")
-	}
-
-	payloadJSON, err := json.Marshal(grpcserver.TerminalExecPayload{
+	payload := grpcserver.TerminalExecPayload{
 		Command:         input.Command,
 		SessionID:       strings.TrimSpace(input.SessionID),
 		CreateIfMissing: input.CreateIfMissing,
 		LeaseTTLSec:     input.LeaseTTLSec,
-	})
-	if err != nil {
-		return nil, mcpTerminalExecToolOutput{}, errors.New("failed to encode terminalExec payload")
 	}
-
-	result, err := dispatcher.SubmitTask(ctx, grpcserver.SubmitTaskRequest{
-		Capability: terminalExecCapabilityName,
-		InputJSON:  payloadJSON,
-		Mode:       grpcserver.TaskModeSync,
-		Timeout:    time.Duration(timeoutMS) * time.Millisecond,
-		OwnerID:    ownerID,
-	})
-	if err != nil {
-		return nil, mcpTerminalExecToolOutput{}, mapMCPToolTaskSubmitError(err)
-	}
-	if !result.Completed {
-		return nil, mcpTerminalExecToolOutput{}, errors.New("terminalExec task did not complete")
-	}
-
-	task := result.Task
-	switch task.Status {
-	case grpcserver.TaskStatusSucceeded:
-		decoded := mcpTerminalExecToolOutput{}
-		if err := json.Unmarshal(task.ResultJSON, &decoded); err != nil {
-			return nil, mcpTerminalExecToolOutput{}, errors.New("invalid terminalExec result payload")
-		}
-		return nil, decoded, nil
-	case grpcserver.TaskStatusTimeout:
-		return nil, mcpTerminalExecToolOutput{}, errors.New("task timed out")
-	case grpcserver.TaskStatusCanceled:
-		return nil, mcpTerminalExecToolOutput{}, errors.New("task canceled")
-	case grpcserver.TaskStatusFailed:
-		return nil, mcpTerminalExecToolOutput{}, formatTaskFailureError(task)
-	default:
-		return nil, mcpTerminalExecToolOutput{}, fmt.Errorf("unexpected task status: %s", task.Status)
-	}
+	out, err := runSyncMCPTask[mcpTerminalExecToolOutput](ctx, dispatcher, terminalExecCapabilityName, payload, timeout, "")
+	return nil, out, err
 }
 
 func handleMCPComputerUseTool(ctx context.Context, dispatcher CommandDispatcher, input mcpComputerUseToolInput) (*mcp.CallToolResult, mcpComputerUseToolOutput, error) {
@@ -170,126 +178,55 @@ func handleMCPComputerUseTool(ctx context.Context, dispatcher CommandDispatcher,
 			return nil, mcpComputerUseToolOutput{}, invalidParamsError("command is required")
 		}
 	}
+	timeout, errMsg := parseBoundedMS(input.TimeoutMS, "timeout_ms", defaultTaskTimeoutMS, 1, maxTaskTimeoutMS)
+	if errMsg != "" {
+		return nil, mcpComputerUseToolOutput{}, invalidParamsError(errMsg)
+	}
+	out, err := runSyncMCPTask[mcpComputerUseToolOutput](
+		ctx, dispatcher, computerUseCapabilityName,
+		computerUsePayload{Command: input.Command, WorkerID: workerID},
+		timeout, input.RequestID,
+	)
+	return nil, out, err
+}
 
-	timeoutMS := defaultMCPTaskTimeoutMS
-	if input.TimeoutMS != nil {
-		timeoutMS = *input.TimeoutMS
-	}
-	if timeoutMS < minMCPTaskTimeoutMS || timeoutMS > maxMCPTaskTimeoutMS {
-		return nil, mcpComputerUseToolOutput{}, invalidParamsError("timeout_ms must be between 1 and 600000")
-	}
-	if dispatcher == nil {
-		return nil, mcpComputerUseToolOutput{}, errors.New("task dispatcher is unavailable")
-	}
-	ownerID := requestOwnerIDFromContext(ctx)
-	if ownerID == "" {
-		return nil, mcpComputerUseToolOutput{}, errors.New("request owner is required")
-	}
-
-	payloadJSON, err := json.Marshal(computerUsePayload{Command: input.Command, WorkerID: workerID})
-	if err != nil {
-		return nil, mcpComputerUseToolOutput{}, errors.New("failed to encode computerUse payload")
-	}
-
-	result, err := dispatcher.SubmitTask(ctx, grpcserver.SubmitTaskRequest{
-		Capability: computerUseCapabilityName,
-		InputJSON:  payloadJSON,
-		Mode:       grpcserver.TaskModeSync,
-		Timeout:    time.Duration(timeoutMS) * time.Millisecond,
-		RequestID:  strings.TrimSpace(input.RequestID),
-		OwnerID:    ownerID,
-	})
-	if err != nil {
-		return nil, mcpComputerUseToolOutput{}, mapMCPToolTaskSubmitError(err)
-	}
-	if !result.Completed {
-		return nil, mcpComputerUseToolOutput{}, errors.New("computerUse task did not complete")
-	}
-
-	task := result.Task
-	switch task.Status {
-	case grpcserver.TaskStatusSucceeded:
-		decoded := mcpComputerUseToolOutput{}
-		if err := json.Unmarshal(task.ResultJSON, &decoded); err != nil {
-			return nil, mcpComputerUseToolOutput{}, errors.New("invalid computerUse result payload")
-		}
-		return nil, decoded, nil
-	case grpcserver.TaskStatusTimeout:
-		return nil, mcpComputerUseToolOutput{}, errors.New("task timed out")
-	case grpcserver.TaskStatusCanceled:
-		return nil, mcpComputerUseToolOutput{}, errors.New("task canceled")
-	case grpcserver.TaskStatusFailed:
-		return nil, mcpComputerUseToolOutput{}, formatTaskFailureError(task)
-	default:
-		return nil, mcpComputerUseToolOutput{}, fmt.Errorf("unexpected task status: %s", task.Status)
+func unsupportedMIMEResult(mimeType string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{
+			&mcp.TextContent{Text: fmt.Sprintf("unsupported mime type: %s; expected image/*", mimeType)},
+		},
 	}
 }
 
 func handleMCPReadImageTool(ctx context.Context, dispatcher CommandDispatcher, computerUseSessionIDPrefix string, input mcpReadImageToolInput) (*mcp.CallToolResult, any, error) {
-	sessionID := strings.TrimSpace(input.SessionID)
-	if sessionID == "" {
-		return nil, nil, invalidParamsError("session_id is required")
-	}
-	filePath := strings.TrimSpace(input.FilePath)
-	if filePath == "" {
-		return nil, nil, invalidParamsError("file_path is required")
+	sessionID, filePath, resourceCapability, timeout, err := parseResourceToolInput(input, computerUseSessionIDPrefix)
+	if err != nil {
+		return nil, nil, err
 	}
 
-	timeoutMS := defaultMCPTaskTimeoutMS
-	if input.TimeoutMS != nil {
-		timeoutMS = *input.TimeoutMS
-	}
-	if timeoutMS < minMCPTaskTimeoutMS || timeoutMS > maxMCPTaskTimeoutMS {
-		return nil, nil, invalidParamsError("timeout_ms must be between 1 and 600000")
-	}
-	if dispatcher == nil {
-		return nil, nil, errors.New("task dispatcher is unavailable")
-	}
-
-	timeout := time.Duration(timeoutMS) * time.Millisecond
-	resourceCapability := terminalResourceCapabilityName
-	if isComputerUseSessionID(sessionID, computerUseSessionIDPrefix) {
-		resourceCapability = readImageCapabilityName
-	}
-
-	validated, err := callResourceCapability(ctx, dispatcher, resourceCapability, mcpTerminalResourcePayload{
+	validated, err := runSyncMCPTask[mcpTerminalResourceResult](ctx, dispatcher, resourceCapability, mcpTerminalResourcePayload{
 		SessionID: sessionID,
 		FilePath:  filePath,
 		Action:    "validate",
-	}, timeout)
+	}, timeout, "")
 	if err != nil {
 		return nil, nil, err
 	}
-
-	mimeType := normalizeMIME(validated.MIMEType)
-	if !isImageMIME(mimeType) {
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				&mcp.TextContent{
-					Text: fmt.Sprintf("unsupported mime type: %s; expected image/*", mimeType),
-				},
-			},
-		}, nil, nil
+	if mimeType := cmp.Or(strings.TrimSpace(validated.MIMEType), "application/octet-stream"); !isImageMIME(mimeType) {
+		return unsupportedMIMEResult(mimeType), nil, nil
 	}
 
-	readResult, err := callResourceCapability(ctx, dispatcher, resourceCapability, mcpTerminalResourcePayload{
+	readResult, err := runSyncMCPTask[mcpTerminalResourceResult](ctx, dispatcher, resourceCapability, mcpTerminalResourcePayload{
 		SessionID: sessionID,
 		FilePath:  filePath,
 		Action:    "read",
-	}, timeout)
+	}, timeout, "")
 	if err != nil {
 		return nil, nil, err
 	}
-
-	readMIMEType := normalizeMIME(readResult.MIMEType)
+	readMIMEType := cmp.Or(strings.TrimSpace(readResult.MIMEType), "application/octet-stream")
 	if !isImageMIME(readMIMEType) {
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				&mcp.TextContent{
-					Text: fmt.Sprintf("unsupported mime type: %s; expected image/*", readMIMEType),
-				},
-			},
-		}, nil, nil
+		return unsupportedMIMEResult(readMIMEType), nil, nil
 	}
 
 	blob := append([]byte(nil), readResult.Blob...)
@@ -297,19 +234,15 @@ func handleMCPReadImageTool(ctx context.Context, dispatcher CommandDispatcher, c
 		blob = []byte{}
 	}
 	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.ImageContent{
-				MIMEType: readMIMEType,
-				Data:     blob,
-			},
-		},
+		Content: []mcp.Content{&mcp.ImageContent{MIMEType: readMIMEType, Data: blob}},
 	}, nil, nil
 }
 
+func isImageMIME(mimeType string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "image/")
+}
+
 func isComputerUseSessionID(sessionID string, prefix string) bool {
-	normalizedPrefix := strings.TrimSpace(prefix)
-	if normalizedPrefix == "" {
-		normalizedPrefix = "CU:"
-	}
+	normalizedPrefix := cmp.Or(strings.TrimSpace(prefix), "CU:")
 	return strings.HasPrefix(strings.TrimSpace(sessionID), normalizedPrefix)
 }

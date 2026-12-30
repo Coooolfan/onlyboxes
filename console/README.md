@@ -261,7 +261,7 @@ Dashboard account behavior:
 - changing account password rotates (invalidates + recreates) current account sessions.
 - admin can create non-admin accounts via `POST /api/v1/accounts` when `CONSOLE_ENABLE_REGISTRATION=true`.
 - admin can list all accounts and delete non-admin accounts; deleting self/admin accounts is blocked.
-- dashboard API keys are persisted in SQLite table `api_keys`.
+- dashboard API keys are persisted in SQLite table `access_credentials`.
 - API key value is stored as HMAC-SHA256 hash only; plaintext is returned once at creation time.
 - API keys are bound to `account_id`.
 - API key metadata includes `name` (case-insensitive unique within the same account) and masked key (`key_masked`).
@@ -277,7 +277,7 @@ Trusted token behavior:
 - `request_id` idempotency keys are account-scoped.
 
 JIT token behavior:
-- JIT tokens are an alternative bearer credential for MCP and execution APIs; they do not need an entry in `trusted_tokens`.
+- JIT tokens are an alternative bearer credential for MCP and execution APIs; they do not need a stored MCP token entry in `access_credentials`.
 - token format is `obx_jit_v1.<payload>.<signature>`, where `<signature>` is HMAC-SHA256 over `obx_jit_v1.<payload>` using `CONSOLE_JIT_SIGNING_KEY`.
 - payload JSON currently requires `iss` and `sub`.
 - a valid JIT token deterministically derives an account-scoped owner identity from `iss` + `sub`.
@@ -305,7 +305,7 @@ Persistence config:
 - `CONSOLE_DB_BUSY_TIMEOUT_MS`: SQLite busy timeout in milliseconds (default `5000`)
 - `CONSOLE_TASK_RETENTION_DAYS`: terminal task retention days (default `30`)
 - `CONSOLE_HASH_KEY`: required HMAC key for hashing worker secret and trusted token; missing value fails startup
-- `CONSOLE_JIT_SIGNING_KEY`: optional HMAC key for JIT bearer tokens; when configured, valid JIT tokens can authenticate MCP and execution APIs without a `trusted_tokens` entry
+- `CONSOLE_JIT_SIGNING_KEY`: optional HMAC key for JIT bearer tokens; when configured, valid JIT tokens can authenticate MCP and execution APIs without a stored MCP token entry in `access_credentials`
 - `CONSOLE_DASHBOARD_JIT_SIGNING_KEY`: optional HMAC key for dashboard JIT bearer tokens; when configured, valid dashboard JIT tokens can authenticate selected management APIs without a cookie session or console API key
 - `CONSOLE_MCP_TOKEN_QUERY_PARAM`: query parameter name for `/mcp` URL token fallback (default `token`)
 - `CONSOLE_COMPUTER_USE_SESSION_ID_PREFIX`: case-sensitive public session prefix used by `readImage` and `exportFile` to select a Worker System (default `CU:`). Changing it changes session-ID interpretation and is generally not recommended; blank values fall back to `CU:` with a warning.

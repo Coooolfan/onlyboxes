@@ -17,6 +17,7 @@ static CONFIG: RwLock<InstalledConfig> = RwLock::new(InstalledConfig {
 });
 
 const ROOT: &str = "/var/lib/onlyboxes/volumes";
+pub(crate) const VOLUME_BOX_SEPARATOR: &str = "-pv-";
 const EXIT_IN_USE: i32 = 10;
 const EXIT_NO_NBD_DEVICE: i32 = 11;
 
@@ -40,7 +41,7 @@ pub(crate) struct Lease {
 
 impl Lease {
     pub fn box_name(&self) -> String {
-        format!("{}-pv-{}", self.session, self.id)
+        format!("{}{VOLUME_BOX_SEPARATOR}{}", self.session, self.id)
     }
 }
 
@@ -52,18 +53,10 @@ pub(crate) enum VolumeError {
     NoNbdDevice,
     #[error("{0}")]
     Message(String),
-}
-
-impl From<std::io::Error> for VolumeError {
-    fn from(err: std::io::Error) -> Self {
-        Self::Message(err.to_string())
-    }
-}
-
-impl From<serde_json::Error> for VolumeError {
-    fn from(err: serde_json::Error) -> Self {
-        Self::Message(err.to_string())
-    }
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
 }
 
 pub(crate) fn is_valid_key(key: &str) -> bool {
@@ -108,11 +101,7 @@ fn owner(cfg: &Config) -> String {
     let mut hash = Sha256::new();
     hash.update(cfg.worker_id.as_bytes());
     hash.update([0]);
-    let home = if cfg.boxlite_home.trim().is_empty() {
-        boxlite::BoxliteOptions::default().home_dir
-    } else {
-        cfg.boxlite_home.trim().into()
-    };
+    let home = crate::boxlite_runtime::boxlite_home_dir(cfg);
     hash.update(
         std::path::absolute(&home)
             .unwrap_or(home)
@@ -205,12 +194,8 @@ async fn run_helper(args: &[&str], stdin_data: Option<&[u8]>) -> Result<Vec<u8>,
     map_output(child.wait_with_output().await?)
 }
 
-pub(crate) fn validate_host() -> Result<(), VolumeError> {
-    let helper = helper_path()?;
-    let output = std::process::Command::new(helper)
-        .arg("validate-host")
-        .output()?;
-    map_output(output).map(|_| ())
+pub(crate) async fn validate_host() -> Result<(), VolumeError> {
+    run_helper(&["validate-host"], None).await.map(|_| ())
 }
 
 pub(crate) async fn configure(settings: PersistentVolumeConfig) -> Result<(), VolumeError> {

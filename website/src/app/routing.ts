@@ -17,24 +17,9 @@ export function normalizePathname(pathname: string) {
 
 export function resolveSiteLocale(pathname: string): DocsLocale {
   const normalizedPathname = normalizePathname(pathname)
-
-  if (normalizedPathname === '/zh-CN/docs' || normalizedPathname.startsWith('/zh-CN/docs/')) {
-    return 'zh-CN'
-  }
-
-  if (normalizedPathname === '/en/docs' || normalizedPathname.startsWith('/en/docs/')) {
-    return 'en'
-  }
-
-  if (normalizedPathname === '/docs') {
-    return defaultDocsLocale
-  }
-
-  return defaultDocsLocale
-}
-
-export function shouldUseStoredLocale(pathname: string) {
-  return normalizePathname(pathname) === '/'
+  return normalizedPathname === '/zh-CN/docs' || normalizedPathname.startsWith('/zh-CN/docs/')
+    ? 'zh-CN'
+    : defaultDocsLocale
 }
 
 export function getLegacyRedirect(pathname: string) {

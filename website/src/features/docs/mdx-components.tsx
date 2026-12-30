@@ -1,77 +1,30 @@
-import { type ComponentPropsWithoutRef, type HTMLAttributes, type ReactNode, useRef, useState } from 'react'
+import { createElement, type ComponentPropsWithoutRef, useRef } from 'react'
 import { Link } from 'react-router-dom'
-import { Check, Copy } from 'lucide-react'
+import { CopyButton } from '../site/CopyButton'
 
 function mergeClassName(...values: Array<string | undefined>) {
   return values.filter(Boolean).join(' ')
 }
 
-function isExternalHref(href: string) {
-  return href.startsWith('http://') || href.startsWith('https://')
-}
-
-function Heading({
-  className,
-  children,
-  ...props
-}: HTMLAttributes<HTMLHeadingElement> & { children?: ReactNode }) {
-  return (
-    <h2
-      className={mergeClassName('mt-10 scroll-mt-28 text-2xl font-semibold tracking-tight text-(--ob-ink)', className)}
-      {...props}
-    >
-      {children}
-    </h2>
-  )
+function styled<K extends keyof HTMLElementTagNameMap>(tag: K, base: string) {
+  return ({ className, ...props }: ComponentPropsWithoutRef<K>) =>
+    createElement(tag, { ...props, className: mergeClassName(base, className) })
 }
 
 export const mdxComponents = {
-  h1: ({ className, ...props }: HTMLAttributes<HTMLHeadingElement>) => (
-    <h1
-      className={mergeClassName(
-        'mb-4 scroll-mt-28 text-4xl font-semibold tracking-tight text-(--ob-ink) sm:text-5xl',
-        className,
-      )}
-      {...props}
-    />
+  h1: styled('h1', 'mb-4 scroll-mt-28 text-4xl font-semibold tracking-tight text-(--ob-ink) sm:text-5xl'),
+  h2: styled('h2', 'mt-10 scroll-mt-28 text-2xl font-semibold tracking-tight text-(--ob-ink)'),
+  h3: styled('h3', 'mt-8 scroll-mt-28 text-xl font-semibold tracking-tight text-(--ob-ink)'),
+  h4: styled('h4', 'mt-6 scroll-mt-28 text-lg font-semibold tracking-tight text-(--ob-ink)'),
+  p: styled('p', 'mt-5 text-base leading-8 text-(--ob-muted)'),
+  ul: styled('ul', 'mt-5 list-disc space-y-3 pl-6 text-base leading-8 text-(--ob-muted)'),
+  ol: styled('ol', 'mt-5 list-decimal space-y-3 pl-6 text-base leading-8 text-(--ob-muted)'),
+  li: styled('li', 'pl-1'),
+  blockquote: styled(
+    'blockquote',
+    'mt-6 rounded border border-(--ob-line) bg-(--ob-surface) px-5 py-4 text-sm leading-7 text-(--ob-muted)',
   ),
-  h2: Heading,
-  h3: ({ className, ...props }: HTMLAttributes<HTMLHeadingElement>) => (
-    <h3
-      className={mergeClassName('mt-8 scroll-mt-28 text-xl font-semibold tracking-tight text-(--ob-ink)', className)}
-      {...props}
-    />
-  ),
-  h4: ({ className, ...props }: HTMLAttributes<HTMLHeadingElement>) => (
-    <h4
-      className={mergeClassName('mt-6 scroll-mt-28 text-lg font-semibold tracking-tight text-(--ob-ink)', className)}
-      {...props}
-    />
-  ),
-  p: ({ className, ...props }: HTMLAttributes<HTMLParagraphElement>) => (
-    <p className={mergeClassName('mt-5 text-base leading-8 text-(--ob-muted)', className)} {...props} />
-  ),
-  ul: ({ className, ...props }: HTMLAttributes<HTMLUListElement>) => (
-    <ul className={mergeClassName('mt-5 list-disc space-y-3 pl-6 text-base leading-8 text-(--ob-muted)', className)} {...props} />
-  ),
-  ol: ({ className, ...props }: HTMLAttributes<HTMLOListElement>) => (
-    <ol className={mergeClassName('mt-5 list-decimal space-y-3 pl-6 text-base leading-8 text-(--ob-muted)', className)} {...props} />
-  ),
-  li: ({ className, ...props }: HTMLAttributes<HTMLLIElement>) => (
-    <li className={mergeClassName('pl-1', className)} {...props} />
-  ),
-  blockquote: ({ className, ...props }: HTMLAttributes<HTMLQuoteElement>) => (
-    <blockquote
-      className={mergeClassName(
-        'mt-6 rounded border border-(--ob-blockquote-border) bg-(--ob-blockquote-bg) px-5 py-4 text-sm leading-7 text-(--ob-blockquote-text)',
-        className,
-      )}
-      {...props}
-    />
-  ),
-  hr: ({ className, ...props }: HTMLAttributes<HTMLHRElement>) => (
-    <hr className={mergeClassName('my-10 border-(--ob-line)', className)} {...props} />
-  ),
+  hr: styled('hr', 'my-10 border-(--ob-line)'),
   a: ({
     className,
     href = '',
@@ -86,31 +39,15 @@ export const mdxComponents = {
       return <Link className={mergedClassName} to={href} {...props} />
     }
 
-    if (isExternalHref(href)) {
+    if (/^https?:\/\//.test(href)) {
       return <a className={mergedClassName} href={href} target="_blank" rel="noreferrer" {...props} />
     }
 
     return <a className={mergedClassName} href={href} {...props} />
   },
-  code: ({ className, ...props }: ComponentPropsWithoutRef<'code'>) => (
-    <code
-      className={mergeClassName(
-        'rounded-sm bg-(--ob-code-bg) px-1.5 py-0.5 font-mono text-[0.92em] text-(--ob-code-text)',
-        className,
-      )}
-      {...props}
-    />
-  ),
+  code: styled('code', 'rounded-sm bg-(--ob-code-bg) px-1.5 py-0.5 font-mono text-[0.92em] text-(--ob-code-text)'),
   pre: ({ className, children, ...props }: ComponentPropsWithoutRef<'pre'>) => {
     const ref = useRef<HTMLPreElement>(null)
-    const [copied, setCopied] = useState(false)
-
-    const handleCopy = () => {
-      const text = ref.current?.textContent ?? ''
-      navigator.clipboard.writeText(text)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 2000)
-    }
 
     return (
       <div className="group relative mt-6">
@@ -124,31 +61,22 @@ export const mdxComponents = {
         >
           {children}
         </pre>
-        <button
-          type="button"
-          onClick={handleCopy}
+        <CopyButton
+          getText={() => ref.current?.textContent ?? ''}
+          ariaLabel="Copy code"
           className="absolute top-2.5 right-2.5 rounded bg-(--ob-pre-bg) p-1.5 text-(--ob-pre-text) opacity-0 transition-opacity group-hover:opacity-70"
-          aria-label="Copy code"
-        >
-          {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-        </button>
+        />
       </div>
     )
   },
   table: ({ className, ...props }: ComponentPropsWithoutRef<'table'>) => (
-    <div className="mt-6 overflow-x-auto rounded border border-(--ob-table-border)">
-      <table className={mergeClassName('min-w-full border-collapse text-left text-sm text-(--ob-table-text)', className)} {...props} />
+    <div className="mt-6 overflow-x-auto rounded border border-(--ob-line)">
+      <table className={mergeClassName('min-w-full border-collapse text-left text-sm text-(--ob-muted)', className)} {...props} />
     </div>
   ),
-  thead: ({ className, ...props }: ComponentPropsWithoutRef<'thead'>) => (
-    <thead className={mergeClassName('bg-(--ob-table-header-bg) text-(--ob-ink)', className)} {...props} />
-  ),
-  th: ({ className, ...props }: ComponentPropsWithoutRef<'th'>) => (
-    <th className={mergeClassName('border-b border-(--ob-table-border) px-4 py-3 font-semibold', className)} {...props} />
-  ),
-  td: ({ className, ...props }: ComponentPropsWithoutRef<'td'>) => (
-    <td className={mergeClassName('border-b border-(--ob-table-border) px-4 py-3 align-top', className)} {...props} />
-  ),
+  thead: styled('thead', 'bg-(--ob-surface) text-(--ob-ink)'),
+  th: styled('th', 'border-b border-(--ob-line) px-4 py-3 font-semibold'),
+  td: styled('td', 'border-b border-(--ob-line) px-4 py-3 align-top'),
   img: ({ className, alt = '', ...props }: ComponentPropsWithoutRef<'img'>) => (
     <img
       className={mergeClassName('mt-6', className)}

@@ -33,140 +33,103 @@ const mdxPlugin = mdx({
 
 mdxPlugin.enforce = 'pre'
 
-const SITE_URL = 'https://onlybox.es'
-const DOCS_DIR = path.resolve(import.meta.dirname, 'src/docs')
-const LOCALES = ['en', 'zh-CN'] as const
+const SHARED_PUBLIC_ASSETS: ReadonlyArray<readonly [publicPath: string, sourcePath: string]> = [
+  ['install.py', '../scripts/install.py'],
+  ['install.sh', '../scripts/install.sh'],
+  ['docs-assets/claude-code-demo.jpg', '../static/claude-code-demo.jpg'],
+  ['docs-assets/quickstart-login.png', '../static/docs/quickstart-login.png'],
+  ['docs-assets/quickstart-token-modal.png', '../static/docs/quickstart-token-modal.png'],
+  ['docs-assets/quickstart-worker-created-modal.jpg', '../static/docs/quickstart-worker-created-modal.jpg'],
+  ['docs-assets/quickstart-worker-startup-tool.jpg', '../static/docs/quickstart-worker-startup-tool.jpg'],
+  ['docs-assets/quickstart-workers-page.png', '../static/docs/quickstart-workers-page.png'],
+]
 
-interface SitemapEntry {
-  // canonical locale for this entry (used as x-default)
-  defaultLocale: (typeof LOCALES)[number]
-  // map of locale -> absolute URL
-  alternates: Partial<Record<(typeof LOCALES)[number], string>>
-}
+function syncSharedPublicAssetsPlugin(): Plugin {
+  let rootDir = import.meta.dirname
+  let publicDir = path.resolve(import.meta.dirname, 'public')
+  let enabled = true
 
-function previewDirectoryRedirectPlugin(): Plugin {
-  let outDir = path.resolve(import.meta.dirname, 'dist')
-
-  return {
-    name: 'preview-directory-redirect',
-    configResolved(config) {
-      outDir = path.resolve(config.root, config.build.outDir)
-    },
-    configurePreviewServer(server) {
-      server.middlewares.use((req, res, next) => {
-        if (!req.url || (req.method !== 'GET' && req.method !== 'HEAD')) {
-          next()
-          return
-        }
-
-        const requestUrl = new URL(req.url, 'http://localhost')
-        const pathname = requestUrl.pathname
-
-        if (pathname === '/' || pathname.endsWith('/') || path.extname(pathname)) {
-          next()
-          return
-        }
-
-        const targetIndex = path.join(outDir, pathname.replace(/^\//, ''), 'index.html')
-
-        if (!fs.existsSync(targetIndex)) {
-          next()
-          return
-        }
-
-        res.statusCode = 308
-        res.setHeader('Location', `${pathname}/${requestUrl.search}`)
-        res.end()
-      })
-    },
+  const copyAsset = (sourceFile: string, targetFile: string) => {
+    if (!fs.existsSync(sourceFile) || !fs.statSync(sourceFile).isFile()) {
+      throw new Error(`Missing shared public asset source: ${sourceFile}`)
+    }
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true })
+    fs.copyFileSync(sourceFile, targetFile)
   }
-}
 
-function sitemapPlugin(): Plugin {
-  return {
-    name: 'sitemap',
-    generateBundle() {
-      const entries: SitemapEntry[] = []
-
-      // Homepage — locale-neutral, x-default points to itself
-      entries.push({
-        defaultLocale: 'en',
-        alternates: { en: `${SITE_URL}/` },
-      })
-
-      const docsLandingEntry = [
-        '  <url>',
-        `    <loc>${SITE_URL}/docs/</loc>`,
-        `    <xhtml:link rel="alternate" hreflang="x-default" href="${SITE_URL}/docs/"/>`,
-        '  </url>',
-      ].join('\n')
-
-      // Collect slugs per locale
-      const slugsByLocale: Partial<Record<(typeof LOCALES)[number], string[]>> = {}
-      for (const locale of LOCALES) {
-        const localeDir = path.join(DOCS_DIR, locale)
-        const slugs: string[] = [''] // '' = docs root
-        const files = fs.readdirSync(localeDir).filter((f) => f.endsWith('.mdx'))
-        for (const file of files) {
-          const content = fs.readFileSync(path.join(localeDir, file), 'utf-8')
-          const match = content.match(/slug:\s*['"]([^'"]*)['"]/m)
-          if (match === null) continue
-          const slug = match[1].replace(/^\/+|\/+$/g, '')
-          if (slug) slugs.push(slug)
+  const cleanStaleDocsAssets = (docsAssetsDir: string, expectedFiles: Set<string>) => {
+    if (!fs.existsSync(docsAssetsDir)) return
+    const pruneDir = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const entryPath = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          pruneDir(entryPath)
+          if (fs.readdirSync(entryPath).length === 0) {
+            fs.rmdirSync(entryPath)
+          }
+        } else if (!expectedFiles.has(path.resolve(entryPath))) {
+          fs.rmSync(entryPath, { force: true })
         }
-        slugsByLocale[locale] = slugs
+      }
+    }
+    pruneDir(docsAssetsDir)
+  }
+
+  const syncAllAssets = () => {
+    const docsAssetsDir = path.resolve(publicDir, 'docs-assets')
+    const expectedDocsAssets = new Set<string>()
+    for (const [publicPath, sourcePath] of SHARED_PUBLIC_ASSETS) {
+      const sourceFile = path.resolve(rootDir, sourcePath)
+      const targetFile = path.resolve(publicDir, ...publicPath.split('/'))
+      copyAsset(sourceFile, targetFile)
+      if (targetFile.startsWith(`${docsAssetsDir}${path.sep}`)) {
+        expectedDocsAssets.add(targetFile)
+      }
+    }
+    cleanStaleDocsAssets(docsAssetsDir, expectedDocsAssets)
+  }
+
+  return {
+    name: 'sync-shared-public-assets',
+    configResolved(config) {
+      rootDir = config.root
+      publicDir = config.publicDir || path.resolve(config.root, 'public')
+      enabled = !config.build.ssr && config.mode !== 'test'
+    },
+    buildStart() {
+      if (!enabled) return
+      syncAllAssets()
+    },
+    configureServer(server) {
+      if (!enabled) return
+      const sourceToTarget = new Map<string, string>()
+      for (const [publicPath, sourcePath] of SHARED_PUBLIC_ASSETS) {
+        const sourceFile = path.resolve(rootDir, sourcePath)
+        const targetFile = path.resolve(publicDir, ...publicPath.split('/'))
+        sourceToTarget.set(sourceFile, targetFile)
+      }
+      server.watcher.add(Array.from(sourceToTarget.keys()))
+
+      const handleSourceChange = (changedFile: string) => {
+        const resolvedChanged = path.resolve(changedFile)
+        const targetFile = sourceToTarget.get(resolvedChanged)
+        if (!targetFile) return
+        if (!fs.existsSync(resolvedChanged) || !fs.statSync(resolvedChanged).isFile()) return
+        copyAsset(resolvedChanged, targetFile)
+        server.ws.send({ type: 'full-reload' })
       }
 
-      // Build entries: pair up slugs that exist in both locales
-      const enSlugs = new Set(slugsByLocale['en'] ?? [])
-      const zhSlugs = new Set(slugsByLocale['zh-CN'] ?? [])
-      const allSlugs = new Set([...enSlugs, ...zhSlugs])
-
-      const docUrl = (locale: (typeof LOCALES)[number], slug: string) =>
-        slug ? `${SITE_URL}/${locale}/docs/${slug}/` : `${SITE_URL}/${locale}/docs/`
-
-      for (const slug of allSlugs) {
-        const alternates: SitemapEntry['alternates'] = {}
-        if (enSlugs.has(slug)) alternates['en'] = docUrl('en', slug)
-        if (zhSlugs.has(slug)) alternates['zh-CN'] = docUrl('zh-CN', slug)
-        entries.push({ defaultLocale: 'en', alternates })
-      }
-
-      // Render XML — each locale URL gets its own <url> entry, all sharing the same alternates
-      const renderEntry = (entry: SitemapEntry) => {
-        const xDefault = entry.alternates[entry.defaultLocale] ?? Object.values(entry.alternates)[0]!
-        const altLinks = (Object.entries(entry.alternates) as [(typeof LOCALES)[number], string][])
-          .map(([locale, url]) => `    <xhtml:link rel="alternate" hreflang="${locale}" href="${url}"/>`)
-        altLinks.push(`    <xhtml:link rel="alternate" hreflang="x-default" href="${xDefault}"/>`)
-
-        return Object.values(entry.alternates)
-          .map((loc) => ['  <url>', `    <loc>${loc}</loc>`, ...altLinks, '  </url>'].join('\n'))
-          .join('\n')
-      }
-
-      const sitemap = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"',
-        '        xmlns:xhtml="http://www.w3.org/1999/xhtml">',
-        docsLandingEntry,
-        ...entries.map(renderEntry),
-        '</urlset>',
-      ].join('\n')
-
-      this.emitFile({ type: 'asset', fileName: 'sitemap.xml', source: sitemap })
+      server.watcher.on('change', handleSourceChange)
+      server.watcher.on('add', handleSourceChange)
     },
   }
 }
 
 // https://vite.dev/config/
 export default defineConfig({
-  build: {
-    manifest: true,
-  },
   plugins: [
     mdxPlugin,
-    previewDirectoryRedirectPlugin(),
-    sitemapPlugin(),
+    syncSharedPublicAssetsPlugin(),
     react({
       include: /\.(mdx|js|jsx|ts|tsx)$/,
     }),

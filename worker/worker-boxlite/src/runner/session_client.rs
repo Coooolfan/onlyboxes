@@ -1,13 +1,11 @@
 use std::future::Future;
-use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use rand::Rng;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+use uuid::Uuid;
 
 use crate::config::Config;
 use crate::proto::registryv1::{
@@ -28,14 +26,6 @@ pub(crate) async fn run_session(
     shutdown: CancellationToken,
     cfg: &Config,
 ) -> Result<(), RunnerError> {
-    run_session_with_builder(shutdown, cfg, Arc::new(DefaultCommandResultBuilder)).await
-}
-
-async fn run_session_with_builder(
-    shutdown: CancellationToken,
-    cfg: &Config,
-    command_result_builder: Arc<dyn CommandResultBuilder>,
-) -> Result<(), RunnerError> {
     let shutdown = shutdown.child_token();
     let _session_shutdown = shutdown.clone().drop_guard();
     let (outbound_tx, outbound_rx) = mpsc::channel(64);
@@ -52,13 +42,10 @@ async fn run_session_with_builder(
     let response = client.connect(ReceiverStream::new(outbound_rx)).await?;
     let mut inbound = response.into_inner();
 
-    let connect_ack = recv_with_timeout(shutdown.clone(), cfg.call_timeout, inbound.message())
-        .await?
-        .ok_or_else(|| RunnerError::Message("unexpected first response frame".to_owned()))?;
-
-    let connect_response::Payload::ConnectAck(ack) = connect_ack
-        .payload
-        .ok_or_else(|| RunnerError::Message("unexpected first response frame".to_owned()))?
+    let Some(connect_response::Payload::ConnectAck(ack)) =
+        recv_with_timeout(shutdown.clone(), cfg.call_timeout, inbound.message())
+            .await?
+            .and_then(|frame| frame.payload)
     else {
         return Err(RunnerError::Message(
             "unexpected first response frame".to_owned(),
@@ -118,27 +105,21 @@ async fn run_session_with_builder(
         ));
     }
 
+    let (mut recovered, mut missing, mut invalid) = (0_usize, 0_usize, 0_usize);
+    for result in &recovery_results {
+        match terminal_session_recovery_result::Status::try_from(result.status).ok() {
+            Some(terminal_session_recovery_result::Status::Recovered) => recovered += 1,
+            Some(terminal_session_recovery_result::Status::Missing) => missing += 1,
+            Some(terminal_session_recovery_result::Status::Invalid) => invalid += 1,
+            _ => {}
+        }
+    }
     tracing::info!(
-        executor_kind = "boxlite",
+        executor_kind = crate::config::EXECUTOR_KIND,
         candidates = recovery_results.len(),
-        recovered = recovery_results
-            .iter()
-            .filter(|result| {
-                result.status == terminal_session_recovery_result::Status::Recovered as i32
-            })
-            .count(),
-        missing = recovery_results
-            .iter()
-            .filter(|result| {
-                result.status == terminal_session_recovery_result::Status::Missing as i32
-            })
-            .count(),
-        invalid = recovery_results
-            .iter()
-            .filter(|result| {
-                result.status == terminal_session_recovery_result::Status::Invalid as i32
-            })
-            .count(),
+        recovered,
+        missing,
+        invalid,
         "terminal session recovery acknowledged"
     );
 
@@ -161,7 +142,6 @@ async fn run_session_with_builder(
         heartbeat_ack_tx,
         session_err_tx,
         cfg.clone(),
-        command_result_builder,
     ));
 
     heartbeat_loop(
@@ -174,20 +154,6 @@ async fn run_session_with_builder(
         heartbeat_interval,
     )
     .await
-}
-
-#[async_trait]
-trait CommandResultBuilder: Send + Sync {
-    async fn build(&self, cfg: &Config, dispatch: CommandDispatch) -> ConnectRequest;
-}
-
-struct DefaultCommandResultBuilder;
-
-#[async_trait]
-impl CommandResultBuilder for DefaultCommandResultBuilder {
-    async fn build(&self, cfg: &Config, dispatch: CommandDispatch) -> ConnectRequest {
-        build_command_result(cfg, dispatch).await
-    }
 }
 
 async fn dial(cfg: &Config) -> Result<Channel, RunnerError> {
@@ -207,7 +173,6 @@ async fn receiver_loop(
     heartbeat_ack_tx: mpsc::Sender<HeartbeatAck>,
     session_err_tx: mpsc::Sender<RunnerError>,
     cfg: Config,
-    command_result_builder: Arc<dyn CommandResultBuilder>,
 ) {
     loop {
         let message = tokio::select! {
@@ -229,15 +194,13 @@ async fn receiver_loop(
                         session_err_tx.clone(),
                         cfg.clone(),
                         dispatch,
-                        command_result_builder.clone(),
                     );
                 }
                 _ => {
                     report_session_error(
                         &session_err_tx,
                         RunnerError::Message("unexpected response frame".to_owned()),
-                    )
-                    .await;
+                    );
                     return;
                 }
             },
@@ -245,12 +208,11 @@ async fn receiver_loop(
                 report_session_error(
                     &session_err_tx,
                     RunnerError::Message("stream closed before command loop finished".to_owned()),
-                )
-                .await;
+                );
                 return;
             }
             Err(status) => {
-                report_session_error(&session_err_tx, RunnerError::from(status)).await;
+                report_session_error(&session_err_tx, RunnerError::from(status));
                 return;
             }
         }
@@ -263,7 +225,6 @@ fn handle_command_dispatch(
     session_err_tx: mpsc::Sender<RunnerError>,
     cfg: Config,
     dispatch: CommandDispatch,
-    command_result_builder: Arc<dyn CommandResultBuilder>,
 ) {
     let capability = dispatch.capability.trim().to_ascii_lowercase();
     let command_id = dispatch.command_id.trim().to_owned();
@@ -276,7 +237,7 @@ fn handle_command_dispatch(
     );
 
     tokio::spawn(async move {
-        let result = command_result_builder.build(&cfg, dispatch).await;
+        let result = build_command_result(&cfg, dispatch).await;
         let send_result = tokio::select! {
             _ = shutdown.cancelled() => Err(()),
             send_result = outbound_tx.send(result) => send_result.map_err(|_| ())
@@ -286,10 +247,13 @@ fn handle_command_dispatch(
             report_session_error(
                 &session_err_tx,
                 RunnerError::Message("enqueue command result failed".to_owned()),
-            )
-            .await;
+            );
         }
     });
+}
+
+fn map_session_err(maybe_err: Option<RunnerError>) -> RunnerError {
+    maybe_err.unwrap_or_else(|| RunnerError::Message("session error channel closed".to_owned()))
 }
 
 async fn heartbeat_loop(
@@ -308,12 +272,7 @@ async fn heartbeat_loop(
         let wait_for = jitter_duration(interval, cfg.heartbeat_jitter_pct);
         tokio::select! {
             _ = shutdown.cancelled() => return Err(RunnerError::Cancelled),
-            maybe_err = session_err_rx.recv() => {
-                if let Some(err) = maybe_err {
-                    return Err(err);
-                }
-                return Err(RunnerError::Message("session error channel closed".to_owned()));
-            }
+            maybe_err = session_err_rx.recv() => return Err(map_session_err(maybe_err)),
             _ = tokio::time::sleep(wait_for) => {}
         }
 
@@ -330,12 +289,7 @@ async fn heartbeat_loop(
 
         let ack = tokio::select! {
             _ = shutdown.cancelled() => return Err(RunnerError::Cancelled),
-            maybe_err = session_err_rx.recv() => {
-                if let Some(err) = maybe_err {
-                    return Err(err);
-                }
-                return Err(RunnerError::Message("session error channel closed".to_owned()));
-            }
+            maybe_err = session_err_rx.recv() => return Err(map_session_err(maybe_err)),
             maybe_ack = heartbeat_ack_rx.recv() => maybe_ack,
             _ = tokio::time::sleep(cfg.call_timeout) => {
                 consecutive_ack_timeouts = consecutive_ack_timeouts.saturating_add(1);
@@ -360,12 +314,13 @@ fn jitter_duration(base: Duration, pct: u8) -> Duration {
 
     let base_ms = base.as_millis().max(1);
     let min_ms = base_ms.saturating_mul((100 - pct as u128).max(1)) / 100;
-    let max_ms = base_ms.saturating_mul(100 + pct as u128) / 100;
-    let sample_ms = rand::thread_rng().gen_range(min_ms..=max_ms.max(min_ms));
+    let max_ms = (base_ms.saturating_mul(100 + pct as u128) / 100).max(min_ms);
+    let span = max_ms - min_ms + 1;
+    let sample_ms = min_ms + (Uuid::new_v4().as_u128() % span);
     Duration::from_millis(sample_ms as u64)
 }
 
-async fn report_session_error(session_err_tx: &mpsc::Sender<RunnerError>, err: RunnerError) {
+fn report_session_error(session_err_tx: &mpsc::Sender<RunnerError>, err: RunnerError) {
     let _ = session_err_tx.try_send(err);
 }
 
@@ -391,7 +346,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
     use tokio::net::TcpListener;
     use tokio::sync::{oneshot, Mutex};
@@ -407,9 +362,7 @@ mod tests {
         ));
     }
 
-    use crate::proto::registryv1::{
-        connect_request, CommandDispatch, CommandResult as ClientCommandResult, ConnectRequest,
-    };
+    use crate::proto::registryv1::CommandDispatch;
     use test_registryv1::worker_registry_service_server::{
         WorkerRegistryService, WorkerRegistryServiceServer,
     };
@@ -423,8 +376,6 @@ mod tests {
     use super::*;
 
     const TEST_SESSION_ID: &str = "registry-session-1";
-
-    struct FakeCommandResultBuilder;
 
     #[derive(Clone)]
     struct FakeRegistry {
@@ -447,48 +398,6 @@ mod tests {
         heartbeat_rx: mpsc::UnboundedReceiver<HeartbeatFrame>,
         shutdown: CancellationToken,
         server_task: JoinHandle<Result<(), tonic::transport::Error>>,
-    }
-
-    #[async_trait]
-    impl CommandResultBuilder for FakeCommandResultBuilder {
-        async fn build(&self, _cfg: &Config, dispatch: CommandDispatch) -> ConnectRequest {
-            let payload_json = match dispatch.capability.as_str() {
-                "pythonExec" => serde_json::json!({
-                    "output": "hello from python\n",
-                    "stderr": "",
-                    "exit_code": 0
-                }),
-                "terminalExec" => serde_json::json!({
-                    "session_id": "sess-term-1",
-                    "created": true,
-                    "stdout": "pwd\n",
-                    "stderr": "",
-                    "exit_code": 0,
-                    "stdout_truncated": false,
-                    "stderr_truncated": false,
-                    "lease_expires_unix_ms": 123456789
-                }),
-                "terminalResource" => serde_json::json!({
-                    "session_id": "sess-term-1",
-                    "file_path": "/tmp/app.txt",
-                    "mime_type": "text/plain",
-                    "size_bytes": 3,
-                    "blob": "YWJj"
-                }),
-                _ => serde_json::json!({"message":"hello"}),
-            };
-
-            ConnectRequest {
-                payload: Some(connect_request::Payload::CommandResult(
-                    ClientCommandResult {
-                        command_id: dispatch.command_id,
-                        error: None,
-                        payload_json: serde_json::to_vec(&payload_json).unwrap(),
-                        completed_unix_ms: 1,
-                    },
-                )),
-            }
-        }
     }
 
     #[tonic::async_trait]
@@ -652,18 +561,11 @@ mod tests {
 
     fn test_config(target: &str) -> Config {
         Config {
-            config_file: None,
             console_grpc_target: target.to_owned(),
-            console_tls: false,
-            worker_id: "worker-12345678".to_owned(),
-            worker_secret: "secret".to_owned(),
             heartbeat_interval: Duration::from_millis(25),
             heartbeat_jitter_pct: 0,
             call_timeout: Duration::from_millis(250),
             node_name: "worker-boxlite-test".to_owned(),
-            executor_kind: "boxlite".to_owned(),
-            labels: BTreeMap::new(),
-            persistent_volume_enabled: false,
             boxlite_home: std::env::temp_dir()
                 .join(format!(
                     "onlyboxes-worker-boxlite-session-client-tests-{}",
@@ -671,35 +573,15 @@ mod tests {
                 ))
                 .to_string_lossy()
                 .into_owned(),
-            python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
-            python_exec_memory_mib: 256,
-            python_exec_cpus: 1,
-            python_exec_max_processes: 128,
-            python_exec_disk_size_gb: 0,
-            terminal_exec_image: "coolfan1024/onlyboxes-runtime:default".to_owned(),
-            terminal_exec_memory_mib: 256,
-            terminal_exec_cpus: 1,
-            terminal_exec_max_processes: 128,
-            terminal_exec_disk_size_gb: 0,
-            terminal_lease_min_sec: 60,
-            terminal_lease_max_sec: 1800,
-            terminal_lease_default_sec: 60,
-            terminal_output_limit_bytes: 1024 * 1024,
-            terminal_export_max_bytes: 0,
-            terminal_session_max_inflight: 1,
-            terminal_max_active_sessions: 0,
-            echo_max_inflight: 4,
-            python_exec_max_inflight: 4,
-            terminal_exec_max_inflight: 4,
-            terminal_resource_max_inflight: 4,
-            proxy_enabled: false,
-            proxy_listen_addr: "0.0.0.0:8091".to_owned(),
-            proxy_advertise_addr: String::new(),
-            proxy_sandbox_ports: Vec::new(),
-            log_level: "info".to_owned(),
-            log_format: "json".to_owned(),
-            log_add_source: false,
+            ..Config::default()
         }
+    }
+
+    async fn recv_soon<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
+        timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
     }
 
     fn assert_stopped_by_shutdown(result: Result<(), RunnerError>) {
@@ -784,10 +666,7 @@ mod tests {
             ])
         );
 
-        let command_result = timeout(Duration::from_secs(2), command_result_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let command_result = recv_soon(&mut command_result_rx).await;
         assert_eq!(command_result.command_id, "cmd-1");
         assert!(command_result.error.is_none());
         assert_eq!(
@@ -795,10 +674,7 @@ mod tests {
             serde_json::json!({"message":"hello"})
         );
 
-        let heartbeat = timeout(Duration::from_secs(2), heartbeat_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let heartbeat = recv_soon(&mut heartbeat_rx).await;
         assert_eq!(heartbeat.node_id, cfg.worker_id);
         assert_eq!(heartbeat.session_id, TEST_SESSION_ID);
         assert_eq!(heartbeat.active_session_count, 0);
@@ -846,10 +722,7 @@ mod tests {
 
         let mut command_ids = BTreeSet::new();
         for _ in 0..6 {
-            let result = timeout(Duration::from_secs(2), command_result_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let result = recv_soon(&mut command_result_rx).await;
             assert!(result.error.is_none());
             command_ids.insert(result.command_id);
         }
@@ -864,112 +737,6 @@ mod tests {
                 "cmd-4".to_owned(),
                 "cmd-5".to_owned(),
             ])
-        );
-
-        shutdown.cancel();
-        let result = session_task.await.unwrap();
-        assert_stopped_by_shutdown(result);
-
-        server_shutdown.cancel();
-        assert!(server_task.await.unwrap().is_ok());
-    }
-
-    #[tokio::test]
-    async fn run_session_handles_python_and_terminal_capabilities_over_stream() {
-        let TestRegistryHandle {
-            target,
-            hello_rx,
-            mut command_result_rx,
-            heartbeat_rx: _,
-            shutdown: server_shutdown,
-            server_task,
-        } = spawn_fake_registry(
-            vec![
-                CommandDispatch {
-                    command_id: "cmd-py".to_owned(),
-                    capability: "pythonExec".to_owned(),
-                    payload_json: br#"{"code":"print('hi')"}"#.to_vec(),
-                    deadline_unix_ms: 0,
-                },
-                CommandDispatch {
-                    command_id: "cmd-term".to_owned(),
-                    capability: "terminalExec".to_owned(),
-                    payload_json: br#"{"command":"pwd"}"#.to_vec(),
-                    deadline_unix_ms: 0,
-                },
-                CommandDispatch {
-                    command_id: "cmd-res".to_owned(),
-                    capability: "terminalResource".to_owned(),
-                    payload_json: br#"{"session_id":"sess-term-1","file_path":"/tmp/app.txt","action":"read"}"#.to_vec(),
-                    deadline_unix_ms: 0,
-                },
-            ],
-            false,
-            0,
-        )
-        .await;
-
-        let cfg = test_config(&target);
-        let shutdown = CancellationToken::new();
-        let session_shutdown = shutdown.clone();
-        let task_cfg = cfg;
-        let session_task = tokio::spawn(async move {
-            run_session_with_builder(
-                session_shutdown,
-                &task_cfg,
-                Arc::new(FakeCommandResultBuilder),
-            )
-            .await
-        });
-
-        let _hello = timeout(Duration::from_secs(2), hello_rx)
-            .await
-            .unwrap()
-            .unwrap();
-
-        let mut payloads = BTreeMap::new();
-        for _ in 0..3 {
-            let result = timeout(Duration::from_secs(2), command_result_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(result.error.is_none());
-            payloads.insert(
-                result.command_id,
-                serde_json::from_slice::<serde_json::Value>(&result.payload_json).unwrap(),
-            );
-        }
-
-        assert_eq!(
-            payloads.get("cmd-py"),
-            Some(&serde_json::json!({
-                "output": "hello from python\n",
-                "stderr": "",
-                "exit_code": 0
-            }))
-        );
-        assert_eq!(
-            payloads.get("cmd-term"),
-            Some(&serde_json::json!({
-                "session_id": "sess-term-1",
-                "created": true,
-                "stdout": "pwd\n",
-                "stderr": "",
-                "exit_code": 0,
-                "stdout_truncated": false,
-                "stderr_truncated": false,
-                "lease_expires_unix_ms": 123456789
-            }))
-        );
-        assert_eq!(
-            payloads.get("cmd-res"),
-            Some(&serde_json::json!({
-                "session_id": "sess-term-1",
-                "file_path": "/tmp/app.txt",
-                "mime_type": "text/plain",
-                "size_bytes": 3,
-                "blob": "YWJj"
-            }))
         );
 
         shutdown.cancel();
@@ -1004,10 +771,7 @@ mod tests {
             .unwrap()
             .unwrap();
         for _ in 0..2 {
-            let heartbeat = timeout(Duration::from_secs(2), heartbeat_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let heartbeat = recv_soon(&mut heartbeat_rx).await;
             assert_eq!(heartbeat.session_id, TEST_SESSION_ID);
         }
 

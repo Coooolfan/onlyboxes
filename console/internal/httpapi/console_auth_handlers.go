@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func (a *ConsoleAuth) Login(c *gin.Context) {
@@ -29,20 +30,14 @@ func (a *ConsoleAuth) Login(c *gin.Context) {
 		Username:  strings.TrimSpace(account.Username),
 		IsAdmin:   account.IsAdmin == 1,
 	}
-	sessionID, expiresAt, err := a.createSession(sessionAccount)
+	sessionID, expiresAt, err := a.createSession(c.Request.Context(), sessionAccount)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create session"})
 		return
 	}
 
 	a.setSessionCookie(c, sessionID, expiresAt)
-	c.JSON(http.StatusOK, accountSessionResponse{
-		Authenticated:       true,
-		Account:             sessionAccount,
-		RegistrationEnabled: a.registrationEnabled,
-		ConsoleVersion:      consoleVersion(),
-		ConsoleRepoURL:      consoleRepoURL(),
-	})
+	c.JSON(http.StatusOK, a.sessionResponse(sessionAccount))
 }
 
 func (a *ConsoleAuth) Session(c *gin.Context) {
@@ -50,13 +45,7 @@ func (a *ConsoleAuth) Session(c *gin.Context) {
 	if !ok {
 		return
 	}
-	c.JSON(http.StatusOK, accountSessionResponse{
-		Authenticated:       true,
-		Account:             account,
-		RegistrationEnabled: a.registrationEnabled,
-		ConsoleVersion:      consoleVersion(),
-		ConsoleRepoURL:      consoleRepoURL(),
-	})
+	c.JSON(http.StatusOK, a.sessionResponse(account))
 }
 
 func (a *ConsoleAuth) Register(c *gin.Context) {
@@ -74,22 +63,17 @@ func (a *ConsoleAuth) Register(c *gin.Context) {
 		return
 	}
 
-	var req registerAccountRequest
+	var req loginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
-	}
-
-	now := time.Now()
-	if a.nowFn != nil {
-		now = a.nowFn()
 	}
 
 	created, err := createAccountWithRetry(c.Request.Context(), a.queries, createAccountInput{
 		Username: req.Username,
 		Password: req.Password,
 		IsAdmin:  false,
-		Now:      now,
+		Now:      nowFrom(a.nowFn),
 	})
 	if err != nil {
 		switch {
@@ -139,10 +123,14 @@ func (a *ConsoleAuth) ChangePassword(c *gin.Context) {
 		return
 	}
 
-	accountRecord, err := a.queries.GetAccountByID(c.Request.Context(), strings.TrimSpace(sessionAccount.AccountID))
+	accountID := strings.TrimSpace(sessionAccount.AccountID)
+	accountRecord, err := a.queries.GetAccountByID(c.Request.Context(), accountID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			a.deleteSessionsByAccountID(sessionAccount.AccountID)
+			if delErr := a.deleteSessionsByAccountID(c.Request.Context(), accountID); delErr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update password"})
+				return
+			}
 			a.clearSessionCookie(c)
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 			return
@@ -161,38 +149,53 @@ func (a *ConsoleAuth) ChangePassword(c *gin.Context) {
 		return
 	}
 
-	now := time.Now()
-	if a.nowFn != nil {
-		now = a.nowFn()
-	}
-
-	updatedRows, err := a.queries.UpdateAccountPasswordByID(c.Request.Context(), sqlc.UpdateAccountPasswordByIDParams{
-		PasswordHash:    newPasswordHash,
-		HashAlgo:        dashboardPasswordHashAlgo,
-		UpdatedAtUnixMs: now.UnixMilli(),
-		AccountID:       strings.TrimSpace(sessionAccount.AccountID),
-	})
-	if err != nil {
+	if a.db == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update password"})
 		return
 	}
-	if updatedRows == 0 {
-		a.deleteSessionsByAccountID(sessionAccount.AccountID)
-		a.clearSessionCookie(c)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+
+	now := nowFrom(a.nowFn)
+	sessionID, hashedSessionID, expiresAt, err := a.newSessionToken(now)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to refresh session"})
 		return
 	}
 
-	renewedAccount := SessionAccount{
-		AccountID: strings.TrimSpace(accountRecord.AccountID),
-		Username:  strings.TrimSpace(accountRecord.Username),
-		IsAdmin:   accountRecord.IsAdmin == 1,
-	}
-	a.deleteSessionsByAccountID(renewedAccount.AccountID)
-
-	sessionID, expiresAt, err := a.createSession(renewedAccount)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to refresh session"})
+	renewedAccountID := strings.TrimSpace(accountRecord.AccountID)
+	txErr := a.db.WithTx(c.Request.Context(), func(q *sqlc.Queries) error {
+		updatedRows, err := q.UpdateAccountPasswordByID(c.Request.Context(), sqlc.UpdateAccountPasswordByIDParams{
+			PasswordHash:    newPasswordHash,
+			HashAlgo:        dashboardPasswordHashAlgo,
+			UpdatedAtUnixMs: now.UnixMilli(),
+			AccountID:       accountID,
+		})
+		if err != nil {
+			return err
+		}
+		if updatedRows == 0 {
+			return errAccountNotFound
+		}
+		if err := q.DeleteDashboardSessionsByAccountID(c.Request.Context(), renewedAccountID); err != nil {
+			return err
+		}
+		return q.InsertDashboardSession(c.Request.Context(), sqlc.InsertDashboardSessionParams{
+			SessionID:       hashedSessionID,
+			AccountID:       renewedAccountID,
+			ExpiresAtUnixMs: expiresAt.UnixMilli(),
+			CreatedAtUnixMs: now.UnixMilli(),
+		})
+	})
+	if txErr != nil {
+		if errors.Is(txErr, errAccountNotFound) {
+			if delErr := a.deleteSessionsByAccountID(c.Request.Context(), accountID); delErr != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update password"})
+				return
+			}
+			a.clearSessionCookie(c)
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update password"})
 		return
 	}
 
@@ -201,18 +204,9 @@ func (a *ConsoleAuth) ChangePassword(c *gin.Context) {
 }
 
 func (a *ConsoleAuth) ListAccounts(c *gin.Context) {
-	page, ok := parsePositiveIntQuery(c, "page", 1)
+	page, pageSize, ok := parsePaginationQuery(c, 20, true)
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page must be a positive integer"})
 		return
-	}
-	pageSize, ok := parsePositiveIntQuery(c, "page_size", 20)
-	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be a positive integer"})
-		return
-	}
-	if pageSize > maxPageSize {
-		pageSize = maxPageSize
 	}
 
 	total, err := a.queries.CountAccounts(c.Request.Context())
@@ -242,7 +236,7 @@ func (a *ConsoleAuth) ListAccounts(c *gin.Context) {
 		})
 	}
 
-	c.JSON(http.StatusOK, accountListResponse{
+	c.JSON(http.StatusOK, pagedResponse[accountListItem]{
 		Items:    items,
 		Total:    int(total),
 		Page:     page,
@@ -268,6 +262,10 @@ func (a *ConsoleAuth) DeleteAccount(c *gin.Context) {
 
 	deletedRows, err := a.queries.DeleteNonAdminAccountByID(c.Request.Context(), targetAccountID)
 	if err != nil {
+		if isSQLiteErrorCode(err, sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY, sqlite3.SQLITE_CONSTRAINT_TRIGGER) {
+			c.JSON(http.StatusConflict, gin.H{"error": "account still owns persistent volumes"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete account"})
 		return
 	}
@@ -289,16 +287,18 @@ func (a *ConsoleAuth) DeleteAccount(c *gin.Context) {
 		return
 	}
 
-	if a.proxyRouteRevoker != nil {
-		a.proxyRouteRevoker.RevokeOwnerRoutes(targetAccountID)
+	if a.onAccountDeleted != nil {
+		a.onAccountDeleted(targetAccountID)
 	}
-	a.deleteSessionsByAccountID(targetAccountID)
 	c.Status(http.StatusNoContent)
 }
 
 func (a *ConsoleAuth) Logout(c *gin.Context) {
 	if sessionID, err := c.Cookie(dashboardSessionCookieName); err == nil {
-		a.deleteSession(sessionID)
+		if err := a.deleteSession(c.Request.Context(), sessionID); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete session"})
+			return
+		}
 	}
 
 	a.clearSessionCookie(c)
@@ -307,69 +307,65 @@ func (a *ConsoleAuth) Logout(c *gin.Context) {
 
 func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		authHeader := c.GetHeader(trustedTokenHeader)
-		token, hasBearer := parseBearerToken(authHeader)
+		token, hasBearer := parseBearerToken(c.GetHeader(trustedTokenHeader))
 		if hasBearer {
 			if isJITToken(token) {
-				// MCP-channel JIT tokens are intentionally rejected here so they
-				// cannot reach dashboard endpoints. Dashboard JIT tokens use a
-				// separate prefix and are handled below.
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-				c.Abort()
+				// MCP-channel JIT tokens are rejected on dashboard endpoints.
+				abortUnauthorized(c, "invalid or missing api key")
 				return
 			}
 			if isDashboardJITToken(token) {
-				if a.dashboardJITVerifier == nil || a.db == nil || a.queries == nil {
-					c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-					c.Abort()
+				if a.dashboardJITVerifier == nil || a.db == nil {
+					abortUnauthorized(c, "invalid or missing api key")
 					return
 				}
 				identity, ok := a.dashboardJITVerifier.verify(token)
 				if !ok {
-					c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-					c.Abort()
+					abortUnauthorized(c, "invalid or missing api key")
 					return
 				}
-				account, ok := ensureJITAccount(c.Request.Context(), a.db, a.queries, a.nowFn, identity)
+				account, ok := ensureJITAccount(c.Request.Context(), a.db, a.nowFn, identity)
 				if !ok {
-					c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-					c.Abort()
+					abortUnauthorized(c, "invalid or missing api key")
 					return
 				}
-				setRequestSessionAccount(c, SessionAccount{
+				if !setRequestSessionAccount(c, SessionAccount{
 					AccountID: strings.TrimSpace(account.AccountID),
 					Username:  strings.TrimSpace(account.Username),
 					IsAdmin:   false,
-				})
+				}) {
+					abortUnauthorized(c, "invalid or missing api key")
+					return
+				}
 				c.Set(requestAuthMethodGinKey, requestAuthMethodDashboardJIT)
 				c.Next()
 				return
 			}
 			if apiKeyAuth == nil {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-				c.Abort()
+				abortUnauthorized(c, "invalid or missing api key")
 				return
 			}
 
 			record, ok := apiKeyAuth.lookupAPIKey(c.Request.Context(), token)
 			if !ok {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-				c.Abort()
+				abortUnauthorized(c, "invalid or missing api key")
 				return
 			}
 
 			accountRecord, err := a.queries.GetAccountByID(c.Request.Context(), strings.TrimSpace(record.AccountID))
 			if err != nil {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing api key"})
-				c.Abort()
+				abortUnauthorized(c, "invalid or missing api key")
 				return
 			}
 
-			setRequestSessionAccount(c, SessionAccount{
+			if !setRequestSessionAccount(c, SessionAccount{
 				AccountID: strings.TrimSpace(accountRecord.AccountID),
 				Username:  strings.TrimSpace(accountRecord.Username),
 				IsAdmin:   accountRecord.IsAdmin == 1,
-			})
+			}) {
+				abortUnauthorized(c, "invalid or missing api key")
+				return
+			}
 			c.Set(requestAuthMethodGinKey, requestAuthMethodAPIKey)
 			c.Next()
 			return
@@ -377,20 +373,22 @@ func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 
 		sessionID, err := c.Cookie(dashboardSessionCookieName)
 		if err != nil || strings.TrimSpace(sessionID) == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-			c.Abort()
+			abortUnauthorized(c, "authentication required")
 			return
 		}
 
-		sessionState, ok := a.sessionState(sessionID)
+		sessionAccount, ok := a.sessionState(c.Request.Context(), sessionID)
 		if !ok {
 			a.clearSessionCookie(c)
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-			c.Abort()
+			abortUnauthorized(c, "authentication required")
 			return
 		}
 
-		setRequestSessionAccount(c, sessionState.Account)
+		if !setRequestSessionAccount(c, sessionAccount) {
+			a.clearSessionCookie(c)
+			abortUnauthorized(c, "authentication required")
+			return
+		}
 		c.Set(requestAuthMethodGinKey, requestAuthMethodCookie)
 		c.Next()
 	}
@@ -398,39 +396,22 @@ func (a *ConsoleAuth) RequireAuth(apiKeyAuth *APIKeyAuth) gin.HandlerFunc {
 
 func (a *ConsoleAuth) RequireCookieSession() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		methodValue, ok := c.Get(requestAuthMethodGinKey)
-		if !ok {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-			c.Abort()
-			return
-		}
-
-		method, ok := methodValue.(string)
-		if !ok || strings.TrimSpace(method) == "" {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-			c.Abort()
-			return
-		}
-
-		switch method {
+		switch strings.TrimSpace(c.GetString(requestAuthMethodGinKey)) {
 		case requestAuthMethodCookie:
 			c.Next()
 		case requestAuthMethodAPIKey:
 			c.JSON(http.StatusForbidden, gin.H{"error": "this endpoint requires cookie session authentication"})
 			c.Abort()
 		default:
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-			c.Abort()
+			abortUnauthorized(c, "authentication required")
 		}
 	}
 }
 
 func (a *ConsoleAuth) RequireAdmin() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		account, ok := requestSessionAccountFromGin(c)
+		account, ok := requireSessionAccount(c)
 		if !ok {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-			c.Abort()
 			return
 		}
 		if !account.IsAdmin {

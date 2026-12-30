@@ -1169,7 +1169,7 @@ The named volume is already ready. The response body is the same as the volume d
 | `400` | `invalid_request` | Invalid request body or extra fields |
 | `400` | `invalid_volume_id` | The volume name fails validation |
 | `401` | — | Missing or invalid bearer token |
-| `409` | `volume_not_ready` | The named volume is being deleted |
+| `409` | `volume_not_ready` | The named volume is in `deleting` or `recovery_required` |
 | `500` | `volume_operation_failed` | Console could not save or read the volume record |
 | `503` | `volume_unavailable` | Volume storage is unconfigured and the volume does not exist, or the volume service is unavailable |
 
@@ -1237,11 +1237,11 @@ The `volume_id` path parameter is a volume name in the current account. Console 
 | Field | Type | Description |
 |-------|------|-------------|
 | `volume_id` | string | Volume name in the current account |
-| `status` | string | `creating` during initialization, `ready` after initialization, or `deleting` during cleanup. Ready volumes can be mounted when idle |
-| `size_bytes` | int | Logical capacity in bytes recorded at creation. Omitted while creating and included when ready or deleting |
+| `status` | string | `creating` during initialization, `ready` after initialization, `deleting` during cleanup, or `recovery_required` when paused for manual recovery. Ready volumes can be mounted when idle |
+| `size_bytes` | int | Logical capacity in bytes recorded at creation. Omitted before initialization completes |
 | `created_at` | string | Creation time in RFC3339 |
 | `updated_at` | string | Last record update in RFC3339 |
-| `error_code` | string | Optional. The latest background error. `volume_manual_recovery_required` means Console has paused retries because the assigned Worker was removed. See [manual volume recovery](/en/docs/persistent-storage). |
+| `error_code` | string | Optional. The latest background error. `volume_manual_recovery_required` accompanies `recovery_required` when the assigned Worker was removed and retries are paused. See [manual volume recovery](/en/docs/persistent-storage). |
 
 **Error codes**
 
@@ -1280,7 +1280,7 @@ Poll the details endpoint until it returns `404 volume_not_found`. Console remov
 | `401` | — | Missing or invalid bearer token |
 | `404` | `volume_not_found` | No such volume in the current account, or deletion is complete |
 | `409` | `volume_in_use` | The volume is mounted or has a pending mount |
-| `409` | `volume_not_ready` | The volume is still being created |
+| `409` | `volume_not_ready` | The volume is in `creating` or `recovery_required` |
 | `500` | `volume_operation_failed` | Console could not read or update the volume record |
 | `503` | `volume_unavailable` | Volume service unavailable, or Console could not get a Worker to confirm release |
 

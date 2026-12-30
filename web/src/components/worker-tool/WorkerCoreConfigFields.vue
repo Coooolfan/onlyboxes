@@ -5,7 +5,7 @@ import AppInput from '@/components/ui/AppInput.vue'
 import AppSegmented from '@/components/ui/AppSegmented.vue'
 import type { WorkerCallTimeoutMode, WorkerStartupBaseConfig } from '@/types/worker-startup-tool'
 
-const props = withDefaults(
+withDefaults(
   defineProps<{
     config: WorkerStartupBaseConfig
     autoCallTimeoutSec: number
@@ -21,12 +21,6 @@ const callTimeoutOptions = [
   { value: 'auto', label: 'Auto' },
   { value: 'manual', label: 'Manual' },
 ] as const satisfies ReadonlyArray<{ value: WorkerCallTimeoutMode; label: string }>
-
-function handleCallTimeoutModeUpdate(value: string): void {
-  if (value === 'auto' || value === 'manual') {
-    props.config.callTimeoutMode = value
-  }
-}
 </script>
 
 <template>
@@ -36,7 +30,7 @@ function handleCallTimeoutModeUpdate(value: string): void {
         <span>WORKER_ID</span>
         <AppBadge
           v-if="showPrefilledCredentialHint"
-          tone="warning"
+          tone="stale"
           pill
           data-testid="worker-id-prefilled-hint"
         >
@@ -56,7 +50,7 @@ function handleCallTimeoutModeUpdate(value: string): void {
         <span>WORKER_SECRET</span>
         <AppBadge
           v-if="showPrefilledCredentialHint"
-          tone="warning"
+          tone="stale"
           pill
           data-testid="worker-secret-prefilled-hint"
         >
@@ -86,7 +80,7 @@ function handleCallTimeoutModeUpdate(value: string): void {
         <input
           v-model="config.consoleInsecure"
           type="checkbox"
-          class="ui-checkbox h-4 w-4 rounded"
+          class="h-4 w-4 rounded border-stroke bg-surface accent-accent"
         />
       </span>
     </AppField>
@@ -106,16 +100,15 @@ function handleCallTimeoutModeUpdate(value: string): void {
       </span>
       <div class="grid gap-2">
         <AppSegmented
-          :model-value="config.callTimeoutMode"
+          v-model="config.callTimeoutMode"
           :options="callTimeoutOptions"
           size="sm"
           aria-label="Call timeout mode"
-          @update:model-value="handleCallTimeoutModeUpdate"
         />
 
         <p
           v-if="config.callTimeoutMode === 'auto'"
-          class="ui-inset-surface m-0 rounded-md border px-3 py-2 text-sm text-primary"
+          class="m-0 rounded-md border border-stroke bg-surface-soft px-3 py-2 text-sm text-primary"
         >
           Derived timeout: <strong>{{ autoCallTimeoutSec }}s</strong> (ceil(2.5 x heartbeat))
         </p>

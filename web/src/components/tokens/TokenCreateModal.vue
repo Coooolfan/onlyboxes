@@ -10,7 +10,6 @@ import AppModal from '@/components/ui/AppModal.vue'
 import CopyButton from '@/components/ui/CopyButton.vue'
 import DefinitionRow from '@/components/ui/DefinitionRow.vue'
 import { useCopyFeedback } from '@/composables/useCopyFeedback'
-import { useMCPSnippets } from '@/composables/useMCPSnippets'
 import { useTokensStore } from '@/stores/tokens'
 import { toErrorMessage } from '@/utils/async'
 import type { TrustedTokenCreateResponse } from '@/types/workers'
@@ -23,11 +22,9 @@ const name = ref('')
 const errorMessage = ref('')
 const createdToken = ref<TrustedTokenCreateResponse | null>(null)
 
-const tokenValue = computed(() => createdToken.value?.token ?? '')
-const snippets = useMCPSnippets(tokenValue)
 const copyFeedback = useCopyFeedback({ fallbackErrorMessage: 'Failed to copy token.' })
 
-const canSubmit = computed(() => name.value.trim() !== '' && !tokensStore.creatingTrustedToken)
+const canSubmit = computed(() => name.value.trim() !== '' && !tokensStore.creating)
 
 async function submit(): Promise<void> {
   if (!canSubmit.value) {
@@ -36,7 +33,7 @@ async function submit(): Promise<void> {
 
   errorMessage.value = ''
   try {
-    createdToken.value = await tokensStore.createTrustedToken(name.value)
+    createdToken.value = await tokensStore.create(name.value)
   } catch (error) {
     errorMessage.value = toErrorMessage(error, 'Failed to create trusted token.')
   }
@@ -65,9 +62,9 @@ onBeforeUnmount(() => {
         closing this dialog.
       </p>
 
-      <form id="create-token-form" class="token-modal-form grid gap-4" @submit.prevent="submit">
+      <form id="create-token-form" class="grid gap-4" @submit.prevent="submit">
         <AppField label="Name">
-          <AppInput v-model="name" :maxlength="64" placeholder="ci-prod" required data-autofocus />
+          <AppInput v-model="name" :maxlength="64" placeholder="ci-prod" required autofocus />
         </AppField>
 
         <AppAlert v-if="errorMessage" tone="error" with-icon>{{ errorMessage }}</AppAlert>
@@ -80,7 +77,7 @@ onBeforeUnmount(() => {
       </p>
 
       <code
-        class="ui-code-block block rounded-default border p-4 font-mono text-[13px] leading-[1.6] break-all whitespace-pre-wrap"
+        class="block rounded-default border border-code-border bg-code-bg p-4 font-mono text-[13px] leading-[1.6] text-code-fg break-all whitespace-pre-wrap"
         >{{ createdToken.token }}</code
       >
 
@@ -90,23 +87,21 @@ onBeforeUnmount(() => {
         <DefinitionRow label="Masked" :value="createdToken.token_masked" label-width="64px" />
       </div>
 
-      <TokenQuickSetup :snippets="snippets" />
+      <TokenQuickSetup :token="createdToken.token" />
     </template>
 
     <template #footer>
       <template v-if="!createdToken">
-        <AppButton size="sm" :disabled="tokensStore.creatingTrustedToken" @click="close">
-          Cancel
-        </AppButton>
+        <AppButton size="sm" :disabled="tokensStore.creating" @click="close">Cancel</AppButton>
         <AppButton
           variant="primary"
           size="sm"
           type="submit"
           form="create-token-form"
           :disabled="!canSubmit"
-          :loading="tokensStore.creatingTrustedToken"
+          :loading="tokensStore.creating"
         >
-          {{ tokensStore.creatingTrustedToken ? 'Creating...' : 'Create Token' }}
+          {{ tokensStore.creating ? 'Creating...' : 'Create Token' }}
         </AppButton>
       </template>
       <template v-else>

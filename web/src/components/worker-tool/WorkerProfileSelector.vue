@@ -1,13 +1,7 @@
 <script setup lang="ts">
 import type { WorkerStartupKind } from '@/types/worker-startup-tool'
 
-const props = defineProps<{
-  modelValue: WorkerStartupKind
-}>()
-
-const emit = defineEmits<{
-  'update:modelValue': [value: WorkerStartupKind]
-}>()
+const modelValue = defineModel<WorkerStartupKind>({ required: true })
 
 const profiles: ReadonlyArray<{
   kind: WorkerStartupKind
@@ -46,14 +40,14 @@ const profiles: ReadonlyArray<{
         type="button"
         role="tab"
         :data-testid="profile.testId"
-        :aria-selected="props.modelValue === profile.kind"
+        :aria-selected="modelValue === profile.kind"
         class="ui-focusable grid cursor-pointer gap-0.5 rounded-md border px-3 py-2 text-left transition-[background-color,border-color,color] duration-200"
         :class="
-          props.modelValue === profile.kind
+          modelValue === profile.kind
             ? 'border-accent bg-surface-soft text-primary'
             : 'border-stroke bg-surface text-secondary hover:border-stroke-hover hover:text-primary'
         "
-        @click="emit('update:modelValue', profile.kind)"
+        @click="modelValue = profile.kind"
       >
         <span class="text-sm font-medium">{{ profile.kind }}</span>
         <span class="text-xs opacity-80">{{ profile.description }}</span>

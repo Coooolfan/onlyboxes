@@ -1,21 +1,15 @@
 import { defineStore } from 'pinia'
 
 import { defaultConsoleRepoURL, defaultConsoleVersion } from '@/constants/console'
-import {
-  isInvalidCredentialsError,
-  loginAPI,
-  logoutAPI,
-  probeSessionAPI,
-} from '@/services/auth.api'
+import { loginAPI, logoutAPI, probeSessionAPI } from '@/services/auth.api'
 import { isUnauthorizedError } from '@/services/http'
-import type { AccountProfile, AuthState, ConsoleSessionPayload } from '@/types/auth'
+import { clearFeatureStores } from '@/stores/featureStores'
+import type { AccountProfile, ConsoleSessionPayload } from '@/types/auth'
 
 interface AuthStoreState {
-  authState: AuthState
   bootstrapped: boolean
   bootstrapPromise: Promise<void> | null
   currentAccount: AccountProfile | null
-  isAdmin: boolean
   registrationEnabled: boolean
   consoleVersion: string
   consoleRepoURL: string
@@ -23,24 +17,23 @@ interface AuthStoreState {
 
 export const useAuthStore = defineStore('auth', {
   state: (): AuthStoreState => ({
-    authState: 'loading',
     bootstrapped: false,
     bootstrapPromise: null,
     currentAccount: null,
-    isAdmin: false,
     registrationEnabled: false,
     consoleVersion: defaultConsoleVersion,
     consoleRepoURL: defaultConsoleRepoURL,
   }),
   getters: {
-    isAuthenticated: (state) => state.authState === 'authenticated',
-    homePath: (state) => (state.isAdmin ? '/workers' : '/tokens'),
+    isAuthenticated: (state) => state.currentAccount !== null,
+    isAdmin: (state) => state.currentAccount?.is_admin === true,
+    homePath(): string {
+      return this.isAdmin ? '/workers' : '/tokens'
+    },
   },
   actions: {
     applySession(payload: ConsoleSessionPayload): void {
-      this.authState = 'authenticated'
       this.currentAccount = payload.account
-      this.isAdmin = payload.account.is_admin
       this.registrationEnabled = payload.registration_enabled
       this.consoleVersion = payload.console_version
       this.consoleRepoURL = payload.console_repo_url
@@ -49,12 +42,11 @@ export const useAuthStore = defineStore('auth', {
 
     clearSession(): void {
       this.currentAccount = null
-      this.isAdmin = false
       this.registrationEnabled = false
       this.consoleVersion = defaultConsoleVersion
       this.consoleRepoURL = defaultConsoleRepoURL
-      this.authState = 'unauthenticated'
       this.bootstrapped = true
+      clearFeatureStores()
     },
 
     async bootstrap(): Promise<void> {
@@ -68,8 +60,7 @@ export const useAuthStore = defineStore('auth', {
 
       const task = (async () => {
         try {
-          const sessionPayload = await probeSessionAPI()
-          this.applySession(sessionPayload)
+          this.applySession(await probeSessionAPI())
         } catch (error) {
           this.clearSession()
           if (!isUnauthorizedError(error)) {
@@ -86,18 +77,10 @@ export const useAuthStore = defineStore('auth', {
 
     async login(username: string, password: string): Promise<void> {
       try {
-        const sessionPayload = await loginAPI(username, password)
-        this.applySession(sessionPayload)
+        this.applySession(await loginAPI(username, password))
       } catch (error) {
-        if (isInvalidCredentialsError(error)) {
-          throw error
-        }
         throw error instanceof Error ? error : new Error('Failed to sign in.')
       }
-    },
-
-    logoutLocal(): void {
-      this.clearSession()
     },
 
     async logout(): Promise<void> {
@@ -106,7 +89,7 @@ export const useAuthStore = defineStore('auth', {
       } catch {
         // ignore network failures and force local logout state
       }
-      this.logoutLocal()
+      this.clearSession()
     },
   },
 })

@@ -37,7 +37,6 @@ function writeValue(field: WorkerFieldSpec, value: string | number): void {
     <AppInput
       :model-value="readValue(field)"
       :type="field.kind === 'number' ? 'number' : 'text'"
-      :placeholder="field.placeholder"
       :min="field.min"
       :max="field.max"
       :step="field.step"

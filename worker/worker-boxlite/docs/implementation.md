@@ -103,7 +103,6 @@ Session lease 到期或 Worker shutdown 会取消现有代理请求。白名单�
 ```bash
 cargo build --release
 cargo test
-cargo run --example boxlite_smoke
 ```
 
 完整运行参数和默认值见[配置参考](config-file.md)，对外能力与运维说明见[项目 README](../README.md)。

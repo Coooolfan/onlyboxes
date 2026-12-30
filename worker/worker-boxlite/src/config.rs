@@ -6,7 +6,7 @@ use crate::config_source::Source;
 const DEFAULT_CONSOLE_TARGET: &str = "127.0.0.1:50051";
 const DEFAULT_HEARTBEAT_INTERVAL_SEC: u64 = 5;
 const DEFAULT_HEARTBEAT_JITTER_PCT: u8 = 20;
-const DEFAULT_EXECUTOR_KIND: &str = "boxlite";
+pub(crate) const EXECUTOR_KIND: &str = "boxlite";
 const DEFAULT_PYTHON_EXEC_IMAGE: &str = "ghcr.io/astral-sh/uv:python3.12-bookworm-slim";
 const DEFAULT_PYTHON_EXEC_MEMORY_MIB: u32 = 256;
 const DEFAULT_PYTHON_EXEC_CPUS: u32 = 1;
@@ -45,7 +45,6 @@ pub struct Config {
     pub heartbeat_jitter_pct: u8,
     pub call_timeout: Duration,
     pub node_name: String,
-    pub executor_kind: String,
     pub labels: BTreeMap<String, String>,
     pub boxlite_home: String,
     pub persistent_volume_enabled: bool,
@@ -83,38 +82,37 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Self {
-        let src = Source::load();
+        Self::from_source(&Source::load())
+    }
 
-        let heartbeat_interval_sec = src.positive_u64(
+    pub fn from_source(src: &Source) -> Self {
+        let heartbeat_interval_sec = src.positive(
             "WORKER_HEARTBEAT_INTERVAL_SEC",
             DEFAULT_HEARTBEAT_INTERVAL_SEC,
         );
         let heartbeat_jitter_pct =
             src.percent_u8("WORKER_HEARTBEAT_JITTER_PCT", DEFAULT_HEARTBEAT_JITTER_PCT);
-        let call_timeout_sec = src.positive_u64(
+        let call_timeout_sec = src.positive(
             "WORKER_CALL_TIMEOUT_SEC",
             default_call_timeout_sec(heartbeat_interval_sec),
         );
 
-        let terminal_lease_min_sec = src.positive_u32(
+        let terminal_lease_min_sec = src.positive(
             "WORKER_TERMINAL_LEASE_MIN_SEC",
             DEFAULT_TERMINAL_LEASE_MIN_SEC,
         );
-        let mut terminal_lease_max_sec = src.positive_u32(
-            "WORKER_TERMINAL_LEASE_MAX_SEC",
-            DEFAULT_TERMINAL_LEASE_MAX_SEC,
-        );
-        if terminal_lease_max_sec < terminal_lease_min_sec {
-            terminal_lease_max_sec = terminal_lease_min_sec;
-        }
-        let terminal_lease_default_sec = clamp_u32(
-            src.positive_u32(
+        let terminal_lease_max_sec = src
+            .positive(
+                "WORKER_TERMINAL_LEASE_MAX_SEC",
+                DEFAULT_TERMINAL_LEASE_MAX_SEC,
+            )
+            .max(terminal_lease_min_sec);
+        let terminal_lease_default_sec = src
+            .positive(
                 "WORKER_TERMINAL_LEASE_DEFAULT_SEC",
                 DEFAULT_TERMINAL_LEASE_DEFAULT_SEC,
-            ),
-            terminal_lease_min_sec,
-            terminal_lease_max_sec,
-        );
+            )
+            .clamp(terminal_lease_min_sec, terminal_lease_max_sec);
 
         Self {
             config_file: src.path().map(str::to_owned),
@@ -127,7 +125,6 @@ impl Config {
             heartbeat_jitter_pct,
             call_timeout: Duration::from_secs(call_timeout_sec),
             node_name: src.get("WORKER_NODE_NAME"),
-            executor_kind: DEFAULT_EXECUTOR_KIND.to_owned(),
             labels: parse_labels(&src.get("WORKER_LABELS")),
             persistent_volume_enabled: src.bool_value("WORKER_PERSISTENT_VOLUME_ENABLED", false),
             boxlite_home: src.get("WORKER_BOXLITE_HOME"),
@@ -135,16 +132,16 @@ impl Config {
                 "WORKER_PYTHON_EXEC_BOXLITE_IMAGE",
                 DEFAULT_PYTHON_EXEC_IMAGE,
             ),
-            python_exec_memory_mib: src.positive_u32(
+            python_exec_memory_mib: src.positive(
                 "WORKER_PYTHON_EXEC_MEMORY_MIB",
                 DEFAULT_PYTHON_EXEC_MEMORY_MIB,
             ),
-            python_exec_cpus: src.positive_u32("WORKER_PYTHON_EXEC_CPUS", DEFAULT_PYTHON_EXEC_CPUS),
-            python_exec_max_processes: src.positive_u32(
+            python_exec_cpus: src.positive("WORKER_PYTHON_EXEC_CPUS", DEFAULT_PYTHON_EXEC_CPUS),
+            python_exec_max_processes: src.positive(
                 "WORKER_PYTHON_EXEC_MAX_PROCESSES",
                 DEFAULT_PYTHON_EXEC_MAX_PROCESSES,
             ),
-            python_exec_disk_size_gb: src.positive_u64(
+            python_exec_disk_size_gb: src.non_negative(
                 "WORKER_PYTHON_EXEC_DISK_SIZE_GB",
                 DEFAULT_PYTHON_EXEC_DISK_SIZE_GB,
             ),
@@ -152,45 +149,45 @@ impl Config {
                 "WORKER_TERMINAL_EXEC_BOXLITE_IMAGE",
                 DEFAULT_TERMINAL_EXEC_IMAGE,
             ),
-            terminal_exec_memory_mib: src.positive_u32(
+            terminal_exec_memory_mib: src.positive(
                 "WORKER_TERMINAL_EXEC_MEMORY_MIB",
                 DEFAULT_TERMINAL_EXEC_MEMORY_MIB,
             ),
             terminal_exec_cpus: src
-                .positive_u32("WORKER_TERMINAL_EXEC_CPUS", DEFAULT_TERMINAL_EXEC_CPUS),
-            terminal_exec_max_processes: src.positive_u32(
+                .positive("WORKER_TERMINAL_EXEC_CPUS", DEFAULT_TERMINAL_EXEC_CPUS),
+            terminal_exec_max_processes: src.positive(
                 "WORKER_TERMINAL_EXEC_MAX_PROCESSES",
                 DEFAULT_TERMINAL_EXEC_MAX_PROCESSES,
             ),
-            terminal_exec_disk_size_gb: src.positive_u64(
+            terminal_exec_disk_size_gb: src.non_negative(
                 "WORKER_TERMINAL_EXEC_DISK_SIZE_GB",
                 DEFAULT_TERMINAL_EXEC_DISK_SIZE_GB,
             ),
             terminal_lease_min_sec,
             terminal_lease_max_sec,
             terminal_lease_default_sec,
-            terminal_output_limit_bytes: src.positive_usize(
+            terminal_output_limit_bytes: src.positive(
                 "WORKER_TERMINAL_OUTPUT_LIMIT_BYTES",
                 DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES,
             ),
-            terminal_export_max_bytes: src.positive_usize("WORKER_TERMINAL_EXPORT_MAX_BYTES", 0),
-            terminal_session_max_inflight: src.positive_u32(
+            terminal_export_max_bytes: src.non_negative("WORKER_TERMINAL_EXPORT_MAX_BYTES", 0),
+            terminal_session_max_inflight: src.positive(
                 "WORKER_TERMINAL_SESSION_MAX_INFLIGHT",
                 DEFAULT_TERMINAL_SESSION_MAX_INFLIGHT,
             ),
-            terminal_max_active_sessions: src.non_negative_u32(
+            terminal_max_active_sessions: src.non_negative(
                 "WORKER_TERMINAL_MAX_ACTIVE_SESSIONS",
                 DEFAULT_TERMINAL_MAX_ACTIVE_SESSIONS,
             ),
-            echo_max_inflight: src.positive_u32("WORKER_ECHO_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
+            echo_max_inflight: src.positive("WORKER_ECHO_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
                 as i32,
             python_exec_max_inflight: src
-                .positive_u32("WORKER_PYTHON_EXEC_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
+                .positive("WORKER_PYTHON_EXEC_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
                 as i32,
             terminal_exec_max_inflight: src
-                .positive_u32("WORKER_TERMINAL_EXEC_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
+                .positive("WORKER_TERMINAL_EXEC_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT)
                 as i32,
-            terminal_resource_max_inflight: src.positive_u32(
+            terminal_resource_max_inflight: src.positive(
                 "WORKER_TERMINAL_RESOURCE_MAX_INFLIGHT",
                 DEFAULT_MAX_INFLIGHT,
             ) as i32,
@@ -199,24 +196,45 @@ impl Config {
                 .string_value("WORKER_PROXY_LISTEN_ADDR", DEFAULT_PROXY_LISTEN_ADDR),
             proxy_advertise_addr: src.get("WORKER_PROXY_ADVERTISE_ADDR").trim().to_owned(),
             proxy_sandbox_ports: parse_proxy_ports(&src.get("WORKER_PROXY_SANDBOX_PORTS")),
-            log_level: src.log_level("WORKER_LOG_LEVEL", DEFAULT_LOG_LEVEL),
-            log_format: src.log_format("WORKER_LOG_FORMAT", DEFAULT_LOG_FORMAT),
+            log_level: src.one_of(
+                "WORKER_LOG_LEVEL",
+                &["debug", "info", "warn", "error"],
+                DEFAULT_LOG_LEVEL,
+            ),
+            log_format: src.one_of("WORKER_LOG_FORMAT", &["json", "text"], DEFAULT_LOG_FORMAT),
             log_add_source: src.bool_value("WORKER_LOG_ADD_SOURCE", DEFAULT_LOG_ADD_SOURCE),
         }
     }
 }
 
 fn parse_proxy_ports(raw: &str) -> Vec<u16> {
-    let mut ports = serde_json::from_str::<Vec<u16>>(raw).unwrap_or_else(|_| {
-        raw.split(',')
+    let trimmed = raw.trim();
+    let mut ports = if trimmed.starts_with('[') {
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(serde_json::Value::Array(items)) => items
+                .into_iter()
+                .filter_map(parse_json_port)
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        }
+    } else {
+        trimmed
+            .split(',')
             .filter_map(|part| part.trim().parse::<u16>().ok())
-            .filter(|port| *port > 0)
             .collect::<Vec<_>>()
-    });
+    };
     ports.retain(|port| *port > 0);
     ports.sort_unstable();
     ports.dedup();
     ports
+}
+
+fn parse_json_port(value: serde_json::Value) -> Option<u16> {
+    match value {
+        serde_json::Value::Number(num) => num.as_u64().and_then(|port| u16::try_from(port).ok()),
+        serde_json::Value::String(text) => text.trim().parse::<u16>().ok(),
+        _ => None,
+    }
 }
 
 fn parse_labels(raw: &str) -> BTreeMap<String, String> {
@@ -255,30 +273,38 @@ fn default_call_timeout_sec(heartbeat_interval_sec: u64) -> u64 {
     (heartbeat * 5).div_ceil(2)
 }
 
-fn clamp_u32(value: u32, min: u32, max: u32) -> u32 {
-    value.max(min).min(max)
+#[cfg(test)]
+impl Default for Config {
+    fn default() -> Self {
+        Self::from_source(&Source::from_env_map([
+            ("WORKER_CONSOLE_INSECURE", "true"),
+            ("WORKER_ID", "worker-12345678"),
+            ("WORKER_SECRET", "secret"),
+        ]))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn config_from_env(vars: &[(&str, &str)]) -> Config {
+        Config::from_source(&Source::from_env_map(vars.iter().copied()))
+    }
+
     #[test]
     fn load_uses_dynamic_call_timeout_by_default() {
-        std::env::set_var("WORKER_HEARTBEAT_INTERVAL_SEC", "7");
-        std::env::remove_var("WORKER_CALL_TIMEOUT_SEC");
-
-        let cfg = Config::load();
+        let cfg = config_from_env(&[("WORKER_HEARTBEAT_INTERVAL_SEC", "7")]);
         assert_eq!(cfg.call_timeout, Duration::from_secs(18));
     }
 
     #[test]
     fn load_parses_and_clamps_terminal_lease_values() {
-        std::env::set_var("WORKER_TERMINAL_LEASE_MIN_SEC", "120");
-        std::env::set_var("WORKER_TERMINAL_LEASE_MAX_SEC", "90");
-        std::env::set_var("WORKER_TERMINAL_LEASE_DEFAULT_SEC", "500");
-
-        let cfg = Config::load();
+        let cfg = config_from_env(&[
+            ("WORKER_TERMINAL_LEASE_MIN_SEC", "120"),
+            ("WORKER_TERMINAL_LEASE_MAX_SEC", "90"),
+            ("WORKER_TERMINAL_LEASE_DEFAULT_SEC", "500"),
+        ]);
         assert_eq!(cfg.terminal_lease_min_sec, 120);
         assert_eq!(cfg.terminal_lease_max_sec, 120);
         assert_eq!(cfg.terminal_lease_default_sec, 120);
@@ -286,11 +312,7 @@ mod tests {
 
     #[test]
     fn load_uses_boxlite_specific_defaults() {
-        std::env::remove_var("WORKER_PYTHON_EXEC_BOXLITE_IMAGE");
-        std::env::remove_var("WORKER_TERMINAL_EXEC_BOXLITE_IMAGE");
-        std::env::set_var("WORKER_LABELS", "region=cn, owner = team-a, invalid");
-
-        let cfg = Config::load();
+        let cfg = config_from_env(&[("WORKER_LABELS", "region=cn, owner = team-a, invalid")]);
         assert_eq!(cfg.python_exec_image, DEFAULT_PYTHON_EXEC_IMAGE);
         assert_eq!(cfg.terminal_exec_image, DEFAULT_TERMINAL_EXEC_IMAGE);
         assert_eq!(cfg.labels.get("region"), Some(&"cn".to_owned()));
@@ -299,42 +321,42 @@ mod tests {
 
     #[test]
     fn load_parses_terminal_max_active_sessions() {
-        std::env::set_var("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", "0");
-        assert_eq!(Config::load().terminal_max_active_sessions, 0);
-
-        std::env::set_var("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", "12");
-        assert_eq!(Config::load().terminal_max_active_sessions, 12);
-
-        std::env::set_var("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", "-1");
         assert_eq!(
-            Config::load().terminal_max_active_sessions,
+            config_from_env(&[("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", "0")])
+                .terminal_max_active_sessions,
+            0
+        );
+        assert_eq!(
+            config_from_env(&[("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", "12")])
+                .terminal_max_active_sessions,
+            12
+        );
+        assert_eq!(
+            config_from_env(&[("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS", "-1")])
+                .terminal_max_active_sessions,
             DEFAULT_TERMINAL_MAX_ACTIVE_SESSIONS
         );
-        std::env::remove_var("WORKER_TERMINAL_MAX_ACTIVE_SESSIONS");
     }
 
     #[test]
     fn load_parses_disk_size_gb() {
-        std::env::remove_var("WORKER_PYTHON_EXEC_DISK_SIZE_GB");
-        std::env::remove_var("WORKER_TERMINAL_EXEC_DISK_SIZE_GB");
-        let defaults = Config::load();
+        let defaults = config_from_env(&[]);
         assert_eq!(defaults.python_exec_disk_size_gb, 0);
         assert_eq!(defaults.terminal_exec_disk_size_gb, 0);
 
-        std::env::set_var("WORKER_PYTHON_EXEC_DISK_SIZE_GB", "2");
-        std::env::set_var("WORKER_TERMINAL_EXEC_DISK_SIZE_GB", "10");
-        let configured = Config::load();
+        let configured = config_from_env(&[
+            ("WORKER_PYTHON_EXEC_DISK_SIZE_GB", "2"),
+            ("WORKER_TERMINAL_EXEC_DISK_SIZE_GB", "10"),
+        ]);
         assert_eq!(configured.python_exec_disk_size_gb, 2);
         assert_eq!(configured.terminal_exec_disk_size_gb, 10);
 
-        std::env::set_var("WORKER_PYTHON_EXEC_DISK_SIZE_GB", "0");
-        std::env::set_var("WORKER_TERMINAL_EXEC_DISK_SIZE_GB", "-4");
-        let fallback = Config::load();
+        let fallback = config_from_env(&[
+            ("WORKER_PYTHON_EXEC_DISK_SIZE_GB", "0"),
+            ("WORKER_TERMINAL_EXEC_DISK_SIZE_GB", "-4"),
+        ]);
         assert_eq!(fallback.python_exec_disk_size_gb, 0);
         assert_eq!(fallback.terminal_exec_disk_size_gb, 0);
-
-        std::env::remove_var("WORKER_PYTHON_EXEC_DISK_SIZE_GB");
-        std::env::remove_var("WORKER_TERMINAL_EXEC_DISK_SIZE_GB");
     }
 
     #[test]
@@ -348,9 +370,34 @@ mod tests {
     #[test]
     fn parse_proxy_ports_accepts_toml_array_encoding_and_csv() {
         assert_eq!(parse_proxy_ports("[8080,3000,8080,0]"), vec![3000, 8080]);
+        assert_eq!(parse_proxy_ports("[3000, 8080, 70000]"), vec![3000, 8080]);
+        assert_eq!(parse_proxy_ports(r#"["3000", "8080"]"#), vec![3000, 8080]);
+        assert_eq!(
+            parse_proxy_ports(r#"[3000, "bad", 8080, -1, null, true, 0]"#),
+            vec![3000, 8080]
+        );
+        assert_eq!(parse_proxy_ports("3000, 8080"), vec![3000, 8080]);
         assert_eq!(
             parse_proxy_ports("8080, 3000,invalid,8080"),
             vec![3000, 8080]
         );
+    }
+
+    #[test]
+    fn load_parses_proxy_sandbox_ports_from_toml_file() {
+        let path = std::env::temp_dir().join(format!(
+            "obx-boxlite-config-ports-{}.toml",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, "proxy_sandbox_ports = [8080, 3000]\n").expect("write toml");
+
+        let source = Source::from_file(&path)
+            .expect("load toml")
+            .with_empty_env();
+        let cfg = Config::from_source(&source);
+
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cfg.config_file, Some(path.to_string_lossy().into_owned()));
+        assert_eq!(cfg.proxy_sandbox_ports, vec![3000, 8080]);
     }
 }

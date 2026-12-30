@@ -10,6 +10,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/api/uuidv4"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 )
@@ -19,7 +20,7 @@ const (
 	echoCapabilityName                = "echo"
 	defaultEchoTimeout                = 5 * time.Second
 	defaultCloseMessage               = "session closed"
-	defaultCapabilityMaxInflight      = 4
+	defaultCapabilityMaxInflight      = int(registry.DefaultCapabilityMaxInflight)
 	maxProvisioningCreateAttempts     = 8
 	heartbeatAckEnqueueTimeout        = 500 * time.Millisecond
 	controlOutboundBufferSize         = 32
@@ -55,10 +56,6 @@ type RegistryService struct {
 	registryv1.UnimplementedWorkerRegistryServiceServer
 
 	store                      *registry.Store
-	credentialsMu              sync.RWMutex
-	credentials                map[string]string
-	credentialHashAlgo         string
-	hasher                     *persistence.Hasher
 	heartbeatIntervalSec       int32
 	offlineTTLSec              int32
 	workerConnectionPolicy     registry.WorkerConnectionConflictPolicy
@@ -78,13 +75,13 @@ type RegistryService struct {
 	sessions   map[string]*activeSession
 	roundRobin uint64
 
+	// Confirmed terminal session routes live exclusively in SQLite.
+	// terminalRouteReservations tracks only in-flight provisional
+	// first-dispatch reservations before confirmation.
 	terminalRoutesMu             sync.RWMutex
-	terminalSessionToNode        map[string]terminalSessionRoute
-	terminalNodeToSessionIDIndex map[string]map[string]struct{}
+	terminalRouteReservations    map[string]terminalRouteReservation
 	terminalRouteReservationSeq  uint64
 	terminalRouteTTL             time.Duration
-	terminalRouteStore           terminalSessionRouteStore
-	proxyRouteSessionRevoker     ProxyRouteSessionRevoker
 	lastTerminalRoutePruneUnixMs atomic.Int64
 
 	volumeLocks  [64]sync.Mutex
@@ -94,51 +91,90 @@ type RegistryService struct {
 	// Active task runtime index:
 	// - tasks stores in-flight task runtime records by task_id.
 	// - taskRequestReservations tracks (owner_id, request_id) currently being validated/created.
-	tasks                        map[string]*taskRecord
-	taskRequestReservations      map[string]struct{}
-	criticalPersistenceFailureFn func(error)
-	lastInlineTaskPruneUnixMs    atomic.Int64
-}
-
-type ProxyRouteSessionRevoker interface {
-	RevokeSessionRoutes(...string) int
+	tasks                     map[string]*taskRecord
+	taskRequestReservations   map[string]struct{}
+	lastInlineTaskPruneUnixMs atomic.Int64
 }
 
 func NewRegistryService(
 	store *registry.Store,
-	initialCredentials map[string]string,
 	heartbeatIntervalSec int32,
 	offlineTTLSec int32,
-	replayWindow time.Duration,
 ) *RegistryService {
-	_ = replayWindow
-	credentialCopy := make(map[string]string, len(initialCredentials))
-	for workerID, secret := range initialCredentials {
-		credentialCopy[workerID] = secret
+	svc := &RegistryService{
+		store:                      store,
+		heartbeatIntervalSec:       heartbeatIntervalSec,
+		offlineTTLSec:              offlineTTLSec,
+		workerConnectionPolicy:     registry.WorkerConnectionConflictPolicyReplace,
+		nowFn:                      time.Now,
+		newSessionIDFn:             uuidv4.New,
+		newCommandIDFn:             uuidv4.New,
+		newTaskIDFn:                uuidv4.New,
+		newTerminalSessionIDFn:     uuidv4.New,
+		taskRetention:              defaultTaskRetentionWindow,
+		computerUseSessionIDPrefix: defaultComputerUseSessionIDPrefix,
+		sessions:                   make(map[string]*activeSession),
+		terminalRouteReservations:  make(map[string]terminalRouteReservation),
+		terminalRouteTTL:           defaultTerminalRouteTTL,
+		tasks:                      make(map[string]*taskRecord),
+		taskRequestReservations:    make(map[string]struct{}),
 	}
-	return &RegistryService{
-		store:                        store,
-		credentials:                  credentialCopy,
-		credentialHashAlgo:           "legacy-plain",
-		heartbeatIntervalSec:         heartbeatIntervalSec,
-		offlineTTLSec:                offlineTTLSec,
-		workerConnectionPolicy:       registry.WorkerConnectionConflictPolicyReplace,
-		nowFn:                        time.Now,
-		newSessionIDFn:               generateUUIDv4,
-		newCommandIDFn:               generateUUIDv4,
-		newTaskIDFn:                  generateUUIDv4,
-		newTerminalSessionIDFn:       generateUUIDv4,
-		taskRetention:                defaultTaskRetentionWindow,
-		computerUseSessionIDPrefix:   defaultComputerUseSessionIDPrefix,
-		sessions:                     make(map[string]*activeSession),
-		terminalSessionToNode:        make(map[string]terminalSessionRoute),
-		terminalNodeToSessionIDIndex: make(map[string]map[string]struct{}),
-		terminalRouteTTL:             defaultTerminalRouteTTL,
-		terminalRouteStore:           store,
-		tasks:                        make(map[string]*taskRecord),
-		taskRequestReservations:      make(map[string]struct{}),
-		criticalPersistenceFailureFn: func(error) {},
+	if store != nil {
+		store.SetOnlineNodesProvider(svc.OnlineNodeIDs)
 	}
+	return svc
+}
+
+func claimPruneSlot(last *atomic.Int64, nowMS, minIntervalMS int64) bool {
+	for {
+		prev := last.Load()
+		if prev > 0 && nowMS-prev < minIntervalMS {
+			return false
+		}
+		if last.CompareAndSwap(prev, nowMS) {
+			return true
+		}
+	}
+}
+
+func (s *RegistryService) persistenceDB() *persistence.DB {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	return s.store.Persistence()
+}
+
+func (s *RegistryService) OnlineNodeIDs(now time.Time) map[string]struct{} {
+	if s == nil {
+		return map[string]struct{}{}
+	}
+	if now.IsZero() {
+		now = s.nowFn()
+	}
+	offlineTTL := time.Duration(s.offlineTTLSec) * time.Second
+
+	s.sessionsMu.RLock()
+	defer s.sessionsMu.RUnlock()
+
+	online := make(map[string]struct{}, len(s.sessions))
+	for nodeID, session := range s.sessions {
+		if session == nil || !session.isActivated() {
+			continue
+		}
+		select {
+		case <-session.done:
+			continue
+		default:
+		}
+		if offlineTTL > 0 {
+			lastHeartbeat := time.UnixMilli(session.lastHeartbeatUnixMs.Load())
+			if now.Sub(lastHeartbeat) > offlineTTL {
+				continue
+			}
+		}
+		online[nodeID] = struct{}{}
+	}
+	return online
 }
 
 func (s *RegistryService) SetComputerUseSessionIDPrefix(prefix string) {
@@ -170,13 +206,6 @@ func (s *RegistryService) SetTaskRetention(retention time.Duration) {
 	s.tasksMu.Lock()
 	defer s.tasksMu.Unlock()
 	s.taskRetention = retention
-}
-
-func (s *RegistryService) SetProxyRouteSessionRevoker(revoker ProxyRouteSessionRevoker) {
-	if s == nil {
-		return
-	}
-	s.proxyRouteSessionRevoker = revoker
 }
 
 func (s *RegistryService) PruneExpiredTasks(now time.Time) int {

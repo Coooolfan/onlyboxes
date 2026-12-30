@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 
@@ -17,12 +16,12 @@ const (
 )
 
 type sandboxMetadataResponse struct {
-	Provider     string                       `json:"provider"`
-	APIVersion   string                       `json:"api_version"`
-	Console      sandboxMetadataConsole       `json:"console"`
-	Limits       sandboxMetadataLimits        `json:"limits"`
-	Capabilities []sandboxMetadataCapability  `json:"capabilities"`
-	Workers      sandboxMetadataWorkerSummary `json:"workers"`
+	Provider     string                      `json:"provider"`
+	APIVersion   string                      `json:"api_version"`
+	Console      sandboxMetadataConsole      `json:"console"`
+	Limits       sandboxMetadataLimits       `json:"limits"`
+	Capabilities []sandboxMetadataCapability `json:"capabilities"`
+	Workers      registry.WorkerStats        `json:"workers"`
 }
 
 type sandboxMetadataConsole struct {
@@ -44,13 +43,6 @@ type sandboxMetadataCapability struct {
 	MaxInflight int    `json:"max_inflight,omitempty"`
 }
 
-type sandboxMetadataWorkerSummary struct {
-	Total   int `json:"total"`
-	Online  int `json:"online"`
-	Offline int `json:"offline"`
-	Stale   int `json:"stale"`
-}
-
 func (h *WorkerHandler) SandboxMetadata(c *gin.Context) {
 	ownerID, ok := requireRequestOwnerID(c)
 	if !ok {
@@ -63,7 +55,6 @@ func (h *WorkerHandler) SandboxMetadata(c *gin.Context) {
 
 	now := h.nowFn()
 	offlineTTL := h.offlineTTL
-	stats := h.store.Stats(now, offlineTTL, time.Duration(defaultStaleAfterSec)*time.Second)
 	response := sandboxMetadataResponse{
 		Provider:   sandboxProviderName,
 		APIVersion: sandboxMetadataAPIVersion,
@@ -73,29 +64,24 @@ func (h *WorkerHandler) SandboxMetadata(c *gin.Context) {
 		Limits: sandboxMetadataLimits{
 			MaxTaskTimeoutMS:        maxTaskTimeoutMS,
 			MaxTaskWaitMS:           maxTaskWaitMS,
-			MaxTerminalTimeoutMS:    maxTerminalTimeoutMS,
+			MaxTerminalTimeoutMS:    maxTaskTimeoutMS,
 			DefaultTerminalLeaseSec: defaultTerminalLeaseSec,
 			MaxTerminalLeaseSec:     maxMCPTerminalLeaseSec,
 		},
 		Capabilities: h.sandboxCapabilityMetadata(ownerID, now, offlineTTL),
-		Workers: sandboxMetadataWorkerSummary{
-			Total:   stats.Total,
-			Online:  stats.Online,
-			Offline: stats.Offline,
-			Stale:   stats.Stale,
-		},
+		Workers:      h.store.Stats(now, offlineTTL, time.Duration(defaultStaleAfterSec)*time.Second, "", ""),
 	}
 	c.JSON(http.StatusOK, response)
 }
 
 func (h *WorkerHandler) sandboxCapabilityMetadata(ownerID string, now time.Time, offlineTTL time.Duration) []sandboxMetadataCapability {
 	capabilities := []string{
+		"computerUse",
 		"echo",
 		"pythonExec",
+		"readImage",
 		"terminalExec",
 		"terminalResource",
-		"computerUse",
-		"readImage",
 	}
 
 	out := make([]sandboxMetadataCapability, 0, len(capabilities))
@@ -108,9 +94,6 @@ func (h *WorkerHandler) sandboxCapabilityMetadata(ownerID string, now time.Time,
 			MaxInflight: h.maxInflightForCapability(onlineNodes, capability, now, offlineTTL),
 		})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return out[i].Name < out[j].Name
-	})
 	return out
 }
 
@@ -118,15 +101,19 @@ func (h *WorkerHandler) onlineNodeIDsForCapability(ownerID string, capability st
 	normalizedCapability := normalizeToolCapabilityKey(capability)
 	switch normalizedCapability {
 	case "computeruse", "readimage":
-		return h.store.ListOnlineNodeIDsByOwnerTypeAndCapability(
-			strings.TrimSpace(ownerID),
-			registry.WorkerTypeSys,
+		trimmedOwner := strings.TrimSpace(ownerID)
+		if trimmedOwner == "" {
+			return []string{}
+		}
+		return h.store.ListOnlineNodeIDsByCapability(
 			normalizedCapability,
 			now,
 			offlineTTL,
+			trimmedOwner,
+			registry.WorkerTypeSys,
 		)
 	default:
-		return h.store.ListOnlineNodeIDsByCapability(normalizedCapability, now, offlineTTL)
+		return h.store.ListOnlineNodeIDsByCapability(normalizedCapability, now, offlineTTL, "", "")
 	}
 }
 

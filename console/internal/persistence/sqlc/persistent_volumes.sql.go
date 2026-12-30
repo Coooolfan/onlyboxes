@@ -193,7 +193,6 @@ func (q *Queries) LatestPersistentVolumeMountDeadline(ctx context.Context, arg L
 const listPendingVolumeOperations = `-- name: ListPendingVolumeOperations :many
 SELECT owner_id, volume_id, status, size_bytes, backend, created_at_unix_ms, updated_at_unix_ms, operation_node, operation_until_unix_ms, last_error, mount_node, mount_session FROM persistent_volumes
 WHERE status IN ('creating', 'deleting') AND operation_until_unix_ms <= ?
-  AND last_error <> 'volume_manual_recovery_required'
 ORDER BY updated_at_unix_ms LIMIT 32
 `
 
@@ -280,22 +279,47 @@ func (q *Queries) ListPersistentVolumes(ctx context.Context, arg ListPersistentV
 	return items, nil
 }
 
+const markPersistentVolumeRecoveryRequired = `-- name: MarkPersistentVolumeRecoveryRequired :exec
+UPDATE persistent_volumes
+SET status = 'recovery_required', updated_at_unix_ms = ?, last_error = ?
+WHERE owner_id = ? AND volume_id = ?
+`
+
+type MarkPersistentVolumeRecoveryRequiredParams struct {
+	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
+	LastError       string `json:"last_error"`
+	OwnerID         string `json:"owner_id"`
+	VolumeID        string `json:"volume_id"`
+}
+
+func (q *Queries) MarkPersistentVolumeRecoveryRequired(ctx context.Context, arg MarkPersistentVolumeRecoveryRequiredParams) error {
+	_, err := q.db.ExecContext(ctx, markPersistentVolumeRecoveryRequired,
+		arg.UpdatedAtUnixMs,
+		arg.LastError,
+		arg.OwnerID,
+		arg.VolumeID,
+	)
+	return err
+}
+
 const setPersistentVolumeMount = `-- name: SetPersistentVolumeMount :exec
-UPDATE persistent_volumes SET mount_node = ?, mount_session = ?
+UPDATE persistent_volumes SET mount_node = ?, mount_session = ?, updated_at_unix_ms = ?
 WHERE owner_id = ? AND volume_id = ?
 `
 
 type SetPersistentVolumeMountParams struct {
-	MountNode    string `json:"mount_node"`
-	MountSession string `json:"mount_session"`
-	OwnerID      string `json:"owner_id"`
-	VolumeID     string `json:"volume_id"`
+	MountNode       string `json:"mount_node"`
+	MountSession    string `json:"mount_session"`
+	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
+	OwnerID         string `json:"owner_id"`
+	VolumeID        string `json:"volume_id"`
 }
 
 func (q *Queries) SetPersistentVolumeMount(ctx context.Context, arg SetPersistentVolumeMountParams) error {
 	_, err := q.db.ExecContext(ctx, setPersistentVolumeMount,
 		arg.MountNode,
 		arg.MountSession,
+		arg.UpdatedAtUnixMs,
 		arg.OwnerID,
 		arg.VolumeID,
 	)

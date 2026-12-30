@@ -10,6 +10,8 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
+	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
 )
 
 func TestIntegrationTerminalContainerSurvivesManagerRestart(t *testing.T) {
@@ -28,7 +30,7 @@ func TestIntegrationTerminalContainerSurvivesManagerRestart(t *testing.T) {
 		LeaseMinSec:        1,
 		LeaseMaxSec:        600,
 		LeaseDefaultSec:    300,
-		DockerImage:        defaultTerminalExecDockerImage,
+		DockerImage:        config.DefaultTerminalExecDockerImage,
 		SessionMaxInflight: 1,
 	}
 	firstConfig := baseConfig
@@ -36,7 +38,7 @@ func TestIntegrationTerminalContainerSurvivesManagerRestart(t *testing.T) {
 	first := newTerminalSessionManager(firstConfig)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	created, err := first.Execute(ctx, terminalExecRequest{
+	created, err := first.Execute(ctx, workerbase.TerminalExecPayload{
 		Command:         "printf recovery-ok > /tmp/onlyboxes-recovery.txt",
 		SessionID:       sessionID,
 		CreateIfMissing: true,
@@ -58,7 +60,7 @@ func TestIntegrationTerminalContainerSurvivesManagerRestart(t *testing.T) {
 	if status := second.recoverOne(ctx, sessionID, containerName, lease); status != registryv1.TerminalSessionRecoveryResult_RECOVERED {
 		t.Fatalf("recover status=%s", status)
 	}
-	recovered, err := second.Execute(ctx, terminalExecRequest{
+	recovered, err := second.Execute(ctx, workerbase.TerminalExecPayload{
 		Command:     "cat /tmp/onlyboxes-recovery.txt",
 		SessionID:   sessionID,
 		LeaseTTLSec: intPointerForDockerRecovery(300),
@@ -138,7 +140,7 @@ func TestIntegrationTerminalContainerSurvivesForcedWorkerTermination(t *testing.
 
 	manager := newTerminalSessionManager(terminalSessionManagerConfig{
 		LeaseMinSec: 1, LeaseMaxSec: 600, LeaseDefaultSec: 300,
-		DockerImage: defaultTerminalExecDockerImage, SessionMaxInflight: 1,
+		DockerImage: config.DefaultTerminalExecDockerImage, SessionMaxInflight: 1,
 	})
 	defer manager.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -149,7 +151,7 @@ func TestIntegrationTerminalContainerSurvivesForcedWorkerTermination(t *testing.
 	if len(results) != 1 || results[0].GetStatus() != registryv1.TerminalSessionRecoveryResult_RECOVERED {
 		t.Fatalf("unexpected recovery result: %#v", results)
 	}
-	recovered, err := manager.Execute(ctx, terminalExecRequest{
+	recovered, err := manager.Execute(ctx, workerbase.TerminalExecPayload{
 		Command: "cat /tmp/onlyboxes-forced-recovery.txt", SessionID: sessionID,
 		LeaseTTLSec: intPointerForDockerRecovery(1),
 	})
@@ -165,11 +167,11 @@ func runDockerRecoveryCrashHelper(t *testing.T) {
 	sessionID := strings.TrimSpace(os.Getenv("DOCKER_RECOVERY_SESSION_ID"))
 	manager := newTerminalSessionManager(terminalSessionManagerConfig{
 		LeaseMinSec: 1, LeaseMaxSec: 600, LeaseDefaultSec: 300,
-		DockerImage: defaultTerminalExecDockerImage, SessionMaxInflight: 1, PreserveOnClose: true,
+		DockerImage: config.DefaultTerminalExecDockerImage, SessionMaxInflight: 1, PreserveOnClose: true,
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	created, err := manager.Execute(ctx, terminalExecRequest{
+	created, err := manager.Execute(ctx, workerbase.TerminalExecPayload{
 		Command:   "printf forced-recovery-ok > /tmp/onlyboxes-forced-recovery.txt",
 		SessionID: sessionID, CreateIfMissing: true, LeaseTTLSec: intPointerForDockerRecovery(300),
 	})

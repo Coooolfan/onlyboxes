@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
@@ -21,7 +23,7 @@ const (
 
 func TestRequireAuthAPIKeyPath(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 
 	validRecord, err := bundle.APIKeyAuth.createAPIKey(context.Background(), testDashboardAccountID, "ci-access", "")
@@ -37,7 +39,7 @@ func TestRequireAuthAPIKeyPath(t *testing.T) {
 		{name: "missing header", header: "", statusCode: http.StatusUnauthorized},
 		{name: "wrong scheme", header: "Token abc", statusCode: http.StatusUnauthorized},
 		{name: "invalid key", header: "Bearer obxk_invalid", statusCode: http.StatusUnauthorized},
-		{name: "valid key", header: "Bearer " + validRecord.Key, statusCode: http.StatusOK},
+		{name: "valid key", header: "Bearer " + validRecord.secret, statusCode: http.StatusOK},
 	}
 
 	for _, tc := range testCases {
@@ -58,7 +60,7 @@ func TestRequireAuthAPIKeyPath(t *testing.T) {
 
 func TestAPIKeyPathDoesNotFallbackToCookie(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 
@@ -75,7 +77,7 @@ func TestAPIKeyPathDoesNotFallbackToCookie(t *testing.T) {
 
 func TestJITTokenDoesNotAuthenticateDashboardRoutes(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 	jitToken := makeTestJITToken(t, "issuer-dashboard", "subject-dashboard")
@@ -93,7 +95,7 @@ func TestJITTokenDoesNotAuthenticateDashboardRoutes(t *testing.T) {
 
 func TestNonBearerAuthorizationFallsBackToCookie(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 
@@ -118,7 +120,7 @@ func TestNonBearerAuthorizationFallsBackToCookie(t *testing.T) {
 
 func TestRequireCookieSessionRejectsAPIKeyForSensitiveEndpoints(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 
 	validRecord, err := bundle.APIKeyAuth.createAPIKey(context.Background(), testDashboardAccountID, "ci-sensitive", "")
@@ -132,7 +134,7 @@ func TestRequireCookieSessionRejectsAPIKeyForSensitiveEndpoints(t *testing.T) {
 		strings.NewReader(`{"current_password":"password-test","new_password":"rotated-password"}`),
 	)
 	passwordReq.Header.Set("Content-Type", "application/json")
-	passwordReq.Header.Set(trustedTokenHeader, "Bearer "+validRecord.Key)
+	passwordReq.Header.Set(trustedTokenHeader, "Bearer "+validRecord.secret)
 	passwordRes := httptest.NewRecorder()
 	router.ServeHTTP(passwordRes, passwordReq)
 	if passwordRes.Code != http.StatusForbidden {
@@ -145,7 +147,7 @@ func TestRequireCookieSessionRejectsAPIKeyForSensitiveEndpoints(t *testing.T) {
 		strings.NewReader(`{"name":"blocked"}`),
 	)
 	createReq.Header.Set("Content-Type", "application/json")
-	createReq.Header.Set(trustedTokenHeader, "Bearer "+validRecord.Key)
+	createReq.Header.Set(trustedTokenHeader, "Bearer "+validRecord.secret)
 	createRes := httptest.NewRecorder()
 	router.ServeHTTP(createRes, createReq)
 	if createRes.Code != http.StatusForbidden {
@@ -155,7 +157,7 @@ func TestRequireCookieSessionRejectsAPIKeyForSensitiveEndpoints(t *testing.T) {
 
 func TestRequireCookieSessionAllowsCookiePasswordChange(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 
@@ -176,7 +178,7 @@ func TestRequireCookieSessionAllowsCookiePasswordChange(t *testing.T) {
 
 func TestAPIKeyCRUDFlow(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 
@@ -214,7 +216,7 @@ func TestAPIKeyCRUDFlow(t *testing.T) {
 		t.Fatalf("expected 200 from list, got %d body=%s", listRes.Code, listRes.Body.String())
 	}
 
-	var listed apiKeyListResponse
+	var listed testCredentialListResponse[apiKeyItem]
 	if err := json.Unmarshal(listRes.Body.Bytes(), &listed); err != nil {
 		t.Fatalf("decode api key list: %v", err)
 	}
@@ -248,11 +250,11 @@ func TestAPIKeyAccountIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create second account api key: %v", err)
 	}
-	if firstRecord.Name != secondRecord.Name {
-		t.Fatalf("expected same api key name, got %q and %q", firstRecord.Name, secondRecord.Name)
+	if firstRecord.name != secondRecord.name {
+		t.Fatalf("expected same api key name, got %q and %q", firstRecord.name, secondRecord.name)
 	}
 
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 	cookie := loginSessionCookie(t, router)
 
@@ -264,15 +266,15 @@ func TestAPIKeyAccountIsolation(t *testing.T) {
 		t.Fatalf("expected list 200, got %d body=%s", listRes.Code, listRes.Body.String())
 	}
 
-	var payload apiKeyListResponse
+	var payload testCredentialListResponse[apiKeyItem]
 	if err := json.Unmarshal(listRes.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode list response: %v", err)
 	}
-	if payload.Total != 1 || len(payload.Items) != 1 || payload.Items[0].ID != firstRecord.ID {
+	if payload.Total != 1 || len(payload.Items) != 1 || payload.Items[0].ID != firstRecord.id {
 		t.Fatalf("expected only first account api key, got %#v", payload)
 	}
 
-	deleteReq := httptest.NewRequest(http.MethodDelete, "/api/v1/api-keys/"+secondRecord.ID, nil)
+	deleteReq := httptest.NewRequest(http.MethodDelete, "/api/v1/api-keys/"+secondRecord.id, nil)
 	deleteReq.AddCookie(cookie)
 	deleteRes := httptest.NewRecorder()
 	router.ServeHTTP(deleteRes, deleteReq)
@@ -283,7 +285,7 @@ func TestAPIKeyAccountIsolation(t *testing.T) {
 
 func TestDashboardEndpointsAllowAPIKey(t *testing.T) {
 	bundle := newTestAuthBundle(t, false)
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, bundle.ConsoleAuth, bundle.MCPAuth, bundle.APIKeyAuth)
 
 	validRecord, err := bundle.APIKeyAuth.createAPIKey(context.Background(), testDashboardAccountID, "ci-dashboard", "")
@@ -292,7 +294,7 @@ func TestDashboardEndpointsAllowAPIKey(t *testing.T) {
 	}
 
 	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/api-keys", nil)
-	listReq.Header.Set(trustedTokenHeader, "Bearer "+validRecord.Key)
+	listReq.Header.Set(trustedTokenHeader, "Bearer "+validRecord.secret)
 	listRes := httptest.NewRecorder()
 	router.ServeHTTP(listRes, listReq)
 	if listRes.Code != http.StatusOK {
@@ -300,7 +302,7 @@ func TestDashboardEndpointsAllowAPIKey(t *testing.T) {
 	}
 
 	sessionReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/session", nil)
-	sessionReq.Header.Set(trustedTokenHeader, "Bearer "+validRecord.Key)
+	sessionReq.Header.Set(trustedTokenHeader, "Bearer "+validRecord.secret)
 	sessionRes := httptest.NewRecorder()
 	router.ServeHTTP(sessionRes, sessionReq)
 	if sessionRes.Code != http.StatusOK {
@@ -316,7 +318,7 @@ func TestDashboardEndpointsAllowAPIKey(t *testing.T) {
 	}
 
 	workersReq := httptest.NewRequest(http.MethodGet, "/api/v1/workers", nil)
-	workersReq.Header.Set(trustedTokenHeader, "Bearer "+validRecord.Key)
+	workersReq.Header.Set(trustedTokenHeader, "Bearer "+validRecord.secret)
 	workersRes := httptest.NewRecorder()
 	router.ServeHTTP(workersRes, workersReq)
 	if workersRes.Code != http.StatusOK {
@@ -337,11 +339,57 @@ func assertAPIKeyListTotal(t *testing.T, router http.Handler, cookie *http.Cooki
 		t.Fatalf("expected 200 from list, got %d body=%s", res.Code, res.Body.String())
 	}
 
-	var payload apiKeyListResponse
+	var payload testCredentialListResponse[apiKeyItem]
 	if err := json.NewDecoder(bytes.NewReader(res.Body.Bytes())).Decode(&payload); err != nil {
 		t.Fatalf("decode api key list: %v", err)
 	}
 	if payload.Total != total || len(payload.Items) != total {
 		t.Fatalf("expected total=%d, got %#v", total, payload)
+	}
+}
+
+func TestCreateAPIKeyOverrideConflictAndGeneratedFlag(t *testing.T) {
+	bundle := newTestAuthBundle(t, false)
+	ctx := context.Background()
+
+	overrideKey := "obxk_manual_override_secret_0001"
+	overrideRec, err := bundle.APIKeyAuth.createAPIKey(ctx, testDashboardAccountID, "manual-key", overrideKey)
+	if err != nil {
+		t.Fatalf("create api key with override: %v", err)
+	}
+	generatedRec, err := bundle.APIKeyAuth.createAPIKey(ctx, testDashboardAccountID, "generated-key", "")
+	if err != nil {
+		t.Fatalf("create generated api key: %v", err)
+	}
+
+	storedOverride, err := bundle.DB.Queries.GetAccessCredentialByID(ctx, overrideRec.id)
+	if err != nil {
+		t.Fatalf("get override api key: %v", err)
+	}
+	if storedOverride.Generated != 0 {
+		t.Fatalf("expected Generated=0 for keyOverride, got %d", storedOverride.Generated)
+	}
+
+	storedGenerated, err := bundle.DB.Queries.GetAccessCredentialByID(ctx, generatedRec.id)
+	if err != nil {
+		t.Fatalf("get generated api key: %v", err)
+	}
+	if storedGenerated.Generated != 1 {
+		t.Fatalf("expected Generated=1 for randomly generated key, got %d", storedGenerated.Generated)
+	}
+
+	// Duplicate keyOverride with a different name must fail immediately with conflict.
+	_, err = bundle.APIKeyAuth.createAPIKey(ctx, testDashboardAccountID, "manual-key-dup", overrideKey)
+	if !errors.Is(err, errCredentialValueConflict) {
+		t.Fatalf("expected errCredentialValueConflict for duplicate keyOverride, got %v", err)
+	}
+
+	// Also verify query list still returns both keys cleanly.
+	allKeys, err := bundle.DB.Queries.ListAccessCredentialsByAccountAndKind(ctx, sqlc.ListAccessCredentialsByAccountAndKindParams{
+		AccountID: testDashboardAccountID,
+		Kind:      credentialKindAPIKey,
+	})
+	if err != nil || len(allKeys) != 2 {
+		t.Fatalf("expected 2 api keys, got %d err=%v", len(allKeys), err)
 	}
 }

@@ -33,21 +33,19 @@ func New(cfg Config) (*Store, error) {
 	accessKey := strings.TrimSpace(cfg.AccessKey)
 	secretKey := strings.TrimSpace(cfg.SecretKey)
 
-	missing := make([]string, 0, 5)
-	if endpoint == "" {
-		missing = append(missing, "endpoint")
-	}
-	if region == "" {
-		missing = append(missing, "region")
-	}
-	if bucketName == "" {
-		missing = append(missing, "bucket_name")
-	}
-	if accessKey == "" {
-		missing = append(missing, "access_key")
-	}
-	if secretKey == "" {
-		missing = append(missing, "secret_key")
+	var missing []string
+	for _, field := range []struct {
+		name, value string
+	}{
+		{"endpoint", endpoint},
+		{"region", region},
+		{"bucket_name", bucketName},
+		{"access_key", accessKey},
+		{"secret_key", secretKey},
+	} {
+		if field.value == "" {
+			missing = append(missing, field.name)
+		}
 	}
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("objectstore config is incomplete: missing %s", strings.Join(missing, ", "))
@@ -72,7 +70,7 @@ func New(cfg Config) (*Store, error) {
 	}, nil
 }
 
-func (s *Store) PresignUpload(ctx context.Context, objectKey string, expiresIn time.Duration) (string, error) {
+func (s *Store) validatePresign(objectKey string, expiresIn time.Duration) (string, error) {
 	if s == nil || s.presign == nil {
 		return "", errors.New("objectstore is unavailable")
 	}
@@ -82,6 +80,14 @@ func (s *Store) PresignUpload(ctx context.Context, objectKey string, expiresIn t
 	}
 	if expiresIn <= 0 {
 		return "", errors.New("presign expiry must be positive")
+	}
+	return key, nil
+}
+
+func (s *Store) PresignUpload(ctx context.Context, objectKey string, expiresIn time.Duration) (string, error) {
+	key, err := s.validatePresign(objectKey, expiresIn)
+	if err != nil {
+		return "", err
 	}
 
 	request, err := s.presign.PresignPutObject(ctx, &s3.PutObjectInput{
@@ -97,15 +103,9 @@ func (s *Store) PresignUpload(ctx context.Context, objectKey string, expiresIn t
 }
 
 func (s *Store) PresignDownload(ctx context.Context, objectKey string, expiresIn time.Duration) (string, error) {
-	if s == nil || s.presign == nil {
-		return "", errors.New("objectstore is unavailable")
-	}
-	key := strings.TrimSpace(objectKey)
-	if key == "" {
-		return "", errors.New("object key is required")
-	}
-	if expiresIn <= 0 {
-		return "", errors.New("presign expiry must be positive")
+	key, err := s.validatePresign(objectKey, expiresIn)
+	if err != nil {
+		return "", err
 	}
 
 	request, err := s.presign.PresignGetObject(ctx, &s3.GetObjectInput{

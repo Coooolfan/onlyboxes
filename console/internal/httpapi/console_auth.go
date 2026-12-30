@@ -1,10 +1,12 @@
 package httpapi
 
 import (
+	"cmp"
 	"errors"
-	"sync"
+	"strings"
 	"time"
 
+	"github.com/onlyboxes/onlyboxes/console/internal/buildinfo"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 )
@@ -22,9 +24,7 @@ const (
 	maxAccountUsernameRunes         = 64
 	initialAdminAPIKeyName          = "initial-admin"
 
-	requestAccountIDGinKey        = "request_account_id"
-	requestAccountUsernameGinKey  = "request_account_username"
-	requestAccountIsAdminGinKey   = "request_account_is_admin"
+	requestAccountGinKey          = "request_account"
 	requestAuthMethodGinKey       = "request_auth_method"
 	requestAuthMethodCookie       = "cookie"
 	requestAuthMethodAPIKey       = "api_key"
@@ -41,7 +41,6 @@ var (
 	errAccountCurrentPasswordInvalid  = errors.New("invalid current password")
 	errAccountRegistrationDisabled    = errors.New("registration is disabled")
 	errAccountRegistrationConflict    = errors.New("username already exists")
-	errAccountInvalidCredentialRecord = errors.New("invalid account credential record")
 	errAccountNotFound                = errors.New("account not found")
 	errAccountDeleteSelfForbidden     = errors.New("cannot delete current account")
 	errAccountDeleteAdminForbidden    = errors.New("cannot delete admin account")
@@ -71,41 +70,16 @@ type SessionAccount struct {
 	IsAdmin   bool   `json:"is_admin"`
 }
 
-type accountSessionState struct {
-	Account   SessionAccount
-	ExpiresAt time.Time
-}
-
-type accountContextKey struct{}
-
-type consoleAccountContext struct {
-	AccountID string
-	Username  string
-	IsAdmin   bool
-}
-
 type ConsoleAuth struct {
 	queries              *sqlc.Queries
 	db                   *persistence.DB
 	dashboardJITVerifier *jitTokenVerifier
 	registrationEnabled  bool
-	proxyRouteRevoker    proxyRouteOwnerRevoker
-
-	sessionMu sync.Mutex
-	sessions  map[string]accountSessionState
-	nowFn     func() time.Time
-}
-
-type proxyRouteOwnerRevoker interface {
-	RevokeOwnerRoutes(ownerID string) int
+	onAccountDeleted     func(string)
+	nowFn                func() time.Time
 }
 
 type loginRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
-}
-
-type registerAccountRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 }
@@ -137,13 +111,6 @@ type accountListItem struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-type accountListResponse struct {
-	Items    []accountListItem `json:"items"`
-	Total    int               `json:"total"`
-	Page     int               `json:"page"`
-	PageSize int               `json:"page_size"`
-}
-
 type createAccountInput struct {
 	Username string
 	Password string
@@ -159,40 +126,34 @@ type createdAccount struct {
 	UpdatedAt time.Time
 }
 
-type accountInsertConflict int
+func consoleVersion() string {
+	return cmp.Or(strings.TrimSpace(buildinfo.Version), "dev")
+}
 
-const (
-	accountInsertConflictUnknown accountInsertConflict = iota
-	accountInsertConflictAccountID
-	accountInsertConflictUsernameKey
-)
+func nowFrom(fn func() time.Time) time.Time {
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
 
-func NewConsoleAuth(queries *sqlc.Queries, registrationEnabled bool) (*ConsoleAuth, error) {
-	if queries == nil {
+func NewConsoleAuth(db *persistence.DB, registrationEnabled bool) (*ConsoleAuth, error) {
+	if db == nil || db.Queries == nil || db.Hasher == nil {
 		return nil, ErrConsoleQueriesRequired
 	}
 	return &ConsoleAuth{
-		queries:             queries,
+		queries:             db.Queries,
+		db:                  db,
 		registrationEnabled: registrationEnabled,
-		sessions:            make(map[string]accountSessionState),
 		nowFn:               time.Now,
 	}, nil
 }
 
-// SetPersistenceDB wires a *persistence.DB into ConsoleAuth so it can ensure
-// JIT-derived accounts when authenticating dashboard JIT tokens.
-func (a *ConsoleAuth) SetPersistenceDB(db *persistence.DB) {
+func (a *ConsoleAuth) SetAccountDeletedHook(fn func(string)) {
 	if a == nil {
 		return
 	}
-	a.db = db
-}
-
-func (a *ConsoleAuth) SetProxyRouteRevoker(revoker proxyRouteOwnerRevoker) {
-	if a == nil {
-		return
-	}
-	a.proxyRouteRevoker = revoker
+	a.onAccountDeleted = fn
 }
 
 // SetDashboardJITSigningKey enables dashboard JIT authentication.
@@ -204,9 +165,19 @@ func (a *ConsoleAuth) SetDashboardJITSigningKey(key string) {
 	if a == nil {
 		return
 	}
-	verifier := newDashboardJITTokenVerifier(key)
+	verifier := newJITTokenVerifier(key, dashboardJitTokenPrefix, dashboardJitScope)
 	if verifier != nil {
 		verifier.nowFn = a.nowFn
 	}
 	a.dashboardJITVerifier = verifier
+}
+
+func (a *ConsoleAuth) sessionResponse(account SessionAccount) accountSessionResponse {
+	return accountSessionResponse{
+		Authenticated:       true,
+		Account:             account,
+		RegistrationEnabled: a.registrationEnabled,
+		ConsoleVersion:      consoleVersion(),
+		ConsoleRepoURL:      buildinfo.RepoURL,
+	}
 }

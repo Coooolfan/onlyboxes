@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -172,10 +173,7 @@ func (s *RegistryService) dispatchCommand(
 
 	for attemptIndex := 1; attemptIndex <= maxAttempts; attemptIndex++ {
 		if err := commandCtx.Err(); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				return commandOutcome{}, context.DeadlineExceeded
-			}
-			return commandOutcome{}, context.Canceled
+			return commandOutcome{}, err
 		}
 
 		session, terminalRouteReservationID, err := s.pickSessionForDispatch(
@@ -186,10 +184,7 @@ func (s *RegistryService) dispatchCommand(
 		)
 		if err != nil {
 			if commandErr := commandCtx.Err(); commandErr != nil {
-				if errors.Is(commandErr, context.DeadlineExceeded) {
-					return commandOutcome{}, context.DeadlineExceeded
-				}
-				return commandOutcome{}, context.Canceled
+				return commandOutcome{}, commandErr
 			}
 			if lastCapacityOutcome != nil {
 				slog.Info(
@@ -343,14 +338,8 @@ func (s *RegistryService) dispatchCommandAttempt(
 
 	if err := session.enqueueCommand(commandCtx, dispatch); err != nil {
 		rollbackTerminalRouteReservation()
-		if errors.Is(err, context.DeadlineExceeded) {
-			return dispatchAttemptResult{}, context.DeadlineExceeded
-		}
-		if errors.Is(err, context.Canceled) {
-			return dispatchAttemptResult{}, context.Canceled
-		}
-		if mapped := status.FromContextError(err); mapped.Code() != codes.Unknown {
-			return dispatchAttemptResult{}, mapped.Err()
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return dispatchAttemptResult{}, err
 		}
 		if status.Code(err) != codes.Unknown {
 			return dispatchAttemptResult{}, err
@@ -374,10 +363,7 @@ func (s *RegistryService) dispatchCommandAttempt(
 			// prove that session creation failed.
 			confirmTerminalRouteInMemory()
 		}
-		if errors.Is(commandCtx.Err(), context.DeadlineExceeded) {
-			return dispatchAttemptResult{}, context.DeadlineExceeded
-		}
-		return dispatchAttemptResult{}, context.Canceled
+		return dispatchAttemptResult{}, commandCtx.Err()
 	case outcome, ok := <-resultCh:
 		if !ok {
 			rollbackTerminalRouteReservation()
@@ -434,7 +420,7 @@ func (s *RegistryService) pickSessionForDispatch(
 	options sessionPickOptions,
 ) (*activeSession, uint64, error) {
 	if targetNodeID := strings.TrimSpace(options.targetNodeID); targetNodeID != "" {
-		session, err := s.pickSessionForNodeAndCapabilityWithOptions(targetNodeID, capability, options)
+		session, err := s.pickSessionForNodeAndCapability(targetNodeID, capability, options)
 		if errors.Is(err, ErrNoCapabilityWorker) {
 			if targetErr := s.checkTargetCapabilityAvailability(targetNodeID, capability); targetErr != nil {
 				return nil, 0, targetErr
@@ -449,14 +435,11 @@ func (s *RegistryService) pickSessionForDispatch(
 	}
 	now := s.nowFn()
 	s.maybePruneTerminalSessionRoutes(now)
-	if route, exists := s.terminalSessionRouteSnapshot(normalizedTerminalSessionID, now); exists && route.ReservationID == 0 {
-		boundSession := s.getSession(route.NodeID)
-		if route.RecoveryState != terminalSessionRecoveryReady || boundSession == nil || !boundSession.isReady() {
-			return nil, 0, terminalSessionUnavailableError()
-		}
-	}
 
-	nodeID, reservationID, ok := s.claimTerminalSessionRoute(normalizedTerminalSessionID, now)
+	nodeID, reservationID, ok, err := s.claimTerminalSessionRoute(normalizedTerminalSessionID, now)
+	if err != nil {
+		return nil, 0, status.Errorf(codes.Internal, "lookup terminal session route: %v", err)
+	}
 	if !ok {
 		return s.tryReserveAndPickTerminalSession(capability, ownerID, normalizedTerminalSessionID, now, options)
 	}
@@ -467,7 +450,7 @@ func (s *RegistryService) pickSessionForDispatch(
 		return nil, 0, errTerminalSessionRetryRouteConflict
 	}
 
-	session, err := s.pickSessionForNodeAndCapabilityWithOptions(nodeID, capability, options)
+	session, err := s.pickSessionForNodeAndCapability(nodeID, capability, options)
 	if err == nil {
 		return session, reservationID, nil
 	}
@@ -495,7 +478,11 @@ func (s *RegistryService) tryReserveAndPickTerminalSession(
 			return nil, 0, err
 		}
 
-		resolvedNodeID, reservationID := s.reserveTerminalSessionRoute(normalizedTerminalSessionID, session.nodeID, now)
+		resolvedNodeID, reservationID, err := s.reserveTerminalSessionRoute(normalizedTerminalSessionID, session.nodeID, now)
+		if err != nil {
+			session.releaseCapability(capability)
+			return nil, 0, status.Errorf(codes.Internal, "reserve terminal session route: %v", err)
+		}
 		if resolvedNodeID == session.nodeID {
 			return session, reservationID, nil
 		}
@@ -509,7 +496,7 @@ func (s *RegistryService) tryReserveAndPickTerminalSession(
 			return nil, 0, errTerminalSessionRetryRouteConflict
 		}
 
-		session, err = s.pickSessionForNodeAndCapabilityWithOptions(resolvedNodeID, capability, options)
+		session, err = s.pickSessionForNodeAndCapability(resolvedNodeID, capability, options)
 		if err == nil {
 			return session, reservationID, nil
 		}
@@ -532,11 +519,7 @@ func isNodeExcluded(nodeID string, excludedNodeIDs map[string]struct{}) bool {
 	return excluded
 }
 
-func (s *RegistryService) pickSessionForNodeAndCapability(nodeID, capability string) (*activeSession, error) {
-	return s.pickSessionForNodeAndCapabilityWithOptions(nodeID, capability, sessionPickOptions{})
-}
-
-func (s *RegistryService) pickSessionForNodeAndCapabilityWithOptions(nodeID string, capability string, options sessionPickOptions) (*activeSession, error) {
+func (s *RegistryService) pickSessionForNodeAndCapability(nodeID string, capability string, options sessionPickOptions) (*activeSession, error) {
 	normalizedNodeID := strings.TrimSpace(nodeID)
 	if normalizedNodeID == "" {
 		return nil, ErrNoCapabilityWorker
@@ -646,22 +629,43 @@ func (s *RegistryService) pickSessionForCapability(
 
 func (s *RegistryService) listOnlineNodeIDsForCapability(capability string, ownerID string) []string {
 	now := s.nowFn()
-	offlineTTL := time.Duration(s.offlineTTLSec) * time.Second
 	normalizedCapability := normalizeCapability(capability)
+	if normalizedCapability == "" {
+		return []string{}
+	}
+
+	var allowedNodes map[string]struct{}
 	if normalizedCapability == computerUseCapabilityName || normalizedCapability == readImageCapabilityName {
 		normalizedOwnerID := normalizeTaskOwnerID(ownerID)
-		if normalizedOwnerID == "" {
+		if normalizedOwnerID == "" || s.store == nil {
 			return []string{}
 		}
-		return s.store.ListOnlineNodeIDsByOwnerTypeAndCapability(
-			normalizedOwnerID,
-			registry.WorkerTypeSys,
-			normalizedCapability,
-			now,
-			offlineTTL,
-		)
+		owned := s.store.ListNodeIDsByOwnerAndType(normalizedOwnerID, registry.WorkerTypeSys)
+		if len(owned) == 0 {
+			return []string{}
+		}
+		allowedNodes = make(map[string]struct{}, len(owned))
+		for _, nodeID := range owned {
+			allowedNodes[nodeID] = struct{}{}
+		}
 	}
-	return s.store.ListOnlineNodeIDsByCapability(normalizedCapability, now, offlineTTL)
+
+	online := s.OnlineNodeIDs(now)
+	nodeIDs := make([]string, 0, len(online))
+	for nodeID := range online {
+		if allowedNodes != nil {
+			if _, ok := allowedNodes[nodeID]; !ok {
+				continue
+			}
+		}
+		session := s.getSession(nodeID)
+		if session == nil || !session.hasCapability(normalizedCapability) {
+			continue
+		}
+		nodeIDs = append(nodeIDs, nodeID)
+	}
+	sort.Strings(nodeIDs)
+	return nodeIDs
 }
 
 func normalizeCapability(capability string) string {
@@ -705,25 +709,16 @@ func isCommandErrorCode(err error, code string) bool {
 }
 
 func terminalSessionIDFromPayload(capability string, payload []byte) string {
-	if len(payload) == 0 {
+	if len(payload) == 0 || (capability != taskCapabilityTerminalLeaseRenew && capability != taskCapabilityTerminalResource) {
 		return ""
 	}
-	switch capability {
-	case taskCapabilityTerminalLeaseRenew:
-		var decoded terminalLeaseRenewPayload
-		if err := json.Unmarshal(payload, &decoded); err != nil {
-			return ""
-		}
-		return strings.TrimSpace(decoded.SessionID)
-	case taskCapabilityTerminalResource:
-		var decoded terminalResourceScopedPayload
-		if err := json.Unmarshal(payload, &decoded); err != nil {
-			return ""
-		}
-		return strings.TrimSpace(decoded.SessionID)
-	default:
+	var decoded struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(payload, &decoded); err != nil {
 		return ""
 	}
+	return strings.TrimSpace(decoded.SessionID)
 }
 
 func parseEchoPayload(payload []byte) (string, bool) {
@@ -744,40 +739,37 @@ func parseEchoPayload(payload []byte) (string, bool) {
 
 // CapabilityInflightEntry holds the inflight snapshot for a single capability.
 type CapabilityInflightEntry struct {
-	Name        string
-	Inflight    int
-	MaxInflight int
+	Name        string `json:"name"`
+	Inflight    int    `json:"inflight"`
+	MaxInflight int    `json:"max_inflight"`
 }
 
 // TerminalSessionCapacityInflightEntry describes whether a worker declared a
 // terminal session limit and, when known, its configured maximum.
 type TerminalSessionCapacityInflightEntry struct {
-	Known             bool
-	MaxActiveSessions int
+	Known             bool `json:"known"`
+	MaxActiveSessions int  `json:"max_active_sessions"`
 }
 
 // WorkerInflightSnapshot holds the inflight snapshot for a single worker.
 type WorkerInflightSnapshot struct {
-	NodeID                  string
-	ActiveSessionCount      int
-	TerminalSessionCapacity TerminalSessionCapacityInflightEntry
-	Capabilities            []CapabilityInflightEntry
+	NodeID                  string                               `json:"node_id"`
+	ActiveSessionCount      int                                  `json:"active_session_count"`
+	TerminalSessionCapacity TerminalSessionCapacityInflightEntry `json:"terminal_session_capacity"`
+	Capabilities            []CapabilityInflightEntry            `json:"capabilities"`
 }
 
 // InflightStats returns inflight data for all active sessions.
 func (s *RegistryService) InflightStats() []WorkerInflightSnapshot {
-	sessions := func() map[string]*activeSession {
-		s.sessionsMu.RLock()
-		defer s.sessionsMu.RUnlock()
-		sessions := make(map[string]*activeSession, len(s.sessions))
-		for k, v := range s.sessions {
-			sessions[k] = v
-		}
-		return sessions
-	}()
+	s.sessionsMu.RLock()
+	sessions := maps.Clone(s.sessions)
+	s.sessionsMu.RUnlock()
 
 	out := make([]WorkerInflightSnapshot, 0, len(sessions))
 	for _, session := range sessions {
+		if session == nil || !session.isActivated() {
+			continue
+		}
 		caps := session.allCapabilitiesSnapshot()
 		entries := make([]CapabilityInflightEntry, len(caps))
 		for i, c := range caps {
@@ -802,13 +794,10 @@ func (s *RegistryService) InflightStats() []WorkerInflightSnapshot {
 }
 
 func buildEchoPayload(message string) []byte {
-	encoded, err := json.Marshal(struct {
+	encoded, _ := json.Marshal(struct {
 		Message string `json:"message"`
 	}{
 		Message: message,
 	})
-	if err != nil {
-		return []byte(`{"message":"` + message + `"}`)
-	}
 	return encoded
 }

@@ -50,23 +50,13 @@ async fn wait_for_shutdown_signal(shutdown: CancellationToken) {
     {
         use tokio::signal::unix::{signal, SignalKind};
 
-        let mut sigint = signal(SignalKind::interrupt()).ok();
         let mut sigterm = signal(SignalKind::terminate()).ok();
-
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = async {
-                if let Some(ref mut stream) = sigint {
-                    stream.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-            _ = async {
-                if let Some(ref mut stream) = sigterm {
-                    stream.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
+                match sigterm.as_mut() {
+                    Some(stream) => { stream.recv().await; }
+                    None => std::future::pending::<()>().await,
                 }
             } => {}
         }

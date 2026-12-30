@@ -6,10 +6,21 @@ import AppButton from '@/components/ui/AppButton.vue'
 import AppIcon from '@/components/ui/AppIcon.vue'
 import AppModal from '@/components/ui/AppModal.vue'
 import DefinitionRow from '@/components/ui/DefinitionRow.vue'
-import { setPrefill } from '@/composables/useWorkerStartupPrefill'
-import { maskSecret } from '@/utils/secret'
+import { setPrefill } from '@/composables/useWorkerStartupTool'
 import type { WorkerStartupKind } from '@/types/worker-startup-tool'
 import type { WorkerStartupCommandResponse, WorkerType } from '@/types/workers'
+
+const MASKED_MIDDLE = '*'.repeat(12)
+
+function maskSecret(secret: string): string {
+  const trimmed = secret.trim()
+  if (!trimmed) {
+    return 'Unavailable'
+  }
+  return trimmed.length <= 8
+    ? MASKED_MIDDLE
+    : `${trimmed.slice(0, 4)}${MASKED_MIDDLE}${trimmed.slice(-4)}`
+}
 
 const workerTypeToStartupKind: Record<WorkerType, WorkerStartupKind> = {
   normal: 'worker-docker',
@@ -90,9 +101,11 @@ watch(
       </DefinitionRow>
     </div>
 
-    <div class="ui-inset-surface rounded-xl border p-5">
+    <div class="rounded-xl border border-stroke bg-surface-soft p-5">
       <div class="flex items-start gap-4">
-        <div class="ui-strong-surface mt-0.5 shrink-0 rounded-lg border p-2.5 text-secondary">
+        <div
+          class="mt-0.5 shrink-0 rounded-lg border border-stroke bg-surface-strong p-2.5 text-secondary"
+        >
           <AppIcon name="terminal" :size="20" />
         </div>
         <div class="flex-1">

@@ -8,7 +8,6 @@ import ConsoleSidebar from '@/components/layout/ConsoleSidebar.vue'
 import UserMenu from '@/components/layout/UserMenu.vue'
 import { consoleNavItems, isNavItemActive } from '@/config/navigation'
 import { useAuthStore } from '@/stores/auth'
-import { clearFeatureStores } from '@/stores/session'
 
 const authStore = useAuthStore()
 const route = useRoute()
@@ -24,13 +23,12 @@ const currentSectionLabel = computed(() => {
 
 async function handleLogout(): Promise<void> {
   await authStore.logout()
-  clearFeatureStores()
   await router.replace('/login')
 }
 </script>
 
 <template>
-  <div class="flex h-screen bg-bg font-sans text-primary">
+  <div class="flex h-screen">
     <ConsoleSidebar />
 
     <div class="flex min-w-0 flex-1 flex-col overflow-hidden">

@@ -1,4 +1,4 @@
-import { PersistentStorageDiagram } from '../../features/docs/PersistentStorageDiagram'
+import { PersistentStorageDiagram } from '../../features/site/Diagrams'
 
 export const meta = {
   title: '持久化存储',
@@ -110,7 +110,7 @@ curl -sS "$CONSOLE_URL/api/v1/commands/terminal" \
 ## 管理员手动恢复卷
 
 - **原 Worker 仅临时离线**：让该 Worker 使用原 ID 和原运行目录重连，再结束占用会话或等待租约到期即可自动同步并释放，无需手动恢复。
-- **原 Worker 已退役**：按以下步骤确认停写并清理 S3 残留标记。对于 `ready` 卷，如果 `persistent_volume_mount_attempts` 中没有该卷的未确认记录，清理完 S3 标记并移除原 Worker 后即可直接由其他 Worker 重新挂载，**无需修改 Console 数据库**；只有存在未确认的挂载记录，或卷卡在 `creating` / `deleting`（返回 `volume_manual_recovery_required`）时，才需要停止 Console 并执行下方的恢复 SQL。
+- **原 Worker 已退役**：按以下步骤确认停写并清理 S3 残留标记。对于 `ready` 卷，如果 `persistent_volume_mount_attempts` 中没有该卷的未确认记录，清理完 S3 标记并移除原 Worker 后即可直接由其他 Worker 重新挂载，**无需修改 Console 数据库**；只有存在未确认的挂载记录，或卷处于 `recovery_required`（返回 `volume_manual_recovery_required`）时，才需要停止 Console 并执行下方的恢复 SQL。
 
 ### 前置检查与清理
 
@@ -148,21 +148,24 @@ COMMIT;
 
 重启 Console 并连接使用原 S3 后端的 Worker。用受影响账号和同一 `volume_id` 发起新会话（省略旧 `session_id`），验证可在 `/workspace` 读回文件；若原意是删除卷，则调用删除 API 并确认详情最终返回 `404`。
 
-### 恢复 `creating` 或 `deleting` 卷
+### 恢复 `recovery_required` 卷
 
-完成前置检查与备份后，确认 Console 当前指向原 S3 后端，按卷状态处理对象数据：
+完成前置检查与备份后，确认 Console 当前指向原 S3 后端，并按需要恢复的操作处理对象数据：
 
-- **`deleting`**：保留前缀下剩余对象，交给 Worker 继续清理。
-- **`creating`**：前缀下无数据时 Worker 会重新初始化；已有数据时先确认 ext4 初始化是否完整，不完整则保留备份并在确认可舍弃后清空该卷前缀再重试。
+- **继续删除（`'deleting'`）**：保留前缀下剩余对象，交给 Worker 继续清理。
+- **继续创建（`'creating'`）**：前缀下无数据时 Worker 会重新初始化；已有数据时先确认 ext4 初始化是否完整，不完整则保留备份并在确认可舍弃后清空该卷前缀再重试。
 
-保持 Console 停止，替换账号 ID、卷名和原 Worker 节点 ID 后执行以下 SQL，确认返回 `1` 后重启 Console。后台任务会自动调度 Worker 继续处理（创建完成后变为 `ready`，删除完成后返回 `404`）：
+保持 Console 停止，按实际要恢复的操作将目标状态设为 `'creating'` 或 `'deleting'`，替换账号 ID、卷名和原 Worker 节点 ID 后执行以下 SQL，确认返回 `1` 后重启 Console。后台任务会自动调度 Worker 继续处理（创建完成后变为 `ready`，删除完成后返回 `404`）：
 
 ```sql
 BEGIN IMMEDIATE;
 UPDATE persistent_volumes
-SET operation_node = '', operation_until_unix_ms = 0, last_error = ''
+SET status = 'creating', -- 或 'deleting'
+    operation_node = '',
+    operation_until_unix_ms = 0,
+    last_error = ''
 WHERE owner_id = 'acc_example' AND volume_id = 'project'
-  AND status IN ('creating', 'deleting')
+  AND status = 'recovery_required'
   AND operation_node = 'old-worker-id'
   AND last_error = 'volume_manual_recovery_required'
   AND operation_until_unix_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000

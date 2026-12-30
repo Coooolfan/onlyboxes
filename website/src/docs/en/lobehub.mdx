@@ -57,7 +57,7 @@ curl -fsSL https://onlybox.es/install.sh | bash
 The installer picks the first available start mode based on the host environment:
 
 - If Docker and Docker Compose v2 are available, the Console starts via `docker compose` in `$PWD/onlyboxes` by default. Subsequent configuration goes into `onlyboxes/docker-compose.yml`.
-- Otherwise, if systemd is present and `/etc/systemd/system` is writable, the Console runs as the `onlyboxes-console.service` systemd unit. Environment variables live on `Environment=` lines inside the unit file.
+- Otherwise, if systemd is present and `/etc/systemd/system` is writable, the Console runs as the `onlyboxes-console.service` systemd unit, loading environment variables from `onlyboxes/onlyboxes-console.env` via `EnvironmentFile=`.
 - If neither is available, the installer runs the Console and worker as foreground processes. They exit when the terminal closes.
 
 > macOS has no systemd, and the worker does not support Docker-in-Docker by default, so the installer can only run in the foreground on macOS and cannot be managed as a long-lived service. Using the installer to launch a worker on macOS is therefore not recommended — deploy workers manually following [worker-docker](/en/docs/worker-docker) or [worker-boxlite](/en/docs/worker-boxlite) and pick your own supervision mechanism (launchd, tmux, etc.). The same applies to the Console.
@@ -89,20 +89,16 @@ docker compose up -d console
 
 ### Option B: systemd deployment
 
-The installer writes environment variables as `Environment=` lines in `/etc/systemd/system/onlyboxes-console.service`. Add one more line for `CONSOLE_JIT_SIGNING_KEY`:
+The installer writes Console environment variables to `onlyboxes/onlyboxes-console.env` (`0600`) and loads them via `EnvironmentFile=` in `/etc/systemd/system/onlyboxes-console.service`. Append `CONSOLE_JIT_SIGNING_KEY` to `onlyboxes/onlyboxes-console.env`:
 
 ```ini
-[Service]
-Environment=CONSOLE_HASH_KEY=<keep-existing-value>
-Environment=CONSOLE_JIT_SIGNING_KEY=<generate-a-long-random-secret>
+CONSOLE_HASH_KEY="<keep-existing-value>"
+CONSOLE_JIT_SIGNING_KEY="<generate-a-long-random-secret>"
 ```
 
-Alternatively, switch the unit to load a separate env file via `EnvironmentFile=` so future upgrades do not overwrite your edits.
-
-Reload systemd and restart the Console:
+Restart the Console to apply the change:
 
 ```bash
-sudo systemctl daemon-reload
 sudo systemctl restart onlyboxes-console
 sudo systemctl status onlyboxes-console
 ```

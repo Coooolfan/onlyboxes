@@ -9,14 +9,12 @@ const props = withDefaults(
   defineProps<{
     status: CopyStatus
     label?: string
-    variant?: 'primary' | 'secondary' | 'ghost'
-    size?: 'sm' | 'md'
+    variant?: 'primary' | 'secondary'
     disabled?: boolean
   }>(),
   {
     label: 'Copy',
     variant: 'secondary',
-    size: 'sm',
     disabled: false,
   },
 )
@@ -30,7 +28,7 @@ const icon = computed<IconName>(() => (props.status === 'copied' ? 'check' : 'co
 <template>
   <AppButton
     :variant="variant"
-    :size="size"
+    size="sm"
     :icon="icon"
     :loading="status === 'copying'"
     :disabled="disabled"

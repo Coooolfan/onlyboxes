@@ -1,20 +1,8 @@
 import { nextTick } from 'vue'
 import type { Router } from 'vue-router'
 
-/**
- * The View Transitions API is still missing from some engines, and the typings
- * ship separately from `lib.dom`, so narrow it locally instead of widening the
- * global `Document` type.
- */
-type ViewTransitionDocument = Document & {
-  startViewTransition?: (callback: () => Promise<void> | void) => { finished: Promise<void> }
-}
-
 function supportsViewTransitions(): boolean {
-  if (typeof document === 'undefined') {
-    return false
-  }
-  if (typeof (document as ViewTransitionDocument).startViewTransition !== 'function') {
+  if (typeof document === 'undefined' || typeof document.startViewTransition !== 'function') {
     return false
   }
   // Honour the OS-level motion preference: a cross-fade plus a sliding highlight
@@ -66,7 +54,7 @@ export function useViewTransitions(router: Router): void {
     document.documentElement.classList.add('vt-running')
 
     return new Promise<void>((releaseNavigation) => {
-      const transition = (document as ViewTransitionDocument).startViewTransition!(() => {
+      const transition = document.startViewTransition(() => {
         releaseNavigation()
         return new Promise<void>((done) => {
           finishTransition = done

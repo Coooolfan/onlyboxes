@@ -10,12 +10,12 @@ import (
 	"time"
 
 	"github.com/onlyboxes/onlyboxes/console/internal/grpcserver"
-	"github.com/onlyboxes/onlyboxes/console/internal/registry"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
 func TestListSessionsRequiresDashboardAuth(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	unauth := httptest.NewRequest(http.MethodGet, "/api/v1/sessions", nil)
@@ -43,9 +43,8 @@ func TestListSessionsRequiresDashboardAuth(t *testing.T) {
 
 func TestListSessionsEmpty(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15, time.Minute)
-	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc, "")
-	handler.SetRegistryService(svc)
+	svc := grpcserver.NewRegistryService(store, 5, 15)
+	handler := NewWorkerHandler(store, 15*time.Second, svc)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
 
@@ -57,7 +56,7 @@ func TestListSessionsEmpty(t *testing.T) {
 		t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	var body listSessionsResponse
+	var body pagedResponse[sessionItem]
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
@@ -68,10 +67,15 @@ func TestListSessionsEmpty(t *testing.T) {
 
 func TestAdminSessionHTTPListsAllAndRequiresAccountIDForItem(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
+	registrytest.SeedAccount(t, store, "acc-other")
+	registrytest.SeedWorker(t, store, "node-owned")
+	registrytest.SeedWorker(t, store, "node-other")
 	now := time.Unix(1_701_000_000, 0).UTC()
 	ctx := context.Background()
-	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:" + testDashboardAccountID + ":sess-owned",
+	if _, err := store.Persistence().Queries.UpsertTerminalSessionRoute(ctx, sqlc.UpsertTerminalSessionRouteParams{
+		OwnerID:            testDashboardAccountID,
+		SessionID:          "sess-owned",
 		NodeID:             "node-owned",
 		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
 		LastUsedUnixMs:     now.UnixMilli(),
@@ -80,8 +84,9 @@ func TestAdminSessionHTTPListsAllAndRequiresAccountIDForItem(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("persist owned route: %v", err)
 	}
-	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:acc-other:sess-other",
+	if _, err := store.Persistence().Queries.UpsertTerminalSessionRoute(ctx, sqlc.UpsertTerminalSessionRouteParams{
+		OwnerID:            "acc-other",
+		SessionID:          "sess-other",
 		NodeID:             "node-other",
 		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
 		LastUsedUnixMs:     now.UnixMilli(),
@@ -91,12 +96,8 @@ func TestAdminSessionHTTPListsAllAndRequiresAccountIDForItem(t *testing.T) {
 		t.Fatalf("persist other route: %v", err)
 	}
 
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15, time.Minute)
-	if err := svc.RestoreTerminalSessionRoutes(ctx, now); err != nil {
-		t.Fatalf("restore routes: %v", err)
-	}
-	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc, "")
-	handler.SetRegistryService(svc)
+	svc := grpcserver.NewRegistryService(store, 5, 15)
+	handler := NewWorkerHandler(store, 15*time.Second, svc)
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
@@ -108,7 +109,7 @@ func TestAdminSessionHTTPListsAllAndRequiresAccountIDForItem(t *testing.T) {
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("list expected 200, got %d body=%s", listRec.Code, listRec.Body.String())
 	}
-	var listBody listSessionsResponse
+	var listBody pagedResponse[sessionItem]
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listBody); err != nil {
 		t.Fatalf("decode list: %v", err)
 	}
@@ -123,7 +124,7 @@ func TestAdminSessionHTTPListsAllAndRequiresAccountIDForItem(t *testing.T) {
 	filtered.AddCookie(cookie)
 	filteredRec := httptest.NewRecorder()
 	router.ServeHTTP(filteredRec, filtered)
-	var filteredBody listSessionsResponse
+	var filteredBody pagedResponse[sessionItem]
 	if err := json.Unmarshal(filteredRec.Body.Bytes(), &filteredBody); err != nil {
 		t.Fatalf("decode filtered list: %v", err)
 	}
@@ -166,10 +167,15 @@ func TestAdminSessionHTTPListsAllAndRequiresAccountIDForItem(t *testing.T) {
 
 func TestMemberSessionHTTPIsAccountScoped(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "acc-member-1")
+	registrytest.SeedAccount(t, store, "acc-other")
+	registrytest.SeedWorker(t, store, "node-owned")
+	registrytest.SeedWorker(t, store, "node-other")
 	now := time.Unix(1_701_000_000, 0).UTC()
 	ctx := context.Background()
-	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:acc-member-1:sess-owned",
+	if _, err := store.Persistence().Queries.UpsertTerminalSessionRoute(ctx, sqlc.UpsertTerminalSessionRouteParams{
+		OwnerID:            "acc-member-1",
+		SessionID:          "sess-owned",
 		NodeID:             "node-owned",
 		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
 		LastUsedUnixMs:     now.UnixMilli(),
@@ -178,8 +184,9 @@ func TestMemberSessionHTTPIsAccountScoped(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("persist owned route: %v", err)
 	}
-	if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-		ScopedSessionID:    "obx:acc-other:sess-other",
+	if _, err := store.Persistence().Queries.UpsertTerminalSessionRoute(ctx, sqlc.UpsertTerminalSessionRouteParams{
+		OwnerID:            "acc-other",
+		SessionID:          "sess-other",
 		NodeID:             "node-other",
 		LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
 		LastUsedUnixMs:     now.UnixMilli(),
@@ -189,14 +196,10 @@ func TestMemberSessionHTTPIsAccountScoped(t *testing.T) {
 		t.Fatalf("persist other route: %v", err)
 	}
 
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15, time.Minute)
-	if err := svc.RestoreTerminalSessionRoutes(ctx, now); err != nil {
-		t.Fatalf("restore routes: %v", err)
-	}
+	svc := grpcserver.NewRegistryService(store, 5, 15)
 	consoleAuth := newTestConsoleAuth(t)
 	seedTestAccount(t, consoleAuth.queries, "acc-member-1", "member-test", "member-password", false)
-	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc, "")
-	handler.SetRegistryService(svc)
+	handler := NewWorkerHandler(store, 15*time.Second, svc)
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, consoleAuth, newTestMCPAuth(t), nil)
 	cookie := loginSessionCookieFor(t, router, "member-test", "member-password")
@@ -208,7 +211,7 @@ func TestMemberSessionHTTPIsAccountScoped(t *testing.T) {
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("list expected 200, got %d body=%s", listRec.Code, listRec.Body.String())
 	}
-	var listBody listSessionsResponse
+	var listBody pagedResponse[sessionItem]
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listBody); err != nil {
 		t.Fatalf("decode list: %v", err)
 	}
@@ -259,11 +262,14 @@ func TestMemberSessionHTTPIsAccountScoped(t *testing.T) {
 
 func TestListSessionsPagination(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
+	registrytest.SeedWorker(t, store, "node-a")
 	now := time.Unix(1_701_010_000, 0).UTC()
 	ctx := context.Background()
 	for i, sessionID := range []string{"sess-a", "sess-b", "sess-c"} {
-		if err := store.UpsertConfirmedTerminalSessionRoute(ctx, registry.TerminalSessionRoute{
-			ScopedSessionID:    "obx:" + testDashboardAccountID + ":" + sessionID,
+		if _, err := store.Persistence().Queries.UpsertTerminalSessionRoute(ctx, sqlc.UpsertTerminalSessionRouteParams{
+			OwnerID:            testDashboardAccountID,
+			SessionID:          sessionID,
 			NodeID:             "node-a",
 			LeaseExpiresUnixMs: now.Add(time.Hour).UnixMilli(),
 			LastUsedUnixMs:     now.UnixMilli(),
@@ -273,12 +279,8 @@ func TestListSessionsPagination(t *testing.T) {
 			t.Fatalf("persist %s: %v", sessionID, err)
 		}
 	}
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15, time.Minute)
-	if err := svc.RestoreTerminalSessionRoutes(ctx, now); err != nil {
-		t.Fatalf("restore routes: %v", err)
-	}
-	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc, "")
-	handler.SetRegistryService(svc)
+	svc := grpcserver.NewRegistryService(store, 5, 15)
+	handler := NewWorkerHandler(store, 15*time.Second, svc)
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
@@ -290,7 +292,7 @@ func TestListSessionsPagination(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
 	}
-	var body listSessionsResponse
+	var body pagedResponse[sessionItem]
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode list: %v", err)
 	}
@@ -304,9 +306,8 @@ func TestListSessionsPagination(t *testing.T) {
 
 func TestSessionHTTPRejectsInvalidPage(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := grpcserver.NewRegistryService(store, nil, 5, 15, time.Minute)
-	handler := NewWorkerHandler(store, 15*time.Second, svc, svc, svc, "")
-	handler.SetRegistryService(svc)
+	svc := grpcserver.NewRegistryService(store, 5, 15)
+	handler := NewWorkerHandler(store, 15*time.Second, svc)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
 

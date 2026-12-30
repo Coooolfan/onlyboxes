@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import { Github, Languages, List, Moon, Sun, X } from 'lucide-react'
 import {
+  type DocEntry,
   type DocsLocale,
   docsLocaleLabels,
   getAlternateDocHref,
-  getDocEntry,
   getDocHref,
+  getOtherDocsLocale,
   listLocaleSections,
 } from './registry'
 import { mdxComponents } from './mdx-components'
@@ -71,15 +72,7 @@ function useTableOfContents(key: string) {
   return items
 }
 
-function areSameIds(left: string[], right: string[]) {
-  if (left.length !== right.length) {
-    return false
-  }
-
-  return left.every((value, index) => value === right[index])
-}
-
-function useVisibleTocItems(items: TocItem[], key: string) {
+function useVisibleTocItems(items: TocItem[]) {
   const [activeIds, setActiveIds] = useState<string[]>([])
 
   useEffect(() => {
@@ -120,7 +113,11 @@ function useVisibleTocItems(items: TocItem[], key: string) {
         return sectionBottom > viewportTop && sectionTop < viewportBottom ? [heading.id] : []
       })
 
-      setActiveIds((current) => (areSameIds(current, nextActiveIds) ? current : nextActiveIds))
+      setActiveIds((current) =>
+        current.length === nextActiveIds.length && current.every((value, index) => value === nextActiveIds[index])
+          ? current
+          : nextActiveIds,
+      )
     }
 
     const scheduleUpdate = () => {
@@ -137,7 +134,7 @@ function useVisibleTocItems(items: TocItem[], key: string) {
       window.removeEventListener('scroll', scheduleUpdate)
       window.removeEventListener('resize', scheduleUpdate)
     }
-  }, [items, key])
+  }, [items])
 
   return activeIds
 }
@@ -315,15 +312,13 @@ function DocsTableOfContents({
   )
 }
 
-export function DocsPage({ locale }: { locale: DocsLocale }) {
-  const params = useParams()
-  const currentSlug = (params['*'] ?? '').replace(/^\/+|\/+$/g, '')
-  const entry = getDocEntry(locale, currentSlug)
+export function DocsPage({ entry }: { entry: DocEntry }) {
+  const { locale, meta: { slug: currentSlug, title }, Component: CurrentDoc } = entry
   const copy = docsCopy[locale]
   const [isMenuOpen, setIsMenuOpen] = useState(false)
-  const tocItems = useTableOfContents(`${locale}:${currentSlug}:${entry?.meta.title ?? '404'}`)
-  const activeTocItems = useVisibleTocItems(tocItems, `${locale}:${currentSlug}:${entry?.meta.title ?? '404'}`)
-  const targetLocale = locale === 'en' ? 'zh-CN' : 'en'
+  const tocItems = useTableOfContents(`${locale}:${currentSlug}:${title}`)
+  const activeTocItems = useVisibleTocItems(tocItems)
+  const targetLocale = getOtherDocsLocale(locale)
 
   const { isDark, setIsDark, setLocale: setSiteLocale } = useSiteContext()
 
@@ -336,7 +331,6 @@ export function DocsPage({ locale }: { locale: DocsLocale }) {
   }, [locale, currentSlug])
 
   useEffect(() => {
-    if (!entry) return
     const { hash } = window.location
     if (!hash) return
     const frame = requestAnimationFrame(() => {
@@ -346,12 +340,7 @@ export function DocsPage({ locale }: { locale: DocsLocale }) {
     return () => cancelAnimationFrame(frame)
   }, [entry])
 
-  if (!entry) {
-    return null
-  }
-
-  const alternateHref = getAlternateDocHref(locale, entry.meta.slug)
-  const CurrentDoc = entry.Component
+  const alternateHref = getAlternateDocHref(locale, currentSlug)
 
   const headerBtnClass = `items-center gap-2 rounded px-3 py-2 text-sm font-medium transition-colors duration-300 ${
     isDark
@@ -387,11 +376,7 @@ export function DocsPage({ locale }: { locale: DocsLocale }) {
                 isDark ? 'bg-neutral-800' : 'bg-neutral-200'
               }`}
             />
-            <span
-              className={`hidden text-sm transition-colors duration-300 md:block ${
-                isDark ? 'text-neutral-500' : 'text-neutral-500'
-              }`}
-            >
+            <span className="hidden text-sm text-neutral-500 transition-colors duration-300 md:block">
               {copy.docs}
             </span>
           </div>
@@ -439,7 +424,7 @@ export function DocsPage({ locale }: { locale: DocsLocale }) {
 
       <div className="mx-auto flex max-w-7xl gap-8 px-4 py-8 sm:px-6 lg:px-8">
         <aside className="docs-scrollbar sticky top-24 hidden h-[calc(100vh-7rem)] w-56 shrink-0 overflow-y-auto pr-4 lg:block">
-          <DocsNavigation locale={locale} currentSlug={entry?.meta.slug ?? currentSlug} isDark={isDark} />
+          <DocsNavigation locale={locale} currentSlug={entry.meta.slug} isDark={isDark} />
         </aside>
 
         <main
@@ -494,7 +479,7 @@ export function DocsPage({ locale }: { locale: DocsLocale }) {
             </div>
             <DocsNavigation
               locale={locale}
-              currentSlug={entry?.meta.slug ?? currentSlug}
+              currentSlug={entry.meta.slug}
               isDark={isDark}
               onNavigate={() => setIsMenuOpen(false)}
             />

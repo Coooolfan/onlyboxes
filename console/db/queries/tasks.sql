@@ -59,13 +59,6 @@ FROM tasks
 WHERE owner_id = ? AND request_id = ?
 LIMIT 1;
 
--- name: MarkTaskDispatched :execrows
-UPDATE tasks
-SET status = 'dispatched',
-    updated_at_unix_ms = ?
-WHERE task_id = ?
-  AND status IN ('queued', 'dispatched', 'running');
-
 -- name: MarkTaskRunning :execrows
 UPDATE tasks
 SET status = 'running',

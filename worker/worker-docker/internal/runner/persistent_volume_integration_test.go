@@ -12,6 +12,8 @@ import (
 
 	"github.com/onlyboxes/onlyboxes/api/volumeproto"
 	"github.com/onlyboxes/onlyboxes/pkg/volume"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
+	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/config"
 )
 
 // Run against an exclusively allocated, already provisioned test volume.
@@ -25,14 +27,14 @@ func TestPersistentVolumeHandoff(t *testing.T) {
 
 	setVolumeConfig(volume.Config{Dir: os.Getenv("ONLYBOXES_TEST_VOLUME_CONFIG_DIR")})
 	defer clearVolumeConfig()
-	cfg := terminalSessionManagerConfig{LeaseMinSec: 1, LeaseDefaultSec: 15, LeaseMaxSec: 120, DockerImage: defaultTerminalExecDockerImage}
+	cfg := terminalSessionManagerConfig{LeaseMinSec: 1, LeaseDefaultSec: 15, LeaseMaxSec: 120, DockerImage: config.DefaultTerminalExecDockerImage}
 	first := newTerminalSessionManager(cfg)
 	defer first.Close()
 	second := newTerminalSessionManager(cfg)
 	defer second.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	req := terminalExecRequest{SessionID: "handoff-first-" + id, Mount: volumeproto.Mount{VolumeKey: key}, CreateIfMissing: true, Command: "cd /workspace && printf persisted > .handoff && chmod 640 .handoff && ln -sf .handoff .handoff-link"}
+	req := workerbase.TerminalExecPayload{SessionID: "handoff-first-" + id, Mount: volumeproto.Mount{VolumeKey: key}, CreateIfMissing: true, Command: "cd /workspace && printf persisted > .handoff && chmod 640 .handoff && ln -sf .handoff .handoff-link"}
 	result, err := first.Execute(ctx, req)
 	if err != nil || !result.Created || result.ExitCode != 0 {
 		t.Fatalf("create: %+v %v", result, err)
@@ -70,13 +72,13 @@ func TestVolumeCleanupRetriesAfterSyncFailure(t *testing.T) {
 	ready := make(chan struct{})
 	close(ready)
 	session := &terminalSession{
-		sessionID: "writer", containerName: "sandbox", volumeKey: key, volumeLease: "helper",
-		ready: ready, capacityReserved: true,
+		SessionState: workerbase.SessionState{Ready: ready},
+		sessionID:    "writer", containerName: "sandbox", volumeKey: key, volumeLease: "helper",
 	}
-	manager.mu.Lock()
-	manager.activeSessionReservations = 1
-	manager.retireSessionLocked(session)
-	manager.mu.Unlock()
+	manager.pool.Lock()
+	manager.pool.ReserveCapacityLocked(session)
+	manager.pool.RetireLocked(session.sessionID, session)
+	manager.pool.Unlock()
 
 	failSync := true
 	var stopped bool
@@ -94,9 +96,9 @@ func TestVolumeCleanupRetriesAfterSyncFailure(t *testing.T) {
 	if stopped || manager.ActiveSessionCount() != 1 {
 		t.Fatal("failed sync released the helper or its capacity reservation")
 	}
-	var termErr *terminalExecError
-	if _, _, err := manager.claimSession("writer", time.Now().Add(time.Minute), true, key); !errors.As(err, &termErr) || termErr.Code() != terminalExecCodeSessionBusy {
-		t.Fatalf("session ID reuse error = %v, want %s", err, terminalExecCodeSessionBusy)
+	var termErr *workerbase.CodedError
+	if _, _, err := manager.claimSession("writer", time.Now().Add(time.Minute), true, key); !errors.As(err, &termErr) || termErr.Code() != workerbase.CodeSessionBusy {
+		t.Fatalf("session ID reuse error = %v, want %s", err, workerbase.CodeSessionBusy)
 	}
 	failSync = false
 	manager.releaseUnusedVolumes()
@@ -114,9 +116,11 @@ func TestMain(m *testing.M) {
 
 func TestVolumeSweepRequiresConfirmedContainerRemoval(t *testing.T) {
 	// A new session owns its container name before Docker creates the container.
-	manager := &terminalSessionManager{sessions: map[string]*terminalSession{
-		"starting": {containerName: "starting"},
-	}}
+	manager := newTerminalSessionManager(terminalSessionManagerConfig{PreserveOnClose: true})
+	defer manager.Close()
+	manager.pool.Lock()
+	manager.pool.PutLocked("starting", &terminalSession{containerName: "starting"})
+	manager.pool.Unlock()
 	leases := []volume.Lease{
 		{ID: "a", Session: "starting"}, {ID: "b", Session: "running"},
 		{ID: "c", Session: "unknown"}, {ID: "d", Session: "gone"},

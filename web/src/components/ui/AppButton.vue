@@ -2,7 +2,6 @@
 import { computed, useSlots } from 'vue'
 
 import AppIcon from '@/components/ui/AppIcon.vue'
-import AppSpinner from '@/components/ui/AppSpinner.vue'
 import type { IconName } from '@/components/ui/icons'
 
 type ButtonVariant = 'primary' | 'secondary' | 'danger' | 'ghost'
@@ -33,9 +32,12 @@ const props = withDefaults(
 const slots = useSlots()
 
 const variantClass: Record<ButtonVariant, string> = {
-  primary: 'ui-btn-primary border',
-  secondary: 'ui-btn-secondary border',
-  danger: 'ui-btn-danger border',
+  primary:
+    'border border-accent bg-accent text-accent-contrast hover:not-disabled:border-accent-hover hover:not-disabled:bg-accent-hover',
+  secondary:
+    'border border-stroke bg-surface text-primary hover:not-disabled:border-stroke-hover hover:not-disabled:bg-surface-soft',
+  danger:
+    'border border-offline-border bg-offline-surface text-offline hover:not-disabled:border-offline hover:not-disabled:bg-offline-surface-hover',
   ghost: 'border border-transparent text-secondary hover:text-primary hover:bg-surface-soft',
 }
 
@@ -71,7 +73,12 @@ const hasLabel = computed(() => !props.iconOnly && Boolean(slots.default))
       loading ? 'cursor-progress' : '',
     ]"
   >
-    <AppSpinner v-if="loading" :size="size === 'sm' ? 13 : 15" />
+    <span
+      v-if="loading"
+      class="inline-block shrink-0 animate-[spin_700ms_linear_infinite] rounded-full border-2 border-current border-r-transparent align-[-2px]"
+      :style="{ width: `${size === 'sm' ? 13 : 15}px`, height: `${size === 'sm' ? 13 : 15}px` }"
+      role="status"
+    />
     <AppIcon v-else-if="showLeadingIcon" :name="icon!" :size="size === 'sm' ? 14 : 16" />
     <span v-if="hasLabel" class="whitespace-nowrap"><slot /></span>
   </button>

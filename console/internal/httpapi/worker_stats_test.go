@@ -30,16 +30,16 @@ func TestWorkerStatsAggregatesAllWorkers(t *testing.T) {
 	now := time.Unix(1_700_000_500, 0)
 
 	for i := 0; i < 120; i++ {
-		store.Upsert(&registryv1.ConnectHello{NodeId: fmt.Sprintf("online-%d", i)}, fmt.Sprintf("session-online-%d", i), now.Add(-5*time.Second))
+		_ = registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: fmt.Sprintf("online-%d", i)}, now.Add(-5*time.Second))
 	}
 	for i := 0; i < 20; i++ {
-		store.Upsert(&registryv1.ConnectHello{NodeId: fmt.Sprintf("offline-not-stale-%d", i)}, fmt.Sprintf("session-offline-a-%d", i), now.Add(-20*time.Second))
+		_ = registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: fmt.Sprintf("offline-not-stale-%d", i)}, now.Add(-20*time.Second))
 	}
 	for i := 0; i < 10; i++ {
-		store.Upsert(&registryv1.ConnectHello{NodeId: fmt.Sprintf("offline-stale-%d", i)}, fmt.Sprintf("session-offline-b-%d", i), now.Add(-40*time.Second))
+		_ = registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: fmt.Sprintf("offline-stale-%d", i)}, now.Add(-40*time.Second))
 	}
 
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(store, 15*time.Second, nil)
 	handler.nowFn = func() time.Time {
 		return now
 	}
@@ -79,11 +79,11 @@ func TestWorkerStatsAggregatesAllWorkers(t *testing.T) {
 func TestWorkerStatsSupportsCustomStaleThreshold(t *testing.T) {
 	store := registrytest.NewStore(t)
 	now := time.Unix(1_700_000_600, 0)
-	store.Upsert(&registryv1.ConnectHello{NodeId: "fresh"}, "session-fresh", now.Add(-5*time.Second))
-	store.Upsert(&registryv1.ConnectHello{NodeId: "old-a"}, "session-old-a", now.Add(-20*time.Second))
-	store.Upsert(&registryv1.ConnectHello{NodeId: "old-b"}, "session-old-b", now.Add(-40*time.Second))
+	_ = registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "fresh"}, now.Add(-5*time.Second))
+	_ = registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "old-a"}, now.Add(-20*time.Second))
+	_ = registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{NodeId: "old-b"}, now.Add(-40*time.Second))
 
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(store, 15*time.Second, nil)
 	handler.nowFn = func() time.Time {
 		return now
 	}
@@ -113,7 +113,7 @@ func TestWorkerStatsSupportsCustomStaleThreshold(t *testing.T) {
 
 func TestWorkerStatsRejectsInvalidStaleThreshold(t *testing.T) {
 	store := registrytest.NewStore(t)
-	handler := NewWorkerHandler(store, 15*time.Second, nil, nil, nil, "")
+	handler := NewWorkerHandler(store, 15*time.Second, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 	cookie := loginSessionCookie(t, router)
 
@@ -129,57 +129,49 @@ func TestWorkerStatsRejectsInvalidStaleThreshold(t *testing.T) {
 
 func TestWorkerStatsAndInflightAreOwnerScopedForNonAdmin(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, "acc-member-1")
+	registrytest.SeedAccount(t, store, "acc-other-1")
 	now := time.Unix(1_700_000_700, 0)
-	if err := store.Upsert(&registryv1.ConnectHello{
+	registrytest.SeedProvisionedWorkers(t, store, []registry.ProvisionedWorker{
+		{NodeID: "node-own-sys", OwnerID: "acc-member-1", WorkerType: registry.WorkerTypeSys},
+		{NodeID: "node-other-sys", OwnerID: "acc-other-1", WorkerType: registry.WorkerTypeSys},
+	}, now, 15*time.Second)
+	if err := registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{
 		NodeId: "node-own-sys",
-		Labels: map[string]string{
-			registry.LabelOwnerIDKey:    "acc-member-1",
-			registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-		},
-	}, "session-own-sys", now.Add(-5*time.Second)); err != nil {
+	}, now.Add(-5*time.Second)); err != nil {
 		t.Fatalf("seed own sys worker: %v", err)
 	}
-	if err := store.Upsert(&registryv1.ConnectHello{
+	if err := registrytest.UpsertWorker(t, store, &registryv1.ConnectHello{
 		NodeId: "node-other-sys",
-		Labels: map[string]string{
-			registry.LabelOwnerIDKey:    "acc-other-1",
-			registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-		},
-	}, "session-other-sys", now.Add(-5*time.Second)); err != nil {
+	}, now.Add(-5*time.Second)); err != nil {
 		t.Fatalf("seed other sys worker: %v", err)
 	}
 
 	consoleAuth := newTestConsoleAuth(t)
 	seedTestAccount(t, consoleAuth.queries, "acc-member-1", "member-test", "member-password", false)
-	handler := NewWorkerHandler(
-		store,
-		15*time.Second,
-		nil,
-		nil,
-		&staticInflightProvider{
-			snapshots: []grpcserver.WorkerInflightSnapshot{
-				{
-					NodeID:             "node-own-sys",
-					ActiveSessionCount: 1,
-					TerminalSessionCapacity: grpcserver.TerminalSessionCapacityInflightEntry{
-						Known:             true,
-						MaxActiveSessions: 4,
-					},
-					Capabilities: []grpcserver.CapabilityInflightEntry{
-						{Name: "computeruse", Inflight: 1, MaxInflight: 1},
-					},
+	handler := NewWorkerHandler(store, 15*time.Second, nil)
+	handler.inflightStats = &staticInflightProvider{
+		snapshots: []grpcserver.WorkerInflightSnapshot{
+			{
+				NodeID:             "node-own-sys",
+				ActiveSessionCount: 1,
+				TerminalSessionCapacity: grpcserver.TerminalSessionCapacityInflightEntry{
+					Known:             true,
+					MaxActiveSessions: 4,
 				},
-				{
-					NodeID:             "node-other-sys",
-					ActiveSessionCount: 1,
-					Capabilities: []grpcserver.CapabilityInflightEntry{
-						{Name: "computeruse", Inflight: 0, MaxInflight: 1},
-					},
+				Capabilities: []grpcserver.CapabilityInflightEntry{
+					{Name: "computeruse", Inflight: 1, MaxInflight: 1},
+				},
+			},
+			{
+				NodeID:             "node-other-sys",
+				ActiveSessionCount: 1,
+				Capabilities: []grpcserver.CapabilityInflightEntry{
+					{Name: "computeruse", Inflight: 0, MaxInflight: 1},
 				},
 			},
 		},
-		"",
-	)
+	}
 	handler.nowFn = func() time.Time { return now }
 	router := mustNewRouter(t, handler, consoleAuth, newTestMCPAuth(t), nil)
 	cookie := loginSessionCookieFor(t, router, "member-test", "member-password")

@@ -21,12 +21,12 @@ withDefaults(
     </span>
     <code
       v-if="code"
-      class="ui-code-inline min-w-0 flex-1 rounded-default border px-2 py-1 font-mono break-all whitespace-pre-wrap"
+      class="min-w-0 flex-1 rounded-default border border-stroke bg-surface-soft px-2 py-1 font-mono text-primary break-all whitespace-pre-wrap"
     >
-      <slot>{{ value }}</slot>
+      {{ value }}
     </code>
     <span v-else class="min-w-0 flex-1 text-secondary">
-      <slot>{{ value }}</slot>
+      {{ value }}
     </span>
     <slot name="action" />
   </div>

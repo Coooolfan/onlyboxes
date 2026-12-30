@@ -25,7 +25,7 @@ func TestNewMCPAuthWithPersistenceNilReturnsError(t *testing.T) {
 func TestMCPAuthRequireTokenRejectsMissingHeader(t *testing.T) {
 	auth := newBareTestMCPAuth(t)
 	token := "token-a"
-	if _, _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
+	if _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
 		t.Fatalf("seed token: %v", err)
 	}
 	router := gin.New()
@@ -45,7 +45,7 @@ func TestMCPAuthRequireTokenRejectsMissingHeader(t *testing.T) {
 func TestMCPAuthRequireTokenRejectsLegacyTokenHeader(t *testing.T) {
 	auth := newBareTestMCPAuth(t)
 	token := "token-a"
-	if _, _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
+	if _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
 		t.Fatalf("seed token: %v", err)
 	}
 	router := gin.New()
@@ -66,7 +66,7 @@ func TestMCPAuthRequireTokenRejectsLegacyTokenHeader(t *testing.T) {
 func TestMCPAuthRequireTokenRejectsNonBearerAuthorization(t *testing.T) {
 	auth := newBareTestMCPAuth(t)
 	token := "token-a"
-	if _, _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
+	if _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
 		t.Fatalf("seed token: %v", err)
 	}
 	router := gin.New()
@@ -87,7 +87,7 @@ func TestMCPAuthRequireTokenRejectsNonBearerAuthorization(t *testing.T) {
 func TestMCPAuthRequireTokenRejectsBearerWithoutToken(t *testing.T) {
 	auth := newBareTestMCPAuth(t)
 	token := "token-a"
-	if _, _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
+	if _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
 		t.Fatalf("seed token: %v", err)
 	}
 	router := gin.New()
@@ -108,7 +108,7 @@ func TestMCPAuthRequireTokenRejectsBearerWithoutToken(t *testing.T) {
 func TestMCPAuthRequireTokenRejectsWrongToken(t *testing.T) {
 	auth := newBareTestMCPAuth(t)
 	token := "token-a"
-	if _, _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
+	if _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
 		t.Fatalf("seed token: %v", err)
 	}
 	router := gin.New()
@@ -129,7 +129,7 @@ func TestMCPAuthRequireTokenRejectsWrongToken(t *testing.T) {
 func TestMCPAuthRequireTokenAllowsTrustedToken(t *testing.T) {
 	auth := newBareTestMCPAuth(t)
 	token := "token-a"
-	if _, _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
+	if _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
 		t.Fatalf("seed token: %v", err)
 	}
 	router := gin.New()
@@ -156,7 +156,7 @@ func TestMCPAuthRequireTokenAllowsTrustedToken(t *testing.T) {
 func TestMCPAuthRequireTokenWithQueryFallbackAllowsTrustedToken(t *testing.T) {
 	auth := newBareTestMCPAuth(t)
 	token := "token-a"
-	if _, _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
+	if _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
 		t.Fatalf("seed token: %v", err)
 	}
 	router := gin.New()
@@ -183,7 +183,7 @@ func TestMCPAuthRequireTokenWithQueryFallbackUsesConfiguredQueryParam(t *testing
 	auth := newBareTestMCPAuth(t)
 	auth.SetTokenQueryParam("access_token")
 	token := "token-a"
-	if _, _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
+	if _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
 		t.Fatalf("seed token: %v", err)
 	}
 	router := gin.New()
@@ -248,7 +248,7 @@ func TestMCPAuthRequireTokenWithQueryFallbackAllowsJITTokenAndCreatesAccount(t *
 func TestMCPAuthRequireTokenWithQueryFallbackRejectsWhenBearerTokenIsInvalid(t *testing.T) {
 	auth := newBareTestMCPAuth(t)
 	token := "token-a"
-	if _, _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
+	if _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
 		t.Fatalf("seed token: %v", err)
 	}
 	router := gin.New()
@@ -285,7 +285,7 @@ func TestMCPAuthRequireTokenWithQueryFallbackRejectsBlankQueryToken(t *testing.T
 func TestMCPAuthRequireTokenRejectsQueryTokenByDefault(t *testing.T) {
 	auth := newBareTestMCPAuth(t)
 	token := "token-a"
-	if _, _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
+	if _, err := auth.createToken(context.Background(), testDashboardAccountID, "token-a", &token); err != nil {
 		t.Fatalf("seed token: %v", err)
 	}
 	router := gin.New()
@@ -350,7 +350,7 @@ func TestMCPAuthRequireTokenAllowsJITTokenAndCreatesAccount(t *testing.T) {
 		t.Fatalf("expected non-admin JIT account, got is_admin=%d", account.IsAdmin)
 	}
 
-	consoleAuth, err := NewConsoleAuth(auth.queries, false)
+	consoleAuth, err := NewConsoleAuth(auth.db, false)
 	if err != nil {
 		t.Fatalf("new console auth: %v", err)
 	}
@@ -506,7 +506,7 @@ func TestMCPAuthTokenCRUD(t *testing.T) {
 	if listRec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d body=%s", listRec.Code, listRec.Body.String())
 	}
-	listPayload := trustedTokenListResponse{}
+	listPayload := testCredentialListResponse[trustedTokenItem]{}
 	if err := json.Unmarshal(listRec.Body.Bytes(), &listPayload); err != nil {
 		t.Fatalf("decode list response: %v", err)
 	}
@@ -610,7 +610,7 @@ func TestMCPAuthTokenIsolationByAccount(t *testing.T) {
 	if adminListRec.Code != http.StatusOK {
 		t.Fatalf("admin list expected 200, got %d", adminListRec.Code)
 	}
-	adminList := trustedTokenListResponse{}
+	adminList := testCredentialListResponse[trustedTokenItem]{}
 	if err := json.Unmarshal(adminListRec.Body.Bytes(), &adminList); err != nil {
 		t.Fatalf("decode admin list: %v", err)
 	}

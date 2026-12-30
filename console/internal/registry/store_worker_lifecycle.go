@@ -12,7 +12,10 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 )
 
-func (s *Store) Upsert(req *registryv1.ConnectHello, sessionID string, now time.Time) error {
+// UpsertIfCredentialExists atomically verifies inside the write transaction
+// that the worker credential and worker_nodes row still exist before updating
+// the registration, preventing a concurrent deletion from being resurrected.
+func (s *Store) UpsertIfCredentialExists(req *registryv1.ConnectHello, expectedSecretHash string, now time.Time) error {
 	if s == nil || s.db == nil || s.queries == nil {
 		return errors.New("registry store is unavailable")
 	}
@@ -25,45 +28,48 @@ func (s *Store) Upsert(req *registryv1.ConnectHello, sessionID string, now time.
 	if nodeID == "" {
 		return errors.New("node_id is required")
 	}
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" {
-		return errors.New("session_id is required")
-	}
+	expectedSecretHash = strings.TrimSpace(expectedSecretHash)
 	nodeName := strings.TrimSpace(req.GetNodeName())
-
-	existingNode, err := s.queries.GetWorkerNodeByID(ctx, nodeID)
-	hasExisting := err == nil
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if nodeName == "" && hasExisting {
-		nodeName = existingNode.NodeName
-	}
-
-	labels := cloneMap(req.GetLabels())
-	provisioned := int64(0)
-	if hasExisting && existingNode.Provisioned != 0 {
-		provisioned = 1
-		existingLabels, err := s.queries.ListWorkerLabelsByNode(ctx, nodeID)
-		if err != nil {
-			return err
-		}
-		base := make(map[string]string, len(existingLabels))
-		for _, row := range existingLabels {
-			base[row.LabelKey] = row.LabelValue
-		}
-		labels = mergeLabelsPreserveKeys(base, labels, LabelOwnerIDKey, LabelWorkerTypeKey)
-	}
-
-	capabilities := resolveProtoCapabilities(req.GetCapabilities())
+	labels := stripReservedWorkerLabels(req.GetLabels())
+	capabilities := cloneProtoCapabilities(req.GetCapabilities())
 	nowMS := now.UnixMilli()
 
 	return s.db.WithTx(ctx, func(q *sqlc.Queries) error {
+		cred, err := q.GetWorkerCredentialByNode(ctx, nodeID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrWorkerCredentialMissing
+		}
+		if err != nil {
+			return err
+		}
+		secretHash := strings.TrimSpace(cred.SecretHash)
+		if secretHash == "" || (expectedSecretHash != "" && secretHash != expectedSecretHash) {
+			return ErrWorkerCredentialMissing
+		}
+
+		existingNode, err := q.GetWorkerNodeByID(ctx, nodeID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrWorkerCredentialMissing
+		}
+		if err != nil {
+			return err
+		}
+		resolvedNodeName := nodeName
+		if resolvedNodeName == "" {
+			resolvedNodeName = existingNode.NodeName
+		}
+
+		provisioned := int64(0)
+		if existingNode.Provisioned != 0 {
+			provisioned = 1
+		}
+
 		if err := q.UpsertWorkerNode(ctx, sqlc.UpsertWorkerNodeParams{
 			NodeID:             nodeID,
-			SessionID:          sessionID,
 			Provisioned:        provisioned,
-			NodeName:           nodeName,
+			OwnerID:            existingNode.OwnerID,
+			WorkerType:         existingNode.WorkerType,
+			NodeName:           resolvedNodeName,
 			ExecutorKind:       req.GetExecutorKind(),
 			Version:            req.GetVersion(),
 			RegisteredAtUnixMs: nowMS,
@@ -99,60 +105,93 @@ func (s *Store) Upsert(req *registryv1.ConnectHello, sessionID string, now time.
 	})
 }
 
-func (s *Store) SeedProvisionedWorkers(workers []ProvisionedWorker, now time.Time, offlineTTL time.Duration) int {
-	if len(workers) == 0 || s == nil || s.db == nil {
-		return 0
-	}
+var errProvisionedWorkerConflict = errors.New("provisioned worker conflict")
 
+func buildProvisionedWorkerNodeParams(worker ProvisionedWorker, now time.Time, offlineTTL time.Duration) sqlc.InsertProvisionedWorkerNodeIfAbsentParams {
+	nodeID := strings.TrimSpace(worker.NodeID)
 	lastSeenAt := now.Add(-time.Second)
 	if offlineTTL > 0 {
 		lastSeenAt = now.Add(-(offlineTTL + time.Second))
 	}
-	registeredMS := now.UnixMilli()
-	lastSeenMS := lastSeenAt.UnixMilli()
-
-	added := 0
-	for _, worker := range workers {
-		nodeID := strings.TrimSpace(worker.NodeID)
-		if nodeID == "" {
-			continue
-		}
-
-		nodeName := fmt.Sprintf("worker-%s", shortNodeID(nodeID))
-
-		labels := cloneMap(worker.Labels)
-
-		inserted := int64(0)
-		err := s.db.WithTx(context.Background(), func(q *sqlc.Queries) error {
-			rows, err := q.InsertProvisionedWorkerNodeIfAbsent(context.Background(), sqlc.InsertProvisionedWorkerNodeIfAbsentParams{
-				NodeID:             nodeID,
-				NodeName:           nodeName,
-				RegisteredAtUnixMs: registeredMS,
-				LastSeenAtUnixMs:   lastSeenMS,
-			})
-			if err != nil {
-				return err
-			}
-			inserted = rows
-			if rows == 0 {
-				return nil
-			}
-			for key, value := range labels {
-				if err := q.InsertWorkerLabel(context.Background(), sqlc.InsertWorkerLabelParams{
-					NodeID:     nodeID,
-					LabelKey:   key,
-					LabelValue: value,
-				}); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		if err == nil && inserted == 1 {
-			added++
-		}
+	trimmedOwnerID := strings.TrimSpace(worker.OwnerID)
+	return sqlc.InsertProvisionedWorkerNodeIfAbsentParams{
+		NodeID:             nodeID,
+		OwnerID:            sql.NullString{String: trimmedOwnerID, Valid: trimmedOwnerID != ""},
+		WorkerType:         NormalizeWorkerType(worker.WorkerType),
+		NodeName:           fmt.Sprintf("worker-%s", shortNodeID(nodeID)),
+		RegisteredAtUnixMs: now.UnixMilli(),
+		LastSeenAtUnixMs:   lastSeenAt.UnixMilli(),
 	}
-	return added
+}
+
+func (s *Store) SeedProvisionedWorker(worker ProvisionedWorker, now time.Time, offlineTTL time.Duration) (bool, error) {
+	if s == nil || s.queries == nil {
+		return false, errors.New("registry store is unavailable")
+	}
+	nodeID := strings.TrimSpace(worker.NodeID)
+	if nodeID == "" {
+		return false, nil
+	}
+
+	inserted, err := s.queries.InsertProvisionedWorkerNodeIfAbsent(context.Background(), buildProvisionedWorkerNodeParams(worker, now, offlineTTL))
+	if err != nil {
+		return false, err
+	}
+	return inserted == 1, nil
+}
+
+func (s *Store) SeedProvisionedWorkerWithCredential(
+	ctx context.Context,
+	worker ProvisionedWorker,
+	secretHash string,
+	hashAlgo string,
+	now time.Time,
+	offlineTTL time.Duration,
+) (bool, error) {
+	if s == nil || s.db == nil || s.queries == nil {
+		return false, errors.New("registry store is unavailable")
+	}
+	nodeID := strings.TrimSpace(worker.NodeID)
+	if nodeID == "" {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	params := buildProvisionedWorkerNodeParams(worker, now, offlineTTL)
+	nowMS := now.UnixMilli()
+
+	err := s.db.WithTx(ctx, func(q *sqlc.Queries) error {
+		inserted, err := q.InsertProvisionedWorkerNodeIfAbsent(ctx, params)
+		if err != nil {
+			return err
+		}
+		if inserted != 1 {
+			return errProvisionedWorkerConflict
+		}
+		credInserted, err := q.InsertWorkerCredentialIfAbsent(ctx, sqlc.InsertWorkerCredentialIfAbsentParams{
+			NodeID:          nodeID,
+			SecretHash:      secretHash,
+			HashAlgo:        hashAlgo,
+			CreatedAtUnixMs: nowMS,
+			UpdatedAtUnixMs: nowMS,
+		})
+		if err != nil {
+			return err
+		}
+		if credInserted != 1 {
+			return errProvisionedWorkerConflict
+		}
+		return nil
+	})
+	if errors.Is(err, errProvisionedWorkerConflict) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) Delete(nodeID string) bool {
@@ -165,51 +204,19 @@ func (s *Store) Delete(nodeID string) bool {
 	return err == nil && rows > 0
 }
 
-func (s *Store) TouchWithSession(nodeID string, sessionID string, now time.Time) error {
+func (s *Store) TouchLastSeen(nodeID string, now time.Time) error {
 	if s == nil || s.queries == nil {
 		return ErrNodeNotFound
 	}
-
-	rows, err := s.queries.UpdateWorkerHeartbeatBySession(context.Background(), sqlc.UpdateWorkerHeartbeatBySessionParams{
+	rows, err := s.queries.UpdateWorkerLastSeen(context.Background(), sqlc.UpdateWorkerLastSeenParams{
 		LastSeenAtUnixMs: now.UnixMilli(),
 		NodeID:           strings.TrimSpace(nodeID),
-		SessionID:        strings.TrimSpace(sessionID),
 	})
 	if err != nil {
 		return err
 	}
-	if rows > 0 {
-		return nil
-	}
-
-	node, err := s.queries.GetWorkerNodeByID(context.Background(), strings.TrimSpace(nodeID))
-	if errors.Is(err, sql.ErrNoRows) {
+	if rows == 0 {
 		return ErrNodeNotFound
 	}
-	if err != nil {
-		return err
-	}
-	if node.SessionID != strings.TrimSpace(sessionID) {
-		return ErrSessionMismatch
-	}
 	return nil
-}
-
-func (s *Store) ClearSession(nodeID string, sessionID string) error {
-	if s == nil || s.queries == nil {
-		return errors.New("registry store is unavailable")
-	}
-	_, err := s.queries.ClearWorkerSessionByNodeAndSession(context.Background(), sqlc.ClearWorkerSessionByNodeAndSessionParams{
-		NodeID:    strings.TrimSpace(nodeID),
-		SessionID: strings.TrimSpace(sessionID),
-	})
-	return err
-}
-
-func (s *Store) ClearSessionByNode(nodeID string) error {
-	if s == nil || s.queries == nil {
-		return errors.New("registry store is unavailable")
-	}
-	_, err := s.queries.ClearWorkerSessionByNode(context.Background(), strings.TrimSpace(nodeID))
-	return err
 }

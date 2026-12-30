@@ -74,7 +74,6 @@ export interface TrustedTokenCreateResponse {
   name: string
   token: string
   token_masked: string
-  generated: boolean
   created_at: string
   updated_at: string
 }

@@ -3,6 +3,8 @@ package grpcserver
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,7 +35,6 @@ type terminalSessionCapacitySnapshot struct {
 	known              bool
 	maxActiveSessions  int
 	activeSessionCount int
-	observedAt         time.Time
 }
 
 type activeSession struct {
@@ -42,6 +43,7 @@ type activeSession struct {
 	executorKind        string
 	connectedAt         time.Time
 	lastHeartbeatUnixMs atomic.Int64
+	activated           atomic.Bool
 
 	proxyEndpoint string
 	routeTokenKey []byte
@@ -70,15 +72,6 @@ type activeSession struct {
 	closedErr error
 }
 
-func newActiveSession(nodeID string, sessionID string, hello *registryv1.ConnectHello) *activeSession {
-	session := newActiveSessionAt(nodeID, sessionID, hello, time.Now())
-	// This convenience constructor is used by already-established in-process
-	// sessions in tests. Real Connect sessions use newActiveSessionAt and must
-	// complete the recovery handshake before becoming ready.
-	session.markRecoveryComplete()
-	return session
-}
-
 func newActiveSessionAt(nodeID string, sessionID string, hello *registryv1.ConnectHello, observedAt time.Time) *activeSession {
 	session := &activeSession{
 		nodeID:             nodeID,
@@ -94,6 +87,7 @@ func newActiveSessionAt(nodeID string, sessionID string, hello *registryv1.Conne
 		recoveryResults:    make(map[string]registryv1.TerminalSessionRecoveryResult_Status),
 	}
 	session.lastHeartbeatUnixMs.Store(observedAt.UnixMilli())
+	session.activated.Store(true)
 	_, session.recoveryRequired = session.capabilities[taskCapabilityTerminalExec]
 	session.recoveryComplete = !session.recoveryRequired
 	if capacity := hello.GetTerminalSessionCapacity(); capacity != nil {
@@ -101,7 +95,6 @@ func newActiveSessionAt(nodeID string, sessionID string, hello *registryv1.Conne
 			known:              true,
 			maxActiveSessions:  int(capacity.GetMaxActiveSessions()),
 			activeSessionCount: int(capacity.GetActiveSessionCount()),
-			observedAt:         observedAt,
 		}
 	}
 	return session
@@ -132,11 +125,7 @@ func (s *activeSession) recoveryCandidateSnapshot() map[string]int64 {
 	}
 	s.recoveryMu.RLock()
 	defer s.recoveryMu.RUnlock()
-	out := make(map[string]int64, len(s.recoveryCandidates))
-	for sessionID, lease := range s.recoveryCandidates {
-		out[sessionID] = lease
-	}
-	return out
+	return maps.Clone(s.recoveryCandidates)
 }
 
 func (s *activeSession) markRecoveryComplete() {
@@ -154,10 +143,11 @@ func (s *activeSession) setRecoveryResults(results map[string]registryv1.Termina
 	}
 	s.recoveryMu.Lock()
 	defer s.recoveryMu.Unlock()
-	s.recoveryResults = make(map[string]registryv1.TerminalSessionRecoveryResult_Status, len(results))
-	for sessionID, status := range results {
-		s.recoveryResults[sessionID] = status
+	if results == nil {
+		s.recoveryResults = map[string]registryv1.TerminalSessionRecoveryResult_Status{}
+		return
 	}
+	s.recoveryResults = maps.Clone(results)
 }
 
 func (s *activeSession) matchesRecoveryResults(report *registryv1.TerminalSessionRecoveryReport) bool {
@@ -187,8 +177,19 @@ func (s *activeSession) matchesRecoveryResults(report *registryv1.TerminalSessio
 	return true
 }
 
-func (s *activeSession) isReady() bool {
+func (s *activeSession) isActivated() bool {
+	return s != nil && s.activated.Load()
+}
+
+func (s *activeSession) setActivated(activated bool) {
 	if s == nil {
+		return
+	}
+	s.activated.Store(activated)
+}
+
+func (s *activeSession) isReady() bool {
+	if s == nil || !s.activated.Load() {
 		return false
 	}
 	s.recoveryMu.RLock()
@@ -253,14 +254,13 @@ func (s *activeSession) allCapabilitiesSnapshot() []capabilitySnapshot {
 	return out
 }
 
-func (s *activeSession) setActiveSessionCount(count int32, observedAt time.Time) {
+func (s *activeSession) setActiveSessionCount(count int32) {
 	if s == nil {
 		return
 	}
 	s.terminalCapacityMu.Lock()
 	defer s.terminalCapacityMu.Unlock()
 	s.terminalCapacity.activeSessionCount = int(count)
-	s.terminalCapacity.observedAt = observedAt
 }
 
 func (s *activeSession) terminalSessionCapacitySnapshot() terminalSessionCapacitySnapshot {
@@ -362,15 +362,12 @@ func (s *activeSession) unregisterPending(commandID string) {
 		return
 	}
 
-	pending, ok := func() (*pendingCommand, bool) {
-		s.pendingMu.Lock()
-		defer s.pendingMu.Unlock()
-		pending, ok := s.pending[commandID]
-		if ok {
-			delete(s.pending, commandID)
-		}
-		return pending, ok
-	}()
+	s.pendingMu.Lock()
+	pending, ok := s.pending[commandID]
+	if ok {
+		delete(s.pending, commandID)
+	}
+	s.pendingMu.Unlock()
 	if !ok || pending == nil {
 		return
 	}
@@ -388,15 +385,12 @@ func (s *activeSession) resolvePending(result *registryv1.CommandResult) {
 		return
 	}
 
-	pending, ok := func() (*pendingCommand, bool) {
-		s.pendingMu.Lock()
-		defer s.pendingMu.Unlock()
-		pending, ok := s.pending[commandID]
-		if ok {
-			delete(s.pending, commandID)
-		}
-		return pending, ok
-	}()
+	s.pendingMu.Lock()
+	pending, ok := s.pending[commandID]
+	if ok {
+		delete(s.pending, commandID)
+	}
+	s.pendingMu.Unlock()
 	if !ok || pending == nil {
 		return
 	}
@@ -410,7 +404,7 @@ func (s *activeSession) resolvePending(result *registryv1.CommandResult) {
 			Message: commandErr.GetMessage(),
 		}
 	} else if payload := result.GetPayloadJson(); len(payload) > 0 {
-		outcome.payloadJSON = append([]byte(nil), payload...)
+		outcome.payloadJSON = slices.Clone(payload)
 		if message, ok := parseEchoPayload(payload); ok {
 			outcome.message = message
 		}
@@ -437,13 +431,10 @@ func (s *activeSession) close(err error) {
 		s.closedErr = err
 		close(s.done)
 
-		pending := func() map[string]*pendingCommand {
-			s.pendingMu.Lock()
-			defer s.pendingMu.Unlock()
-			pending := s.pending
-			s.pending = make(map[string]*pendingCommand)
-			return pending
-		}()
+		s.pendingMu.Lock()
+		pending := s.pending
+		s.pending = make(map[string]*pendingCommand)
+		s.pendingMu.Unlock()
 
 		for _, pendingEntry := range pending {
 			if pendingEntry == nil {

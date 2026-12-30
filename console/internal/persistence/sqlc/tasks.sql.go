@@ -178,27 +178,6 @@ func (q *Queries) InsertTask(ctx context.Context, arg InsertTaskParams) error {
 	return err
 }
 
-const markTaskDispatched = `-- name: MarkTaskDispatched :execrows
-UPDATE tasks
-SET status = 'dispatched',
-    updated_at_unix_ms = ?
-WHERE task_id = ?
-  AND status IN ('queued', 'dispatched', 'running')
-`
-
-type MarkTaskDispatchedParams struct {
-	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
-	TaskID          string `json:"task_id"`
-}
-
-func (q *Queries) MarkTaskDispatched(ctx context.Context, arg MarkTaskDispatchedParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, markTaskDispatched, arg.UpdatedAtUnixMs, arg.TaskID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected()
-}
-
 const markTaskRunning = `-- name: MarkTaskRunning :execrows
 UPDATE tasks
 SET status = 'running',

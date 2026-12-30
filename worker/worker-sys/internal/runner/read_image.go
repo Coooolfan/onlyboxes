@@ -10,75 +10,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 const (
 	readImageNotReadyMessage      = "readImage executor is unavailable"
-	readImageCodeInvalidPayload   = "invalid_payload"
-	readImageCodeSessionNotFound  = "session_not_found"
-	readImageCodeFileNotFound     = "file_not_found"
-	readImageCodePathIsDirectory  = "path_is_directory"
 	readImageCodePathNotAllowed   = "path_not_allowed"
 	readImageSessionComputerUse   = "computerUse"
-	readImageActionValidate       = "validate"
-	readImageActionRead           = "read"
-	readImageActionExport         = "export"
 	readImageDetectSniffByteLimit = 512
 )
-
-type readImagePayload struct {
-	SessionID string `json:"session_id"`
-	FilePath  string `json:"file_path"`
-	Action    string `json:"action,omitempty"`
-	SignedURL string `json:"signed_url,omitempty"`
-}
-
-type readImageRequest struct {
-	SessionID string
-	FilePath  string
-	Action    string
-	SignedURL string
-}
-
-type readImageRunResult struct {
-	SessionID string `json:"session_id"`
-	FilePath  string `json:"file_path"`
-	MIMEType  string `json:"mime_type"`
-	SizeBytes int64  `json:"size_bytes"`
-	Blob      []byte `json:"blob,omitempty"`
-}
-
-type readImageError struct {
-	code    string
-	message string
-}
 
 type readImagePathRule struct {
 	path  string
 	isDir bool
-}
-
-var httpPutFile = putFileToSignedURL
-
-func (e *readImageError) Error() string {
-	if e == nil {
-		return "readImage execution failed"
-	}
-	return e.message
-}
-
-func (e *readImageError) Code() string {
-	if e == nil {
-		return ""
-	}
-	return e.code
-}
-
-func newReadImageError(code string, message string) *readImageError {
-	return &readImageError{
-		code:    strings.TrimSpace(code),
-		message: strings.TrimSpace(message),
-	}
 }
 
 type readImageExecutor struct {
@@ -89,81 +34,84 @@ func newReadImageExecutor(allowedPaths []string) *readImageExecutor {
 	return &readImageExecutor{pathRules: compileReadImagePathRules(allowedPaths)}
 }
 
-func (e *readImageExecutor) Execute(ctx context.Context, req readImageRequest) (readImageRunResult, error) {
+func (e *readImageExecutor) Execute(ctx context.Context, req workerbase.TerminalResourcePayload) (workerbase.TerminalResourceResult, error) {
 	if e == nil {
-		return readImageRunResult{}, newReadImageError("execution_failed", readImageNotReadyMessage)
+		return workerbase.TerminalResourceResult{}, workerbase.NewCodedError("execution_failed", readImageNotReadyMessage)
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) {
-		return readImageRunResult{}, ctx.Err()
+		return workerbase.TerminalResourceResult{}, ctx.Err()
 	}
 
 	sessionID := strings.TrimSpace(req.SessionID)
 	if sessionID != readImageSessionComputerUse {
-		return readImageRunResult{}, newReadImageError(readImageCodeSessionNotFound, "session not found")
+		return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(workerbase.CodeSessionNotFound, "session not found")
 	}
 	filePath := strings.TrimSpace(req.FilePath)
 	if filePath == "" {
-		return readImageRunResult{}, newReadImageError(readImageCodeInvalidPayload, "session_id and file_path are required")
+		return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(workerbase.CodeInvalidPayload, "session_id and file_path are required")
 	}
-	action := normalizeReadImageAction(req.Action)
+	action := workerbase.NormalizeResourceAction(req.Action)
 	if action == "" {
-		return readImageRunResult{}, newReadImageError(readImageCodeInvalidPayload, "action must be validate or read")
+		return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(workerbase.CodeInvalidPayload, "action must be validate, read, or export")
 	}
 
 	normalizedPath, err := normalizeReadImagePath(filePath)
 	if err != nil {
-		return readImageRunResult{}, newReadImageError(readImageCodePathNotAllowed, "file path is not allowed")
+		return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(readImageCodePathNotAllowed, "file path is not allowed")
 	}
 	if !e.isPathLexicallyAllowed(normalizedPath) {
-		return readImageRunResult{}, newReadImageError(readImageCodePathNotAllowed, "file path is not allowed")
+		return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(readImageCodePathNotAllowed, "file path is not allowed")
 	}
 
 	file, openedInfo, err := openReadImageFile(normalizedPath)
 	if err != nil {
-		var readImageErr *readImageError
-		if errors.As(err, &readImageErr) {
-			return readImageRunResult{}, readImageErr
+		var coded *workerbase.CodedError
+		if errors.As(err, &coded) {
+			return workerbase.TerminalResourceResult{}, coded
 		}
-		return readImageRunResult{}, fmt.Errorf("open file failed: %w", err)
+		return workerbase.TerminalResourceResult{}, fmt.Errorf("open file failed: %w", err)
 	}
 	defer file.Close()
 
 	if err := e.ensureReadImagePathBinding(normalizedPath, openedInfo); err != nil {
-		var readImageErr *readImageError
-		if errors.As(err, &readImageErr) {
-			return readImageRunResult{}, readImageErr
+		var coded *workerbase.CodedError
+		if errors.As(err, &coded) {
+			return workerbase.TerminalResourceResult{}, coded
 		}
-		return readImageRunResult{}, fmt.Errorf("validate file binding failed: %w", err)
+		return workerbase.TerminalResourceResult{}, fmt.Errorf("validate file binding failed: %w", err)
 	}
 
 	mimeType, err := detectReadImageMIMEFromFile(normalizedPath, file)
 	if err != nil {
-		return readImageRunResult{}, fmt.Errorf("detect mime type from file failed: %w", err)
+		return workerbase.TerminalResourceResult{}, fmt.Errorf("detect mime type from file failed: %w", err)
 	}
 
-	result := readImageRunResult{
+	result := workerbase.TerminalResourceResult{
 		SessionID: readImageSessionComputerUse,
 		FilePath:  normalizedPath,
 		MIMEType:  mimeType,
 		SizeBytes: openedInfo.Size(),
 	}
-	if action == readImageActionExport {
+	if action == workerbase.ActionExport {
 		signedURL := strings.TrimSpace(req.SignedURL)
 		if signedURL == "" {
-			return readImageRunResult{}, newReadImageError(readImageCodeInvalidPayload, "signed_url is required for export")
+			return workerbase.TerminalResourceResult{}, workerbase.NewCodedError(workerbase.CodeInvalidPayload, "signed_url is required for export")
 		}
-		if err := httpPutFile(ctx, signedURL, normalizedPath); err != nil {
-			return readImageRunResult{}, err
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return workerbase.TerminalResourceResult{}, fmt.Errorf("rewind export file failed: %w", err)
+		}
+		if err := workerbase.PutReaderToSignedURL(ctx, signedURL, file, openedInfo.Size(), req.Headers); err != nil {
+			return workerbase.TerminalResourceResult{}, err
 		}
 		return result, nil
 	}
-	if action != readImageActionRead {
+	if action != workerbase.ActionRead {
 		return result, nil
 	}
 
 	blob, err := io.ReadAll(file)
 	if err != nil {
-		return readImageRunResult{}, fmt.Errorf("read file failed: %w", err)
+		return workerbase.TerminalResourceResult{}, fmt.Errorf("read file failed: %w", err)
 	}
 	result.Blob = blob
 	result.SizeBytes = int64(len(blob))
@@ -174,7 +122,7 @@ func openReadImageFile(filePath string) (*os.File, os.FileInfo, error) {
 	file, err := os.Open(filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil, newReadImageError(readImageCodeFileNotFound, "file not found")
+			return nil, nil, workerbase.NewCodedError(workerbase.CodeFileNotFound, "file not found")
 		}
 		return nil, nil, err
 	}
@@ -186,59 +134,9 @@ func openReadImageFile(filePath string) (*os.File, os.FileInfo, error) {
 	}
 	if info.IsDir() {
 		file.Close()
-		return nil, nil, newReadImageError(readImageCodePathIsDirectory, "path is directory")
+		return nil, nil, workerbase.NewCodedError(workerbase.CodePathIsDir, "path is directory")
 	}
 	return file, info, nil
-}
-
-func normalizeReadImageAction(action string) string {
-	switch strings.TrimSpace(strings.ToLower(action)) {
-	case "":
-		return readImageActionValidate
-	case readImageActionValidate:
-		return readImageActionValidate
-	case readImageActionRead:
-		return readImageActionRead
-	case readImageActionExport:
-		return readImageActionExport
-	default:
-		return ""
-	}
-}
-
-func putFileToSignedURL(ctx context.Context, signedURL string, filePath string) error {
-	file, err := os.Open(filePath)
-	if err != nil {
-		return fmt.Errorf("open export file: %w", err)
-	}
-	defer file.Close()
-
-	stat, err := file.Stat()
-	if err != nil {
-		return fmt.Errorf("stat export file: %w", err)
-	}
-
-	request, err := http.NewRequestWithContext(ctx, http.MethodPut, signedURL, file)
-	if err != nil {
-		return fmt.Errorf("build upload request: %w", err)
-	}
-	request.ContentLength = stat.Size()
-
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return fmt.Errorf("upload export file: %w", err)
-	}
-	defer response.Body.Close()
-
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
-		message := strings.TrimSpace(string(body))
-		if message == "" {
-			message = response.Status
-		}
-		return fmt.Errorf("upload export file failed: %s", message)
-	}
-	return nil
 }
 
 func normalizeReadImagePath(rawPath string) (string, error) {
@@ -246,8 +144,7 @@ func normalizeReadImagePath(rawPath string) (string, error) {
 	if pathValue == "" {
 		return "", errors.New("path is required")
 	}
-	cleaned := filepath.Clean(pathValue)
-	absPath, err := filepath.Abs(cleaned)
+	absPath, err := filepath.Abs(filepath.Clean(pathValue))
 	if err != nil {
 		return "", err
 	}
@@ -287,15 +184,11 @@ func compileReadImagePathRule(rawPath string) (readImagePathRule, bool) {
 	if err != nil {
 		return readImagePathRule{}, false
 	}
-	isDir := hasTrailingPathSeparator(pathValue)
+	isDir := strings.HasSuffix(pathValue, "/") || strings.HasSuffix(pathValue, "\\")
 	if info, err := os.Stat(normalizedPath); err == nil {
 		isDir = info.IsDir()
 	}
 	return readImagePathRule{path: normalizedPath, isDir: isDir}, true
-}
-
-func hasTrailingPathSeparator(pathValue string) bool {
-	return strings.HasSuffix(pathValue, "/") || strings.HasSuffix(pathValue, "\\")
 }
 
 func (e *readImageExecutor) isPathLexicallyAllowed(pathValue string) bool {
@@ -350,26 +243,26 @@ func (e *readImageExecutor) ensureReadImagePathBinding(pathValue string, openedI
 	reallyAllowed, err := e.isPathReallyAllowed(pathValue)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return newReadImageError(readImageCodePathNotAllowed, "file path is not allowed")
+			return workerbase.NewCodedError(readImageCodePathNotAllowed, "file path is not allowed")
 		}
 		return err
 	}
 	if !reallyAllowed {
-		return newReadImageError(readImageCodePathNotAllowed, "file path is not allowed")
+		return workerbase.NewCodedError(readImageCodePathNotAllowed, "file path is not allowed")
 	}
 
 	currentInfo, err := os.Stat(pathValue)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return newReadImageError(readImageCodePathNotAllowed, "file path is not allowed")
+			return workerbase.NewCodedError(readImageCodePathNotAllowed, "file path is not allowed")
 		}
 		return err
 	}
 	if currentInfo.IsDir() {
-		return newReadImageError(readImageCodePathNotAllowed, "file path is not allowed")
+		return workerbase.NewCodedError(readImageCodePathNotAllowed, "file path is not allowed")
 	}
 	if !os.SameFile(openedInfo, currentInfo) {
-		return newReadImageError(readImageCodePathNotAllowed, "file path is not allowed")
+		return workerbase.NewCodedError(readImageCodePathNotAllowed, "file path is not allowed")
 	}
 	return nil
 }
@@ -398,14 +291,7 @@ func readImagePathWithin(basePath string, targetPath string) bool {
 	if err != nil {
 		return false
 	}
-	cleanRel := filepath.Clean(rel)
-	if cleanRel == "." {
-		return true
-	}
-	if cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
-		return false
-	}
-	return !filepath.IsAbs(cleanRel)
+	return filepath.IsLocal(rel)
 }
 
 func readImagePathsEqual(left string, right string) bool {

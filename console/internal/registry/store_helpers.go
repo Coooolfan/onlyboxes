@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"maps"
 	"strings"
 	"time"
 
@@ -22,16 +23,6 @@ func statusOf(lastSeenAt time.Time, now time.Time, offlineTTL time.Duration) Wor
 	return StatusOffline
 }
 
-func cloneWorker(worker Worker) Worker {
-	worker.Capabilities = cloneCapabilities(worker.Capabilities)
-	worker.Labels = cloneMap(worker.Labels)
-	return worker
-}
-
-func resolveProtoCapabilities(capabilities []*registryv1.CapabilityDeclaration) []CapabilityDeclaration {
-	return cloneProtoCapabilities(capabilities)
-}
-
 func cloneProtoCapabilities(capabilities []*registryv1.CapabilityDeclaration) []CapabilityDeclaration {
 	if len(capabilities) == 0 {
 		return []CapabilityDeclaration{}
@@ -45,86 +36,40 @@ func cloneProtoCapabilities(capabilities []*registryv1.CapabilityDeclaration) []
 		if name == "" {
 			continue
 		}
+		maxInflight := capability.GetMaxInflight()
+		if maxInflight <= 0 {
+			maxInflight = DefaultCapabilityMaxInflight
+		}
 		cloned = append(cloned, CapabilityDeclaration{
 			Name:        name,
-			MaxInflight: capability.GetMaxInflight(),
+			MaxInflight: maxInflight,
 		})
 	}
 	return cloned
 }
 
-func cloneCapabilities(capabilities []CapabilityDeclaration) []CapabilityDeclaration {
-	if len(capabilities) == 0 {
-		return []CapabilityDeclaration{}
-	}
-	cloned := make([]CapabilityDeclaration, len(capabilities))
-	copy(cloned, capabilities)
-	return cloned
+func stripReservedWorkerLabels(input map[string]string) map[string]string {
+	labels := maps.Clone(input)
+	delete(labels, LabelOwnerIDKey)
+	delete(labels, LabelWorkerTypeKey)
+	return labels
 }
 
-func cloneMap(input map[string]string) map[string]string {
-	if len(input) == 0 {
-		return map[string]string{}
+func NormalizeWorkerType(workerType string) string {
+	switch normalizeLower(workerType) {
+	case WorkerTypeNormal:
+		return WorkerTypeNormal
+	case WorkerTypeSys:
+		return WorkerTypeSys
+	default:
+		return ""
 	}
-	cloned := make(map[string]string, len(input))
-	for k, v := range input {
-		cloned[k] = v
-	}
-	return cloned
-}
-
-func mergeLabels(base map[string]string, override map[string]string) map[string]string {
-	merged := cloneMap(base)
-	for key, value := range override {
-		merged[key] = value
-	}
-	return merged
-}
-
-func mergeLabelsPreserveKeys(base map[string]string, override map[string]string, protectedKeys ...string) map[string]string {
-	merged := mergeLabels(base, override)
-	for _, key := range protectedKeys {
-		trimmedKey := strings.TrimSpace(key)
-		if trimmedKey == "" {
-			continue
-		}
-		baseValue, ok := base[trimmedKey]
-		if !ok {
-			continue
-		}
-		merged[trimmedKey] = baseValue
-	}
-	return merged
 }
 
 func shortNodeID(nodeID string) string {
-	if len(nodeID) <= 8 {
-		return nodeID
-	}
-	return nodeID[:8]
+	return nodeID[:min(len(nodeID), 8)]
 }
 
-func hasCapability(capabilities []CapabilityDeclaration, expected string) bool {
-	for _, capability := range capabilities {
-		if strings.EqualFold(strings.TrimSpace(capability.Name), expected) {
-			return true
-		}
-	}
-	return false
-}
-
-func normalizeCapabilityName(capability string) string {
-	return strings.TrimSpace(strings.ToLower(capability))
-}
-
-func normalizeWorkerType(workerType string) string {
-	return strings.TrimSpace(strings.ToLower(workerType))
-}
-
-func resolveWorkerType(labels map[string]string) string {
-	value := ""
-	if labels != nil {
-		value = labels[LabelWorkerTypeKey]
-	}
-	return normalizeWorkerType(value)
+func normalizeLower(value string) string {
+	return strings.TrimSpace(strings.ToLower(value))
 }

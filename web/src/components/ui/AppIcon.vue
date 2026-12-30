@@ -7,11 +7,9 @@ const props = withDefaults(
   defineProps<{
     name: IconName
     size?: number
-    strokeWidth?: number
   }>(),
   {
     size: 18,
-    strokeWidth: 2,
   },
 )
 
@@ -27,7 +25,7 @@ const shape = computed(() => iconShapes[props.name] ?? '')
     viewBox="0 0 24 24"
     :fill="filled ? 'currentColor' : 'none'"
     :stroke="filled ? 'none' : 'currentColor'"
-    :stroke-width="filled ? undefined : strokeWidth"
+    :stroke-width="filled ? undefined : 2"
     stroke-linecap="round"
     stroke-linejoin="round"
     aria-hidden="true"

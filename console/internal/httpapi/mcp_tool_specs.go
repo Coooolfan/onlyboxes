@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"log/slog"
+	"maps"
 	"regexp"
+	"slices"
 )
 
 var mcpToolNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
@@ -14,11 +16,6 @@ const (
 	terminalResourceCapabilityName = "terminalResource"
 	computerUseCapabilityName      = "computerUse"
 	readImageCapabilityName        = "readImage"
-	exportFileToolName             = "exportFile"
-	defaultMCPEchoTimeoutMS        = defaultEchoTimeoutMS
-	minMCPTaskTimeoutMS            = 1
-	defaultMCPTaskTimeoutMS        = defaultTaskTimeoutMS
-	maxMCPTaskTimeoutMS            = maxTaskTimeoutMS
 	minMCPTerminalLeaseSec         = 1
 	maxMCPTerminalLeaseSec         = 86400
 	mcpEchoToolTitle               = "Echo Message"
@@ -33,16 +30,13 @@ const (
 	ExportReturnSchemaObjectKey = "OBJECTKEY"
 )
 
-var mcpServerVersion = consoleVersion()
-
-type mcpEchoToolInput struct {
-	Message   string `json:"message"`
-	TimeoutMS *int   `json:"timeout_ms,omitempty"`
-}
-
-type mcpEchoToolOutput struct {
-	Message string `json:"message"`
-}
+type (
+	mcpEchoToolInput          = echoCommandRequest
+	mcpEchoToolOutput         = echoCommandResponse
+	mcpTerminalExecToolOutput = terminalCommandResponse
+	mcpComputerUseToolOutput  = computerUseResult
+	mcpExportFileToolInput    = mcpReadImageToolInput
+)
 
 type mcpPythonExecToolInput struct {
 	Code      string `json:"code"`
@@ -63,17 +57,6 @@ type mcpTerminalExecToolInput struct {
 	TimeoutMS       *int   `json:"timeout_ms,omitempty"`
 }
 
-type mcpTerminalExecToolOutput struct {
-	SessionID          string `json:"session_id"`
-	Created            bool   `json:"created"`
-	Stdout             string `json:"stdout"`
-	Stderr             string `json:"stderr"`
-	ExitCode           int    `json:"exit_code"`
-	StdoutTruncated    bool   `json:"stdout_truncated"`
-	StderrTruncated    bool   `json:"stderr_truncated"`
-	LeaseExpiresUnixMS int64  `json:"lease_expires_unix_ms"`
-}
-
 type mcpComputerUseToolInput struct {
 	Command   string  `json:"command"`
 	WorkerID  *string `json:"worker_id,omitempty"`
@@ -81,15 +64,7 @@ type mcpComputerUseToolInput struct {
 	RequestID string  `json:"request_id,omitempty"`
 }
 
-type mcpComputerUseToolOutput = computerUseResult
-
 type mcpReadImageToolInput struct {
-	SessionID string `json:"session_id"`
-	FilePath  string `json:"file_path"`
-	TimeoutMS *int   `json:"timeout_ms,omitempty"`
-}
-
-type mcpExportFileToolInput struct {
 	SessionID string `json:"session_id"`
 	FilePath  string `json:"file_path"`
 	TimeoutMS *int   `json:"timeout_ms,omitempty"`
@@ -131,7 +106,7 @@ var mcpEchoInputSchema = map[string]any{
 			"description": "Optional end-to-end dispatch timeout in milliseconds.",
 			"minimum":     minEchoTimeoutMS,
 			"maximum":     maxEchoTimeoutMS,
-			"default":     defaultMCPEchoTimeoutMS,
+			"default":     defaultEchoTimeoutMS,
 		},
 	},
 }
@@ -148,6 +123,14 @@ var mcpEchoOutputSchema = map[string]any{
 	},
 }
 
+var mcpTaskTimeoutMSProperty = map[string]any{
+	"type":        "integer",
+	"description": "Optional synchronous execution timeout in milliseconds for this tool call.",
+	"minimum":     1,
+	"maximum":     maxTaskTimeoutMS,
+	"default":     defaultTaskTimeoutMS,
+}
+
 var mcpPythonExecInputSchema = map[string]any{
 	"type":                 "object",
 	"additionalProperties": false,
@@ -157,13 +140,7 @@ var mcpPythonExecInputSchema = map[string]any{
 			"type":        "string",
 			"description": "Python source code to execute in the worker sandbox. Third-party packages cannot be installed at runtime; to use them you must declare dependencies via PEP 723 inline script metadata (a '# /// script' block at the top of the file) — this is the only supported mechanism. Empty or whitespace-only values are rejected.",
 		},
-		"timeout_ms": map[string]any{
-			"type":        "integer",
-			"description": "Optional synchronous execution timeout in milliseconds for this tool call.",
-			"minimum":     minMCPTaskTimeoutMS,
-			"maximum":     maxMCPTaskTimeoutMS,
-			"default":     defaultMCPTaskTimeoutMS,
-		},
+		"timeout_ms": mcpTaskTimeoutMSProperty,
 	},
 }
 
@@ -211,13 +188,7 @@ var mcpTerminalExecInputSchema = map[string]any{
 			"minimum":     minMCPTerminalLeaseSec,
 			"maximum":     maxMCPTerminalLeaseSec,
 		},
-		"timeout_ms": map[string]any{
-			"type":        "integer",
-			"description": "Optional synchronous execution timeout in milliseconds for this tool call.",
-			"minimum":     minMCPTaskTimeoutMS,
-			"maximum":     maxMCPTaskTimeoutMS,
-			"default":     defaultMCPTaskTimeoutMS,
-		},
+		"timeout_ms": mcpTaskTimeoutMSProperty,
 	},
 }
 
@@ -265,13 +236,7 @@ var mcpComputerUseInputSchema = map[string]any{
 			"type":        "string",
 			"description": "Optional caller-owned worker-sys ID. Omit it to return worker_list without executing a command.",
 		},
-		"timeout_ms": map[string]any{
-			"type":        "integer",
-			"description": "Optional synchronous execution timeout in milliseconds for this tool call.",
-			"minimum":     minMCPTaskTimeoutMS,
-			"maximum":     maxMCPTaskTimeoutMS,
-			"default":     defaultMCPTaskTimeoutMS,
-		},
+		"timeout_ms": mcpTaskTimeoutMSProperty,
 		"request_id": map[string]any{
 			"type":        "string",
 			"description": "Optional idempotency key scoped to the caller account.",
@@ -327,13 +292,7 @@ var mcpReadImageInputSchema = map[string]any{
 			"type":        "string",
 			"description": "Path to the file in the terminal session filesystem.",
 		},
-		"timeout_ms": map[string]any{
-			"type":        "integer",
-			"description": "Optional synchronous execution timeout in milliseconds for this tool call.",
-			"minimum":     minMCPTaskTimeoutMS,
-			"maximum":     maxMCPTaskTimeoutMS,
-			"default":     defaultMCPTaskTimeoutMS,
-		},
+		"timeout_ms": mcpTaskTimeoutMSProperty,
 	},
 }
 
@@ -350,13 +309,7 @@ var mcpExportFileInputSchema = map[string]any{
 			"type":        "string",
 			"description": "Path to the file in the terminal session filesystem.",
 		},
-		"timeout_ms": map[string]any{
-			"type":        "integer",
-			"description": "Optional synchronous execution timeout in milliseconds for this tool call.",
-			"minimum":     minMCPTaskTimeoutMS,
-			"maximum":     maxMCPTaskTimeoutMS,
-			"default":     defaultMCPTaskTimeoutMS,
-		},
+		"timeout_ms": mcpTaskTimeoutMSProperty,
 	},
 }
 
@@ -375,102 +328,32 @@ var mcpExportFileOutputSchemaFileName = map[string]any{
 	"description": "Original basename derived from file_path.",
 }
 
-// deepCopySchema returns a deep copy of a schema fragment represented as
-// map[string]any, []string, or []any. It is used to derive per-request
-// overrides without mutating the package-level schema vars.
-func deepCopySchema(src map[string]any) map[string]any {
-	if src == nil {
-		return nil
-	}
-	out := make(map[string]any, len(src))
-	for k, v := range src {
-		out[k] = deepCopyValue(v)
-	}
-	return out
-}
-
-func deepCopyValue(v any) any {
-	switch t := v.(type) {
-	case map[string]any:
-		return deepCopySchema(t)
-	case []string:
-		cp := make([]string, len(t))
-		copy(cp, t)
-		return cp
-	case []any:
-		cp := make([]any, len(t))
-		for i, item := range t {
-			cp[i] = deepCopyValue(item)
-		}
-		return cp
-	default:
-		return v
-	}
-}
-
-// applyToolDescriptionOverride returns the final Description string given a
-// default and an optional override pointer. Empty string is treated as invalid
-// (warn + fallback). A nil pointer means no override was requested.
-func applyToolDescriptionOverride(defaultValue string, override *string, logger *slog.Logger, toolName string) string {
+func applyToolStringOverride(field, defaultValue string, override *string, logger *slog.Logger, toolName string) string {
 	if override == nil {
 		return defaultValue
 	}
 	if *override == "" {
 		if logger != nil {
-			logger.Warn("ignoring empty MCP tool description override; falling back to default",
-				"tool", toolName)
+			logger.Warn("ignoring empty MCP tool "+field+" override; falling back to default", "tool", toolName)
 		}
 		return defaultValue
 	}
 	return *override
 }
 
-// applyToolNameOverride returns the final Name string given a default and an
-// optional override pointer. Empty strings or values not matching
-// mcpToolNamePattern fall back to defaultValue with a warn log. A nil pointer
-// means no override was requested.
-//
-// Conflict-against-other-tools (override duplicating another tool's exposed
-// name or built-in default) is enforced one layer up by the handler-level
-// resolveExposedName closure, which has visibility into the full tool catalog.
 func applyToolNameOverride(defaultValue string, override *string, logger *slog.Logger, toolName string) string {
-	if override == nil {
-		return defaultValue
-	}
-	if *override == "" {
-		if logger != nil {
-			logger.Warn("ignoring empty MCP tool name override; falling back to default",
-				"tool", toolName)
-		}
-		return defaultValue
-	}
-	if !mcpToolNamePattern.MatchString(*override) {
+	value := applyToolStringOverride("name", defaultValue, override, logger, toolName)
+	if value != defaultValue && !mcpToolNamePattern.MatchString(value) {
 		if logger != nil {
 			logger.Warn("ignoring invalid MCP tool name override; must match ^[a-zA-Z0-9_-]{1,64}$",
-				"tool", toolName, "override", *override)
+				"tool", toolName, "override", value)
 		}
 		return defaultValue
 	}
-	return *override
+	return value
 }
 
-// applyToolTitleOverride mirrors applyToolDescriptionOverride for the Title
-// field. Empty string is treated as invalid.
-func applyToolTitleOverride(defaultValue string, override *string, logger *slog.Logger, toolName string) string {
-	if override == nil {
-		return defaultValue
-	}
-	if *override == "" {
-		if logger != nil {
-			logger.Warn("ignoring empty MCP tool title override; falling back to default",
-				"tool", toolName)
-		}
-		return defaultValue
-	}
-	return *override
-}
-
-// applyInputSchemaOverride returns a deep-copied input schema with per-param
+// applyInputSchemaOverride returns a copied input schema with per-param
 // descriptions overridden. For params whose override is an empty string, the
 // property is removed from `properties` and `required`, and `additionalProperties`
 // is flipped to true so that clients may still transmit the field without being
@@ -485,7 +368,6 @@ func applyInputSchemaOverride(base map[string]any, paramOverrides map[string]*st
 	if len(paramOverrides) == 0 {
 		return base
 	}
-	// Pre-scan to see if anything matters; avoids an unnecessary deep copy.
 	properties, _ := base["properties"].(map[string]any)
 	anyHit := false
 	for name := range paramOverrides {
@@ -498,9 +380,11 @@ func applyInputSchemaOverride(base map[string]any, paramOverrides map[string]*st
 		return base
 	}
 
-	out := deepCopySchema(base)
-	outProps, _ := out["properties"].(map[string]any)
-	outRequired, _ := out["required"].([]string)
+	out := maps.Clone(base)
+	outProps := maps.Clone(properties)
+	out["properties"] = outProps
+	rawRequired, _ := out["required"].([]string)
+	outRequired := slices.Clone(rawRequired)
 	hiddenAny := false
 
 	for name, val := range paramOverrides {
@@ -508,27 +392,13 @@ func applyInputSchemaOverride(base map[string]any, paramOverrides map[string]*st
 			continue
 		}
 		if _, exists := outProps[name]; !exists {
-			// Catalog/schema mismatch; skip silently.
 			continue
 		}
 		if *val == "" {
-			// Hide: remove from properties and required.
-			wasRequired := false
-			for _, r := range outRequired {
-				if r == name {
-					wasRequired = true
-					break
-				}
-			}
+			wasRequired := slices.Contains(outRequired, name)
 			delete(outProps, name)
 			if wasRequired {
-				filtered := make([]string, 0, len(outRequired))
-				for _, r := range outRequired {
-					if r != name {
-						filtered = append(filtered, r)
-					}
-				}
-				outRequired = filtered
+				outRequired = slices.DeleteFunc(outRequired, func(r string) bool { return r == name })
 			}
 			if logger != nil {
 				logger.Warn("hiding MCP tool parameter from inputSchema; HTTP callers may still pass it",
@@ -537,15 +407,15 @@ func applyInputSchemaOverride(base map[string]any, paramOverrides map[string]*st
 			hiddenAny = true
 			continue
 		}
-		// Override description in place.
 		propMap, ok := outProps[name].(map[string]any)
 		if !ok {
 			continue
 		}
-		propMap["description"] = *val
+		clonedProp := maps.Clone(propMap)
+		clonedProp["description"] = *val
+		outProps[name] = clonedProp
 	}
 
-	// Write back required (may have shrunk).
 	if _, has := out["required"]; has {
 		if len(outRequired) == 0 {
 			delete(out, "required")
@@ -560,36 +430,26 @@ func applyInputSchemaOverride(base map[string]any, paramOverrides map[string]*st
 }
 
 func exportFileOutputSchemaForMode(schema string) map[string]any {
+	allProps := map[string]any{
+		"signed_url": mcpExportFileOutputSchemaSignedURL,
+		"object_key": mcpExportFileOutputSchemaObjectKey,
+		"filename":   mcpExportFileOutputSchemaFileName,
+	}
+	fields := []string{"signed_url", "object_key", "filename"}
 	switch schema {
 	case ExportReturnSchemaSignedURL:
-		return map[string]any{
-			"type":                 "object",
-			"additionalProperties": false,
-			"required":             []string{"signed_url"},
-			"properties": map[string]any{
-				"signed_url": mcpExportFileOutputSchemaSignedURL,
-			},
-		}
+		fields = []string{"signed_url"}
 	case ExportReturnSchemaObjectKey:
-		return map[string]any{
-			"type":                 "object",
-			"additionalProperties": false,
-			"required":             []string{"object_key", "filename"},
-			"properties": map[string]any{
-				"object_key": mcpExportFileOutputSchemaObjectKey,
-				"filename":   mcpExportFileOutputSchemaFileName,
-			},
-		}
-	default:
-		return map[string]any{
-			"type":                 "object",
-			"additionalProperties": false,
-			"required":             []string{"signed_url", "object_key", "filename"},
-			"properties": map[string]any{
-				"signed_url": mcpExportFileOutputSchemaSignedURL,
-				"object_key": mcpExportFileOutputSchemaObjectKey,
-				"filename":   mcpExportFileOutputSchemaFileName,
-			},
-		}
+		fields = []string{"object_key", "filename"}
+	}
+	props := make(map[string]any, len(fields))
+	for _, f := range fields {
+		props[f] = allProps[f]
+	}
+	return map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"required":             fields,
+		"properties":           props,
 	}
 }

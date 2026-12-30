@@ -1,25 +1,34 @@
 <script setup lang="ts">
-import AppButton from '@/components/ui/AppButton.vue'
+import { computed } from 'vue'
 
-withDefaults(
+import AppButton from '@/components/ui/AppButton.vue'
+import { formatDateTime } from '@/utils/datetime'
+
+const props = withDefaults(
   defineProps<{
     eyebrow: string
     title: string
     loading?: boolean
-    refreshLabel?: string
     /** Hides the refresh control for pages without a remote data source. */
     hideRefresh?: boolean
-    /** Formatted timestamp of the last successful refresh. */
-    refreshedAtText?: string
+    /** Timestamp of the last successful refresh; omit to hide the refresh footer. */
+    refreshedAt?: Date | null
   }>(),
   {
     loading: false,
-    refreshLabel: 'Refresh',
     hideRefresh: false,
+    refreshedAt: undefined,
   },
 )
 
 const emit = defineEmits<{ refresh: [] }>()
+
+const refreshedAtText = computed(() => {
+  if (props.refreshedAt === undefined) {
+    return undefined
+  }
+  return props.refreshedAt ? formatDateTime(props.refreshedAt.toISOString()) : 'never'
+})
 </script>
 
 <template>
@@ -46,10 +55,10 @@ const emit = defineEmits<{ refresh: [] }>()
           variant="primary"
           icon="refresh"
           :loading="loading"
-          :aria-label="refreshLabel"
+          aria-label="Refresh"
           @click="emit('refresh')"
         >
-          {{ loading ? 'Refreshing...' : refreshLabel }}
+          {{ loading ? 'Refreshing...' : 'Refresh' }}
         </AppButton>
       </div>
     </header>

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -22,46 +23,59 @@ func invalidParamsError(message string) error {
 	}
 }
 
-func mapMCPToolEchoError(err error) error {
+func classifyEchoError(err error) (int, string) {
 	var commandErr *grpcserver.CommandExecutionError
 	switch {
 	case errors.Is(err, grpcserver.ErrNoWorkerCapacity):
-		return errors.New("no online worker capacity for requested capability")
+		return http.StatusTooManyRequests, "no online worker capacity for requested capability"
 	case errors.Is(err, grpcserver.ErrNoEchoWorker):
-		return errors.New("no online worker supports echo")
-	case errors.Is(err, grpcserver.ErrEchoTimeout):
-		return errors.New("echo command timed out")
+		return http.StatusServiceUnavailable, "no online worker supports echo"
+	case errors.Is(err, grpcserver.ErrEchoTimeout), errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "echo command timed out"
 	case errors.As(err, &commandErr):
-		return errors.New(commandErr.Error())
-	case errors.Is(err, context.DeadlineExceeded):
-		return errors.New("echo command timed out")
+		return http.StatusBadGateway, commandErr.Error()
 	default:
-		return errors.New("failed to execute echo command")
+		return http.StatusBadGateway, "failed to execute echo command"
 	}
 }
 
-func mapMCPToolTaskSubmitError(err error) error {
+func classifyTaskSubmitError(err error) (int, string) {
 	var commandErr *grpcserver.CommandExecutionError
 	switch {
 	case errors.Is(err, grpcserver.ErrTaskRequestInProgress):
-		return errors.New("task request already in progress")
+		return http.StatusConflict, "task request already in progress"
 	case errors.Is(err, grpcserver.ErrNoCapabilityWorker):
-		return errors.New("no online worker supports requested capability")
+		return http.StatusServiceUnavailable, "no online worker supports requested capability"
 	case errors.Is(err, grpcserver.ErrTargetWorkerOffline):
-		return errors.New(grpcserver.ErrTargetWorkerOffline.Error())
+		return http.StatusServiceUnavailable, grpcserver.ErrTargetWorkerOffline.Error()
 	case errors.Is(err, grpcserver.ErrTargetWorkerCapabilityUnavailable):
-		return errors.New(grpcserver.ErrTargetWorkerCapabilityUnavailable.Error())
+		return http.StatusServiceUnavailable, grpcserver.ErrTargetWorkerCapabilityUnavailable.Error()
 	case errors.Is(err, grpcserver.ErrNoWorkerCapacity):
-		return errors.New("no online worker capacity for requested capability")
+		return http.StatusTooManyRequests, "no online worker capacity for requested capability"
 	case errors.As(err, &commandErr):
-		return errors.New(commandErr.Error())
+		if strings.EqualFold(strings.TrimSpace(commandErr.Code), terminalExecSessionUnavailableCode) {
+			return http.StatusServiceUnavailable, commandErr.Error()
+		}
+		return http.StatusBadGateway, commandErr.Error()
 	case errors.Is(err, context.DeadlineExceeded):
-		return errors.New("task timed out")
+		return http.StatusGatewayTimeout, "task timed out"
 	case status.Code(err) == codes.InvalidArgument:
-		return errors.New(status.Convert(err).Message())
+		return http.StatusBadRequest, status.Convert(err).Message()
+	case status.Code(err) == codes.PermissionDenied:
+		return http.StatusForbidden, status.Convert(err).Message()
 	default:
-		return errors.New("failed to submit task")
+		return http.StatusBadGateway, "failed to submit task"
 	}
+}
+
+func mapMCPToolEchoError(err error) error {
+	_, msg := classifyEchoError(err)
+	return errors.New(msg)
+}
+
+func mapMCPToolTaskSubmitError(err error) error {
+	_, msg := classifyTaskSubmitError(err)
+	return errors.New(msg)
 }
 
 func formatTaskFailureError(task grpcserver.TaskSnapshot) error {

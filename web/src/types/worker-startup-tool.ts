@@ -17,15 +17,12 @@ export interface WorkerStartupBaseConfig {
   callTimeoutSec: number
   binaryPath: string
   nodeName: string
-  labelsText: string
 }
 
-export interface WorkerDockerStartupConfig extends WorkerStartupBaseConfig {
-  pythonExecDockerImage: string
+export interface WorkerSandboxStartupConfig extends WorkerStartupBaseConfig {
   pythonExecMemoryMib: number
   pythonExecCpus: number
   pythonExecMaxProcesses: number
-  terminalExecDockerImage: string
   terminalExecMemoryMib: number
   terminalExecCpus: number
   terminalExecMaxProcesses: number
@@ -36,21 +33,15 @@ export interface WorkerDockerStartupConfig extends WorkerStartupBaseConfig {
   terminalExportMaxBytes: number
 }
 
-export interface WorkerBoxliteStartupConfig extends WorkerStartupBaseConfig {
+export interface WorkerDockerStartupConfig extends WorkerSandboxStartupConfig {
+  pythonExecDockerImage: string
+  terminalExecDockerImage: string
+}
+
+export interface WorkerBoxliteStartupConfig extends WorkerSandboxStartupConfig {
   boxliteHome: string
   pythonExecBoxliteImage: string
-  pythonExecMemoryMib: number
-  pythonExecCpus: number
-  pythonExecMaxProcesses: number
   terminalExecBoxliteImage: string
-  terminalExecMemoryMib: number
-  terminalExecCpus: number
-  terminalExecMaxProcesses: number
-  terminalLeaseMinSec: number
-  terminalLeaseMaxSec: number
-  terminalLeaseDefaultSec: number
-  terminalOutputLimitBytes: number
-  terminalExportMaxBytes: number
 }
 
 export interface WorkerSysStartupConfig extends WorkerStartupBaseConfig {

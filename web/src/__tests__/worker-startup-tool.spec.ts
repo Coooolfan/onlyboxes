@@ -1,3 +1,4 @@
+import { nextTick, reactive } from 'vue'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -7,6 +8,7 @@ import {
   createDefaultWorkerBoxliteStartupConfig,
   createDefaultWorkerDockerStartupConfig,
   createDefaultWorkerSysStartupConfig,
+  useTerminalLeaseClamp,
   useWorkerStartupTool,
 } from '@/composables/useWorkerStartupTool'
 
@@ -39,14 +41,12 @@ describe('worker startup tool command builder', () => {
     expect(result.command).toContain("'./onlyboxes-worker-docker'")
   })
 
-  it('renders a config.toml with typed values and a labels table', () => {
+  it('renders a config.toml with typed values', () => {
     const config = createDefaultWorkerDockerStartupConfig()
     config.workerID = 'node-docker-1'
     config.workerSecret = 'secret-docker-1'
     config.consoleInsecure = true
     config.nodeName = 'edge-1'
-    config.labelsText =
-      'region=cn\nowner=team-a\napp.kubernetes.io/name=demo\ndescription=gpu,shared'
     config.pythonExecMemoryMib = 512
 
     const result = buildWorkerDockerStartupCommand(config)
@@ -59,13 +59,6 @@ describe('worker startup tool command builder', () => {
     expect(result.configToml).toContain('heartbeat_interval_sec = 5')
     expect(result.configToml).toContain('python_exec_memory_mib = 512')
     expect(result.configToml).toContain('node_name = "edge-1"')
-    expect(result.configToml).toContain('[labels]')
-    expect(result.configToml).toContain('region = "cn"')
-    expect(result.configToml).toContain('owner = "team-a"')
-    expect(result.configToml).toContain('"app.kubernetes.io/name" = "demo"')
-    expect(result.configToml).toContain('description = "gpu,shared"')
-    expect(result.configToml).not.toContain('app.kubernetes.io/name = "demo"')
-    expect(result.configToml).not.toContain('labels = ')
   })
 
   it('renders worker-sys list values as config.toml arrays', () => {
@@ -223,6 +216,23 @@ describe('worker startup tool command builder', () => {
     expect(result.errors).toContain('WORKER_SECRET is required.')
   })
 
+  it('rejects non-finite numeric fields', () => {
+    const config = createDefaultWorkerDockerStartupConfig()
+    config.workerID = 'node-docker-1'
+    config.workerSecret = 'secret-docker-1'
+    config.heartbeatIntervalSec = Number.NaN
+    config.pythonExecCpus = Number.POSITIVE_INFINITY
+    config.terminalExportMaxBytes = Number.NaN
+
+    const result = buildWorkerDockerStartupCommand(config)
+
+    expect(result.errors).toContain('WORKER_HEARTBEAT_INTERVAL_SEC must be a positive integer.')
+    expect(result.errors).toContain('WORKER_PYTHON_EXEC_CPUS must be a positive number.')
+    expect(result.errors).toContain(
+      'WORKER_TERMINAL_EXPORT_MAX_BYTES must be a non-negative integer.',
+    )
+  })
+
   it('adds warning in allow_all mode', () => {
     const config = createDefaultWorkerSysStartupConfig()
     config.workerID = 'node-sys-1'
@@ -296,5 +306,46 @@ describe('useWorkerStartupTool with initial values', () => {
     expect(workerKind.value).toBe('worker-docker')
     expect(workerDockerConfig.workerID).toBe('')
     expect(workerDockerConfig.workerSecret).toBe('')
+  })
+})
+
+describe('useTerminalLeaseClamp', () => {
+  it('does not modify default or max when min or max is cleared to NaN', async () => {
+    const config = reactive({
+      terminalLeaseMinSec: 60,
+      terminalLeaseMaxSec: 1800,
+      terminalLeaseDefaultSec: 300,
+    })
+    useTerminalLeaseClamp(config)
+
+    config.terminalLeaseMinSec = Number.NaN
+    await nextTick()
+    expect(config.terminalLeaseMaxSec).toBe(1800)
+    expect(config.terminalLeaseDefaultSec).toBe(300)
+
+    config.terminalLeaseMinSec = 60
+    config.terminalLeaseMaxSec = Number.NaN
+    await nextTick()
+    expect(config.terminalLeaseMinSec).toBe(60)
+    expect(config.terminalLeaseDefaultSec).toBe(300)
+  })
+
+  it('clamps max and default when min/max are valid positive numbers', async () => {
+    const config = reactive({
+      terminalLeaseMinSec: 60,
+      terminalLeaseMaxSec: 1800,
+      terminalLeaseDefaultSec: 300,
+    })
+    useTerminalLeaseClamp(config)
+
+    config.terminalLeaseMaxSec = 120
+    await nextTick()
+    expect(config.terminalLeaseDefaultSec).toBe(120)
+
+    config.terminalLeaseMinSec = 240
+    await nextTick()
+    expect(config.terminalLeaseMaxSec).toBe(240)
+    await nextTick()
+    expect(config.terminalLeaseDefaultSec).toBe(240)
   })
 })

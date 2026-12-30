@@ -87,7 +87,7 @@ scripts/dev.sh stop public-preview
 
 域名、监听端口和 Docker 网络等本机覆盖项写入 `scripts/public-preview.env`。渲染后的 Nginx 配置位于 `scripts/.dev/public-preview-nginx.conf`，两者均不入库。Nginx 与 Console 使用相同的 `CONSOLE_PROXY_INTERNAL_AUTH_TOKEN`。
 
-启动顺序固定为 Console → Worker 凭据检查/创建 → Worker → Nginx。macOS 上 Worker 在 OrbStack Linux VM 中运行；Linux 默认原生运行。内部适配器 `scripts/dev-public-preview.sh` 只供 `dev.sh` 调用，不是开发者入口。
+启动顺序固定为 Console → Worker 凭据检查/创建 → Worker → Nginx。macOS 上 Worker 在 OrbStack Linux VM 中运行；Linux 默认原生运行。
 
 ### 说明
 

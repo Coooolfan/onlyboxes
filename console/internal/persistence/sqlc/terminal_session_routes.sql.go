@@ -24,16 +24,17 @@ func (q *Queries) DeleteExpiredTerminalSessionRoutes(ctx context.Context, leaseE
 
 const deleteTerminalSessionRouteBySessionAndNode = `-- name: DeleteTerminalSessionRouteBySessionAndNode :execrows
 DELETE FROM terminal_session_routes
-WHERE scoped_session_id = ? AND node_id = ?
+WHERE owner_id = ? AND session_id = ? AND node_id = ?
 `
 
 type DeleteTerminalSessionRouteBySessionAndNodeParams struct {
-	ScopedSessionID string `json:"scoped_session_id"`
-	NodeID          string `json:"node_id"`
+	OwnerID   string `json:"owner_id"`
+	SessionID string `json:"session_id"`
+	NodeID    string `json:"node_id"`
 }
 
 func (q *Queries) DeleteTerminalSessionRouteBySessionAndNode(ctx context.Context, arg DeleteTerminalSessionRouteBySessionAndNodeParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, deleteTerminalSessionRouteBySessionAndNode, arg.ScopedSessionID, arg.NodeID)
+	result, err := q.db.ExecContext(ctx, deleteTerminalSessionRouteBySessionAndNode, arg.OwnerID, arg.SessionID, arg.NodeID)
 	if err != nil {
 		return 0, err
 	}
@@ -53,24 +54,31 @@ func (q *Queries) DeleteTerminalSessionRoutesByNode(ctx context.Context, nodeID 
 	return result.RowsAffected()
 }
 
-const getTerminalSessionRouteBySession = `-- name: GetTerminalSessionRouteBySession :one
+const getTerminalSessionRouteByOwnerAndSession = `-- name: GetTerminalSessionRouteByOwnerAndSession :one
 SELECT
-    scoped_session_id,
+    owner_id,
+    session_id,
     node_id,
     lease_expires_unix_ms,
     last_used_unix_ms,
     created_at_unix_ms,
     updated_at_unix_ms
 FROM terminal_session_routes
-WHERE scoped_session_id = ?
+WHERE owner_id = ? AND session_id = ?
 LIMIT 1
 `
 
-func (q *Queries) GetTerminalSessionRouteBySession(ctx context.Context, scopedSessionID string) (TerminalSessionRoute, error) {
-	row := q.db.QueryRowContext(ctx, getTerminalSessionRouteBySession, scopedSessionID)
+type GetTerminalSessionRouteByOwnerAndSessionParams struct {
+	OwnerID   string `json:"owner_id"`
+	SessionID string `json:"session_id"`
+}
+
+func (q *Queries) GetTerminalSessionRouteByOwnerAndSession(ctx context.Context, arg GetTerminalSessionRouteByOwnerAndSessionParams) (TerminalSessionRoute, error) {
+	row := q.db.QueryRowContext(ctx, getTerminalSessionRouteByOwnerAndSession, arg.OwnerID, arg.SessionID)
 	var i TerminalSessionRoute
 	err := row.Scan(
-		&i.ScopedSessionID,
+		&i.OwnerID,
+		&i.SessionID,
 		&i.NodeID,
 		&i.LeaseExpiresUnixMs,
 		&i.LastUsedUnixMs,
@@ -82,19 +90,25 @@ func (q *Queries) GetTerminalSessionRouteBySession(ctx context.Context, scopedSe
 
 const listActiveTerminalSessionRoutes = `-- name: ListActiveTerminalSessionRoutes :many
 SELECT
-    scoped_session_id,
+    owner_id,
+    session_id,
     node_id,
     lease_expires_unix_ms,
     last_used_unix_ms,
     created_at_unix_ms,
     updated_at_unix_ms
 FROM terminal_session_routes
-WHERE lease_expires_unix_ms > ?
-ORDER BY node_id ASC, scoped_session_id ASC
+WHERE (?1 = '' OR owner_id = ?1) AND lease_expires_unix_ms > ?2
+ORDER BY created_at_unix_ms DESC, owner_id ASC, session_id ASC
 `
 
-func (q *Queries) ListActiveTerminalSessionRoutes(ctx context.Context, leaseExpiresUnixMs int64) ([]TerminalSessionRoute, error) {
-	rows, err := q.db.QueryContext(ctx, listActiveTerminalSessionRoutes, leaseExpiresUnixMs)
+type ListActiveTerminalSessionRoutesParams struct {
+	OwnerID            string `json:"owner_id"`
+	LeaseExpiresUnixMs int64  `json:"lease_expires_unix_ms"`
+}
+
+func (q *Queries) ListActiveTerminalSessionRoutes(ctx context.Context, arg ListActiveTerminalSessionRoutesParams) ([]TerminalSessionRoute, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveTerminalSessionRoutes, arg.OwnerID, arg.LeaseExpiresUnixMs)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +117,8 @@ func (q *Queries) ListActiveTerminalSessionRoutes(ctx context.Context, leaseExpi
 	for rows.Next() {
 		var i TerminalSessionRoute
 		if err := rows.Scan(
-			&i.ScopedSessionID,
+			&i.OwnerID,
+			&i.SessionID,
 			&i.NodeID,
 			&i.LeaseExpiresUnixMs,
 			&i.LastUsedUnixMs,
@@ -123,16 +138,128 @@ func (q *Queries) ListActiveTerminalSessionRoutes(ctx context.Context, leaseExpi
 	return items, nil
 }
 
-const upsertTerminalSessionRoute = `-- name: UpsertTerminalSessionRoute :execrows
-INSERT INTO terminal_session_routes (
-    scoped_session_id,
+const listActiveTerminalSessionRoutesByNode = `-- name: ListActiveTerminalSessionRoutesByNode :many
+SELECT
+    owner_id,
+    session_id,
     node_id,
     lease_expires_unix_ms,
     last_used_unix_ms,
     created_at_unix_ms,
     updated_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?)
-ON CONFLICT(scoped_session_id) DO UPDATE SET
+FROM terminal_session_routes
+WHERE node_id = ? AND lease_expires_unix_ms > ?
+ORDER BY owner_id ASC, session_id ASC
+`
+
+type ListActiveTerminalSessionRoutesByNodeParams struct {
+	NodeID             string `json:"node_id"`
+	LeaseExpiresUnixMs int64  `json:"lease_expires_unix_ms"`
+}
+
+func (q *Queries) ListActiveTerminalSessionRoutesByNode(ctx context.Context, arg ListActiveTerminalSessionRoutesByNodeParams) ([]TerminalSessionRoute, error) {
+	rows, err := q.db.QueryContext(ctx, listActiveTerminalSessionRoutesByNode, arg.NodeID, arg.LeaseExpiresUnixMs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []TerminalSessionRoute
+	for rows.Next() {
+		var i TerminalSessionRoute
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.SessionID,
+			&i.NodeID,
+			&i.LeaseExpiresUnixMs,
+			&i.LastUsedUnixMs,
+			&i.CreatedAtUnixMs,
+			&i.UpdatedAtUnixMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const touchTerminalSessionRouteLastUsed = `-- name: TouchTerminalSessionRouteLastUsed :execrows
+UPDATE terminal_session_routes
+SET last_used_unix_ms = MAX(last_used_unix_ms, ?),
+    updated_at_unix_ms = MAX(updated_at_unix_ms, ?)
+WHERE owner_id = ? AND session_id = ? AND node_id = ?
+`
+
+type TouchTerminalSessionRouteLastUsedParams struct {
+	LastUsedUnixMs  int64  `json:"last_used_unix_ms"`
+	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
+	OwnerID         string `json:"owner_id"`
+	SessionID       string `json:"session_id"`
+	NodeID          string `json:"node_id"`
+}
+
+func (q *Queries) TouchTerminalSessionRouteLastUsed(ctx context.Context, arg TouchTerminalSessionRouteLastUsedParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, touchTerminalSessionRouteLastUsed,
+		arg.LastUsedUnixMs,
+		arg.UpdatedAtUnixMs,
+		arg.OwnerID,
+		arg.SessionID,
+		arg.NodeID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const updateTerminalSessionRouteLease = `-- name: UpdateTerminalSessionRouteLease :execrows
+UPDATE terminal_session_routes
+SET lease_expires_unix_ms = MAX(lease_expires_unix_ms, ?),
+    last_used_unix_ms = MAX(last_used_unix_ms, ?),
+    updated_at_unix_ms = MAX(updated_at_unix_ms, ?)
+WHERE owner_id = ? AND session_id = ? AND node_id = ?
+`
+
+type UpdateTerminalSessionRouteLeaseParams struct {
+	LeaseExpiresUnixMs int64  `json:"lease_expires_unix_ms"`
+	LastUsedUnixMs     int64  `json:"last_used_unix_ms"`
+	UpdatedAtUnixMs    int64  `json:"updated_at_unix_ms"`
+	OwnerID            string `json:"owner_id"`
+	SessionID          string `json:"session_id"`
+	NodeID             string `json:"node_id"`
+}
+
+func (q *Queries) UpdateTerminalSessionRouteLease(ctx context.Context, arg UpdateTerminalSessionRouteLeaseParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateTerminalSessionRouteLease,
+		arg.LeaseExpiresUnixMs,
+		arg.LastUsedUnixMs,
+		arg.UpdatedAtUnixMs,
+		arg.OwnerID,
+		arg.SessionID,
+		arg.NodeID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const upsertTerminalSessionRoute = `-- name: UpsertTerminalSessionRoute :execrows
+INSERT INTO terminal_session_routes (
+    owner_id,
+    session_id,
+    node_id,
+    lease_expires_unix_ms,
+    last_used_unix_ms,
+    created_at_unix_ms,
+    updated_at_unix_ms
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(owner_id, session_id) DO UPDATE SET
     lease_expires_unix_ms = MAX(terminal_session_routes.lease_expires_unix_ms, excluded.lease_expires_unix_ms),
     last_used_unix_ms = MAX(terminal_session_routes.last_used_unix_ms, excluded.last_used_unix_ms),
     updated_at_unix_ms = MAX(terminal_session_routes.updated_at_unix_ms, excluded.updated_at_unix_ms)
@@ -140,7 +267,8 @@ WHERE terminal_session_routes.node_id = excluded.node_id
 `
 
 type UpsertTerminalSessionRouteParams struct {
-	ScopedSessionID    string `json:"scoped_session_id"`
+	OwnerID            string `json:"owner_id"`
+	SessionID          string `json:"session_id"`
 	NodeID             string `json:"node_id"`
 	LeaseExpiresUnixMs int64  `json:"lease_expires_unix_ms"`
 	LastUsedUnixMs     int64  `json:"last_used_unix_ms"`
@@ -150,7 +278,8 @@ type UpsertTerminalSessionRouteParams struct {
 
 func (q *Queries) UpsertTerminalSessionRoute(ctx context.Context, arg UpsertTerminalSessionRouteParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, upsertTerminalSessionRoute,
-		arg.ScopedSessionID,
+		arg.OwnerID,
+		arg.SessionID,
 		arg.NodeID,
 		arg.LeaseExpiresUnixMs,
 		arg.LastUsedUnixMs,

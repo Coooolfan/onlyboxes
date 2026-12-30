@@ -2,6 +2,7 @@ import { fireEvent, render, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import { WebsiteApp } from '../../../app/WebsiteApp'
+import { mockClipboard } from '../../../test/clipboard'
 
 function renderRoutes(initialEntry: string) {
   return render(
@@ -11,26 +12,10 @@ function renderRoutes(initialEntry: string) {
   )
 }
 
-function mockClipboard(writeText: ReturnType<typeof vi.fn>) {
-  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
-  Object.defineProperty(navigator, 'clipboard', {
-    configurable: true,
-    value: { writeText },
-  })
-
-  return () => {
-    if (originalClipboard) {
-      Object.defineProperty(navigator, 'clipboard', originalClipboard)
-    } else {
-      Reflect.deleteProperty(navigator, 'clipboard')
-    }
-  }
-}
-
 describe('community menu', () => {
   it('opens community actions on the homepage and copies the QQ group number', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
-    const restoreClipboard = mockClipboard(writeText)
+    const clipboard = mockClipboard(writeText)
 
     try {
       const view = renderRoutes('/')
@@ -50,7 +35,7 @@ describe('community menu', () => {
       fireEvent.keyDown(document, { key: 'Escape' })
       expect(view.queryByRole('link', { name: /Discord/ })).not.toBeInTheDocument()
     } finally {
-      restoreClipboard()
+      clipboard.restore()
     }
   })
 

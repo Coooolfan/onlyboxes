@@ -762,14 +762,14 @@ Worker 类型：
 
 | 接口 | 行为 |
 | --- | --- |
-| `POST /api/v1/volumes` | 请求体为 `{"volume_id":"project"}`。创建中返回 `202`，已就绪返回 `200`。卷创建中或就绪后重复提交会返回现有卷。卷删除中返回 `409 volume_not_ready`。响应的 `Location` 指向详情。 |
+| `POST /api/v1/volumes` | 请求体为 `{"volume_id":"project"}`。创建中返回 `202`，已就绪返回 `200`。卷创建中或就绪后重复提交会返回现有卷。卷处于 `deleting` 或 `recovery_required` 时返回 `409 volume_not_ready`。响应的 `Location` 指向详情。 |
 | `GET /api/v1/volumes` | 按卷名排序，返回 `items`、`total`、`page` 和 `page_size`。页码默认 `1`，每页默认 `20`，最大 `100`。 |
 | `GET /api/v1/volumes/{volume_id}` | 返回卷详情。卷不存在或属于其他账号时返回 `404`。 |
 | `DELETE /api/v1/volumes/{volume_id}` | 删除空闲卷及其数据。接受删除后返回 `202` 和详情 URL，清理完成后详情返回 `404`。 |
 
-`volume_id` 区分大小写，长度为 1 至 256，首字符为英文字母或数字，其余字符还可以使用 `.`、`_`、`:` 和 `-`。容量由 Console 的 `CONSOLE_VOLUME_SIZE` 固定。详情包含 `volume_id`、`status`、`created_at` 和 `updated_at`。状态为 `creating`、`ready` 或 `deleting`，卷就绪后返回 `size_bytes`。详情中的 `error_code` 表示最近一次后台操作失败的原因。如果执行操作的 Worker 已移除且结果不明，Console 暂停重试并返回 `volume_manual_recovery_required`。
+`volume_id` 区分大小写，长度为 1 至 256，首字符为英文字母或数字，其余字符还可以使用 `.`、`_`、`:` 和 `-`。容量由 Console 的 `CONSOLE_VOLUME_SIZE` 固定。详情包含 `volume_id`、`status`、`created_at` 和 `updated_at`。状态为 `creating`、`ready`、`deleting` 或 `recovery_required`，卷就绪后返回 `size_bytes`。详情中的 `error_code` 表示最近一次后台操作失败的原因。如果执行操作的 Worker 已移除且结果不明，Console 会将卷标记为 `recovery_required`、暂停重试，并在 `error_code` 中返回 `volume_manual_recovery_required`。
 
-删除时，卷仍被占用返回 `409 volume_in_use`，仍在创建返回 `409 volume_not_ready`，无法确认存储已释放返回 `503 volume_unavailable`。卷进入 `deleting` 后停止接受新挂载。桶开启版本管理时，历史对象版本遵循桶的保留策略。
+删除时，卷仍被占用返回 `409 volume_in_use`，卷处于 `creating` 或 `recovery_required` 返回 `409 volume_not_ready`，无法确认存储已释放返回 `503 volume_unavailable`。卷仅在 `ready` 状态下接受新挂载，处于 `deleting` 或 `recovery_required` 时停止接受新挂载。桶开启版本管理时，历史对象版本遵循桶的保留策略。
 
 ---
 

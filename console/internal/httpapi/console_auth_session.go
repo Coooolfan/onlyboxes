@@ -7,178 +7,210 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 )
 
-func (a *ConsoleAuth) createSession(account SessionAccount) (string, time.Time, error) {
+func (a *ConsoleAuth) hashSessionID(rawSessionID string) (string, error) {
+	trimmed := strings.TrimSpace(rawSessionID)
+	if trimmed == "" {
+		return "", nil
+	}
+	if a == nil || a.db == nil || a.db.Hasher == nil {
+		return "", ErrConsoleQueriesRequired
+	}
+	hashed := a.db.Hasher.Hash(trimmed)
+	if hashed == "" {
+		return "", ErrConsoleQueriesRequired
+	}
+	return hashed, nil
+}
+
+func (a *ConsoleAuth) newSessionToken(now time.Time) (string, string, time.Time, error) {
 	sessionID, err := randomHex(32)
+	if err != nil {
+		return "", "", time.Time{}, err
+	}
+	hashedSessionID, err := a.hashSessionID(sessionID)
+	if err != nil {
+		return "", "", time.Time{}, err
+	}
+	return sessionID, hashedSessionID, now.Add(dashboardSessionTTL), nil
+}
+
+func (a *ConsoleAuth) createSession(ctx context.Context, account SessionAccount) (string, time.Time, error) {
+	if a == nil || a.queries == nil {
+		return "", time.Time{}, ErrConsoleQueriesRequired
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	accountID := strings.TrimSpace(account.AccountID)
+	if accountID == "" {
+		return "", time.Time{}, errAccountNotFound
+	}
+	now := nowFrom(a.nowFn)
+	sessionID, hashedSessionID, expiresAt, err := a.newSessionToken(now)
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	now := time.Now()
-	if a != nil && a.nowFn != nil {
-		now = a.nowFn()
-	}
-	expiresAt := now.Add(dashboardSessionTTL)
 
-	a.sessionMu.Lock()
-	defer a.sessionMu.Unlock()
-	a.sessions[sessionID] = accountSessionState{
-		Account:   account,
-		ExpiresAt: expiresAt,
+	_, _ = a.queries.DeleteExpiredDashboardSessions(ctx, now.UnixMilli())
+	if err := a.queries.InsertDashboardSession(ctx, sqlc.InsertDashboardSessionParams{
+		SessionID:       hashedSessionID,
+		AccountID:       accountID,
+		ExpiresAtUnixMs: expiresAt.UnixMilli(),
+		CreatedAtUnixMs: now.UnixMilli(),
+	}); err != nil {
+		return "", time.Time{}, err
 	}
 
 	return sessionID, expiresAt, nil
 }
 
-func (a *ConsoleAuth) sessionState(sessionID string) (accountSessionState, bool) {
-	now := time.Now()
-	if a != nil && a.nowFn != nil {
-		now = a.nowFn()
+func (a *ConsoleAuth) sessionState(ctx context.Context, sessionID string) (SessionAccount, bool) {
+	if a == nil || a.queries == nil {
+		return SessionAccount{}, false
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmedSessionID := strings.TrimSpace(sessionID)
+	if trimmedSessionID == "" {
+		return SessionAccount{}, false
+	}
+	hashedSessionID, err := a.hashSessionID(trimmedSessionID)
+	if err != nil || hashedSessionID == "" {
+		return SessionAccount{}, false
+	}
+	now := nowFrom(a.nowFn)
 
-	a.sessionMu.Lock()
-	defer a.sessionMu.Unlock()
-
-	state, ok := a.sessions[sessionID]
-	if !ok {
-		return accountSessionState{}, false
+	row, err := a.queries.GetDashboardSessionAccount(ctx, hashedSessionID)
+	if err != nil {
+		return SessionAccount{}, false
 	}
-	if !state.ExpiresAt.After(now) {
-		delete(a.sessions, sessionID)
-		return accountSessionState{}, false
+	if !time.UnixMilli(row.ExpiresAtUnixMs).After(now) {
+		_ = a.queries.DeleteDashboardSessionByID(ctx, hashedSessionID)
+		return SessionAccount{}, false
 	}
-	return state, true
+	return normalizeSessionAccount(SessionAccount{
+		AccountID: row.AccountID,
+		Username:  row.Username,
+		IsAdmin:   row.IsAdmin == 1,
+	})
 }
 
-func (a *ConsoleAuth) deleteSession(sessionID string) {
-	a.sessionMu.Lock()
-	defer a.sessionMu.Unlock()
-	delete(a.sessions, sessionID)
+func (a *ConsoleAuth) deleteSession(ctx context.Context, sessionID string) error {
+	if a == nil || a.queries == nil {
+		return ErrConsoleQueriesRequired
+	}
+	trimmedSessionID := strings.TrimSpace(sessionID)
+	if trimmedSessionID == "" {
+		return nil
+	}
+	hashedSessionID, err := a.hashSessionID(trimmedSessionID)
+	if err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.queries.DeleteDashboardSessionByID(ctx, hashedSessionID)
 }
 
-func (a *ConsoleAuth) deleteSessionsByAccountID(accountID string) {
+func (a *ConsoleAuth) deleteSessionsByAccountID(ctx context.Context, accountID string) error {
+	if a == nil || a.queries == nil {
+		return ErrConsoleQueriesRequired
+	}
 	normalizedAccountID := strings.TrimSpace(accountID)
 	if normalizedAccountID == "" {
-		return
+		return nil
 	}
-
-	a.sessionMu.Lock()
-	defer a.sessionMu.Unlock()
-
-	for sessionID, sessionState := range a.sessions {
-		if strings.TrimSpace(sessionState.Account.AccountID) == normalizedAccountID {
-			delete(a.sessions, sessionID)
-		}
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	return a.queries.DeleteDashboardSessionsByAccountID(ctx, normalizedAccountID)
+}
+
+func (a *ConsoleAuth) PruneExpiredDashboardSessions(ctx context.Context, now time.Time) (int, error) {
+	if a == nil || a.queries == nil {
+		return 0, ErrConsoleQueriesRequired
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if now.IsZero() {
+		now = nowFrom(a.nowFn)
+	}
+	removed, err := a.queries.DeleteExpiredDashboardSessions(ctx, now.UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	return int(removed), nil
 }
 
 func (a *ConsoleAuth) setSessionCookie(c *gin.Context, sessionID string, expiresAt time.Time) {
-	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     dashboardSessionCookieName,
-		Value:    sessionID,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   dashboardSessionMaxAgeSec,
-		Expires:  expiresAt,
-		Secure:   requestIsTLS(c.Request),
-	})
+	writeSessionCookie(c, sessionID, dashboardSessionMaxAgeSec, expiresAt)
 }
 
 func (a *ConsoleAuth) clearSessionCookie(c *gin.Context) {
+	writeSessionCookie(c, "", -1, time.Unix(0, 0))
+}
+
+func writeSessionCookie(c *gin.Context, value string, maxAge int, expires time.Time) {
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     dashboardSessionCookieName,
-		Value:    "",
+		Value:    value,
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   -1,
-		Expires:  time.Unix(0, 0),
+		MaxAge:   maxAge,
+		Expires:  expires,
 		Secure:   requestIsTLS(c.Request),
 	})
 }
 
-func setRequestSessionAccount(c *gin.Context, account SessionAccount) {
-	if c == nil {
-		return
+func normalizeSessionAccount(account SessionAccount) (SessionAccount, bool) {
+	account.AccountID = strings.TrimSpace(account.AccountID)
+	account.Username = strings.TrimSpace(account.Username)
+	if account.AccountID == "" || account.Username == "" {
+		return SessionAccount{}, false
 	}
-	accountID := strings.TrimSpace(account.AccountID)
-	username := strings.TrimSpace(account.Username)
-	if accountID == "" || username == "" {
-		return
-	}
-
-	c.Set(requestAccountIDGinKey, accountID)
-	c.Set(requestAccountUsernameGinKey, username)
-	c.Set(requestAccountIsAdminGinKey, account.IsAdmin)
-
-	if c.Request != nil {
-		ctxValue := consoleAccountContext{
-			AccountID: accountID,
-			Username:  username,
-			IsAdmin:   account.IsAdmin,
-		}
-		ctx := context.WithValue(c.Request.Context(), accountContextKey{}, ctxValue)
-		c.Request = c.Request.WithContext(ctx)
-	}
+	return account, true
 }
 
-func requestSessionAccountFromContext(ctx context.Context) (SessionAccount, bool) {
-	if ctx == nil {
-		return SessionAccount{}, false
+func setRequestSessionAccount(c *gin.Context, account SessionAccount) bool {
+	if c == nil {
+		return false
 	}
-	value := ctx.Value(accountContextKey{})
-	ctxValue, ok := value.(consoleAccountContext)
+	normalized, ok := normalizeSessionAccount(account)
 	if !ok {
-		return SessionAccount{}, false
+		return false
 	}
-	accountID := strings.TrimSpace(ctxValue.AccountID)
-	username := strings.TrimSpace(ctxValue.Username)
-	if accountID == "" || username == "" {
-		return SessionAccount{}, false
-	}
-	return SessionAccount{
-		AccountID: accountID,
-		Username:  username,
-		IsAdmin:   ctxValue.IsAdmin,
-	}, true
+	c.Set(requestAccountGinKey, normalized)
+	return true
 }
 
 func requestSessionAccountFromGin(c *gin.Context) (SessionAccount, bool) {
 	if c == nil {
 		return SessionAccount{}, false
 	}
-
-	accountIDValue, ok := c.Get(requestAccountIDGinKey)
-	if ok {
-		usernameValue, usernameOK := c.Get(requestAccountUsernameGinKey)
-		isAdminValue, isAdminOK := c.Get(requestAccountIsAdminGinKey)
-		accountID, accountIDOK := accountIDValue.(string)
-		username, usernameTypeOK := usernameValue.(string)
-		isAdmin, isAdminTypeOK := isAdminValue.(bool)
-		if usernameOK && isAdminOK && accountIDOK && usernameTypeOK && isAdminTypeOK {
-			account := SessionAccount{
-				AccountID: strings.TrimSpace(accountID),
-				Username:  strings.TrimSpace(username),
-				IsAdmin:   isAdmin,
-			}
-			if account.AccountID != "" && account.Username != "" {
-				return account, true
-			}
+	if value, ok := c.Get(requestAccountGinKey); ok {
+		if account, ok := value.(SessionAccount); ok {
+			return normalizeSessionAccount(account)
 		}
 	}
-
-	if c.Request != nil {
-		return requestSessionAccountFromContext(c.Request.Context())
-	}
 	return SessionAccount{}, false
+}
+
+func abortUnauthorized(c *gin.Context, message string) {
+	c.JSON(http.StatusUnauthorized, gin.H{"error": message})
+	c.Abort()
 }
 
 func requireSessionAccount(c *gin.Context) (SessionAccount, bool) {
 	account, ok := requestSessionAccountFromGin(c)
 	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-		c.Abort()
+		abortUnauthorized(c, "authentication required")
 		return SessionAccount{}, false
 	}
 	return account, true
@@ -191,15 +223,6 @@ func requestIsTLS(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-
-	forwardedProto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-	if forwardedProto == "" {
-		return false
-	}
-
-	parts := strings.Split(forwardedProto, ",")
-	if len(parts) == 0 {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(parts[0]), "https")
+	first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	return strings.EqualFold(strings.TrimSpace(first), "https")
 }

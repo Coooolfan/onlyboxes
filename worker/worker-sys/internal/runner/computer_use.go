@@ -9,14 +9,14 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 const (
 	computerUseNotReadyMessage       = "computerUse executor is unavailable"
-	computerUseCodeInvalidPayload    = "invalid_payload"
 	computerUseCodeCommandNotAllowed = "command_not_allowed"
 	computerUseWhitelistModePrefix   = "prefix"
-	computerUseWhitelistModeExact    = "exact"
 	computerUseWhitelistModeAllowAll = "allow_all"
 
 	// computerUseShellWaitDelay bounds how long exec.Cmd will block on stdout/stderr
@@ -27,12 +27,8 @@ const (
 	computerUseShellWaitDelay = 5 * time.Second
 )
 
-type computerUsePayload struct {
-	Command string `json:"command"`
-}
-
 type computerUseRequest struct {
-	Command string
+	Command string `json:"command"`
 }
 
 type computerUseRunResult struct {
@@ -43,68 +39,34 @@ type computerUseRunResult struct {
 	StderrTruncated bool   `json:"stderr_truncated"`
 }
 
-type computerUseError struct {
-	code    string
-	message string
-}
-
-func (e *computerUseError) Error() string {
-	if e == nil {
-		return "computerUse execution failed"
-	}
-	return e.message
-}
-
-func (e *computerUseError) Code() string {
-	if e == nil {
-		return ""
-	}
-	return e.code
-}
-
-func newComputerUseError(code string, message string) *computerUseError {
-	return &computerUseError{
-		code:    strings.TrimSpace(code),
-		message: strings.TrimSpace(message),
-	}
-}
-
-type computerUseExecutorConfig struct {
-	OutputLimitBytes int
-	WhitelistMode    string
-	Whitelist        []string
-}
-
 type computerUseExecutor struct {
 	outputLimitBytes int
 	whitelistMode    string
 	whitelist        []string
 }
 
-func newComputerUseExecutor(cfg computerUseExecutorConfig) *computerUseExecutor {
-	outputLimit := cfg.OutputLimitBytes
-	if outputLimit <= 0 {
-		outputLimit = 1024 * 1024
+func newComputerUseExecutor(outputLimitBytes int, whitelistMode string, whitelist []string) *computerUseExecutor {
+	if outputLimitBytes <= 0 {
+		outputLimitBytes = 1024 * 1024
 	}
-
 	return &computerUseExecutor{
-		outputLimitBytes: outputLimit,
-		whitelistMode:    cfg.WhitelistMode,
-		whitelist:        cfg.Whitelist,
+		outputLimitBytes: outputLimitBytes,
+		whitelistMode:    whitelistMode,
+		whitelist:        whitelist,
 	}
 }
 
 func (e *computerUseExecutor) Execute(ctx context.Context, req computerUseRequest) (computerUseRunResult, error) {
 	if e == nil {
-		return computerUseRunResult{}, newComputerUseError("execution_failed", computerUseNotReadyMessage)
+		return computerUseRunResult{}, workerbase.NewCodedError("execution_failed", computerUseNotReadyMessage)
 	}
 
 	command := strings.TrimSpace(req.Command)
 	if command == "" {
-		return computerUseRunResult{}, newComputerUseError(computerUseCodeInvalidPayload, "command is required")
+		return computerUseRunResult{}, workerbase.NewCodedError(workerbase.CodeInvalidPayload, "command is required")
 	}
 	if !e.isCommandAllowed(command) {
-		return computerUseRunResult{}, newComputerUseError(computerUseCodeCommandNotAllowed, "command is blocked by whitelist policy")
+		return computerUseRunResult{}, workerbase.NewCodedError(computerUseCodeCommandNotAllowed, "command is blocked by whitelist policy")
 	}
 
 	execCmd := buildShellCommand(ctx, command)
@@ -137,8 +99,8 @@ func (e *computerUseExecutor) Execute(ctx context.Context, req computerUseReques
 		exitCode = execCmd.ProcessState.ExitCode()
 	}
 
-	stdout, stdoutTruncated := truncateByBytes(stdoutBuf.String(), e.outputLimitBytes)
-	stderr, stderrTruncated := truncateByBytes(stderrBuf.String(), e.outputLimitBytes)
+	stdout, stdoutTruncated := workerbase.TruncateByBytes(stdoutBuf.String(), e.outputLimitBytes)
+	stderr, stderrTruncated := workerbase.TruncateByBytes(stderrBuf.String(), e.outputLimitBytes)
 
 	return computerUseRunResult{
 		Stdout:          stdout,
@@ -160,16 +122,6 @@ func buildShellCommand(ctx context.Context, command string) *exec.Cmd {
 	cmd.WaitDelay = computerUseShellWaitDelay
 	configureProcessIsolation(cmd)
 	return cmd
-}
-
-func truncateByBytes(value string, maxBytes int) (string, bool) {
-	if maxBytes <= 0 {
-		return value, false
-	}
-	if len(value) <= maxBytes {
-		return value, false
-	}
-	return value[:maxBytes], true
 }
 
 func (e *computerUseExecutor) isCommandAllowed(command string) bool {

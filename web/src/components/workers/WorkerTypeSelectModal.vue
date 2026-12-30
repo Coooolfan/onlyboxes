@@ -45,7 +45,7 @@ const workerOptions: ReadonlyArray<{
         v-for="option in workerOptions"
         :key="option.type"
         type="button"
-        class="ui-btn-secondary ui-focusable w-full cursor-pointer rounded-lg border px-4 py-4 text-left transition-[background-color,border-color,transform] duration-200 hover:border-stroke-hover active:scale-[0.995] disabled:cursor-not-allowed disabled:opacity-50"
+        class="ui-focusable w-full cursor-pointer rounded-lg border border-stroke bg-surface px-4 py-4 text-left text-primary transition-[background-color,border-color,transform] duration-200 hover:not-disabled:border-stroke-hover hover:not-disabled:bg-surface-soft active:scale-[0.995] disabled:cursor-not-allowed disabled:opacity-50"
         :disabled="loading"
         :data-testid="`worker-type-option-${option.type}`"
         @click="emit('select', option.type)"

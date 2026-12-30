@@ -1,8 +1,21 @@
 #!/usr/bin/env python3
 """Onlyboxes one-click installer for Linux and macOS."""
 
+import sys
+
+MIN_PYTHON = (3, 7)
+if sys.version_info < MIN_PYTHON:
+    print(
+        "Onlyboxes installer requires Python {}.{} or newer.".format(*MIN_PYTHON),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 import argparse
 import atexit
+import contextlib
+import hashlib
+import http.client
 import json
 import os
 import platform
@@ -13,21 +26,12 @@ import signal
 import stat
 import string
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Dict, List, NoReturn, Optional, Tuple
-
-MIN_PYTHON = (3, 6)
-if sys.version_info < MIN_PYTHON:
-    print(
-        "Onlyboxes installer requires Python {}.{} or newer.".format(*MIN_PYTHON),
-        file=sys.stderr,
-    )
-    sys.exit(1)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -39,25 +43,22 @@ LATEST_RELEASE_URL = "https://github.com/{repo}/releases/latest"
 # and the code that fills it always ship together.
 COMPOSE_TEMPLATE = """services:
   console:
-    image: coolfan1024/onlyboxes:{{IMAGE_TAG}}
+    image: coolfan1024/onlyboxes:{image_tag}
     container_name: onlyboxes-console
     restart: unless-stopped
     environment:
-      CONSOLE_HASH_KEY: "{{HASH_KEY}}"
+      CONSOLE_HASH_KEY: "{hash_key}"
       CONSOLE_ENABLE_REGISTRATION: "true"
       CONSOLE_DASHBOARD_USERNAME: "admin"     # only for first run
-      CONSOLE_DASHBOARD_PASSWORD: "{{ADMIN_PASSWORD}}" # only for first run
-      CONSOLE_INITIAL_ADMIN_API_KEY: "{{INITIAL_API_KEY}}" # explicit initial admin API key, only for first run
+      CONSOLE_DASHBOARD_PASSWORD: "{admin_password}" # only for first run
+      CONSOLE_INITIAL_ADMIN_API_KEY: "{initial_api_key}" # explicit initial admin API key, only for first run
     ports:
-      - "{{HTTP_PORT}}:8089"
-      - "{{GRPC_PORT}}:50051"
+      - "{http_port}:8089"
+      - "{grpc_port}:50051"
     volumes:
       - ./db:/app/db
 """
-RELEASE_ASSET_URL = (
-    "https://github.com/{repo}/releases/download/{tag}/{filename}"
-)
-PLACEHOLDERS = ["{{IMAGE_TAG}}", "{{HASH_KEY}}", "{{ADMIN_PASSWORD}}", "{{INITIAL_API_KEY}}", "{{HTTP_PORT}}", "{{GRPC_PORT}}"]
+RELEASE_ASSET_URL = "https://github.com/{repo}/releases/download/{tag}/{filename}"
 ARCH_MAP = {
     "x86_64": "amd64",
     "amd64": "amd64",
@@ -67,14 +68,13 @@ ARCH_MAP = {
 POLL_INTERVAL = 3
 CONSOLE_READY_TIMEOUT = 60
 WORKER_ONLINE_TIMEOUT = 60
+API_REQUEST_TIMEOUT = 15
+DOWNLOAD_TIMEOUT = 60
+CHECKSUM_TIMEOUT = 15
 
 CONSOLE_SERVICE_NAME = "onlyboxes-console"
-
 PLATFORM_NAME = "macos" if platform.system() == "Darwin" else "linux"
 
-CONSOLE_ASSET_TEMPLATE = f"onlyboxes-console_{{version_safe}}_{PLATFORM_NAME}_{{arch}}.zip"
-WORKER_DOCKER_ASSET_TEMPLATE = f"onlyboxes-worker-docker_{{version_safe}}_{PLATFORM_NAME}_{{arch}}.zip"
-WORKER_BOXLITE_ASSET_TEMPLATE = f"onlyboxes-worker-boxlite_{{version_safe}}_{PLATFORM_NAME}_{{arch}}.zip"
 
 # ---------------------------------------------------------------------------
 # Deployment plan
@@ -88,18 +88,8 @@ class DeploymentPlan:
         self.worker_start = worker_start        # "systemd" | "foreground"
 
     @property
-    def worker_service_name(self) -> str:
+    def worker_name(self) -> str:
         return f"onlyboxes-worker-{self.worker_runtime}"
-
-    @property
-    def worker_binary_name(self) -> str:
-        return f"onlyboxes-worker-{self.worker_runtime}"
-
-    @property
-    def worker_asset_template(self) -> str:
-        if self.worker_runtime == "docker":
-            return WORKER_DOCKER_ASSET_TEMPLATE
-        return WORKER_BOXLITE_ASSET_TEMPLATE
 
     @property
     def has_foreground(self) -> bool:
@@ -111,7 +101,6 @@ class DeploymentPlan:
 # ---------------------------------------------------------------------------
 
 _fg_processes: List[subprocess.Popen] = []
-_fg_compose_workdir: Optional[str] = None
 
 
 def _cleanup_foreground():
@@ -126,30 +115,9 @@ def _cleanup_foreground():
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-    if _fg_compose_workdir:
-        subprocess.run(
-            ["docker", "compose", "down"],
-            cwd=_fg_compose_workdir,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
 
 
 atexit.register(_cleanup_foreground)
-
-
-# ---------------------------------------------------------------------------
-# Step counter
-# ---------------------------------------------------------------------------
-
-
-class StepCounter:
-    def __init__(self):
-        self._n = 0
-
-    def next(self, title: str) -> None:
-        self._n += 1
-        step(self._n, title)
 
 
 # ---------------------------------------------------------------------------
@@ -157,6 +125,7 @@ class StepCounter:
 # ---------------------------------------------------------------------------
 
 USE_COLOR = sys.stdout.isatty() and sys.stderr.isatty()
+_step_num = 0
 
 
 def print_banner() -> None:
@@ -183,8 +152,31 @@ def info(message: str) -> None:
     print(f"  {message}")
 
 
-def step(number: int, title: str) -> None:
-    print(f"\n{_c('36', '●')} Step {number}: {_c('1', title)}")
+def warn(message: str) -> None:
+    print(f"  {_c('33', '⚠')} {message}", file=sys.stderr)
+
+
+def write_secret_file(path: Path, content: str) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(path), flags, 0o600)
+    fh = None
+    try:
+        os.fchmod(fd, 0o600)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        with fh:
+            fh.write(content)
+    except BaseException:
+        if fh is None:
+            os.close(fd)
+        raise
+
+
+def next_step(title: str) -> None:
+    global _step_num
+    _step_num += 1
+    print(f"\n{_c('36', '●')} Step {_step_num}: {_c('1', title)}")
 
 
 def generate_password(length: int = 24) -> str:
@@ -192,12 +184,17 @@ def generate_password(length: int = 24) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
-def generate_hash_key(length: int = 64) -> str:
-    return secrets.token_hex(length)
-
-
 def sanitize_version(tag: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", tag)
+
+
+def validate_release_tag(tag: str) -> str:
+    if not tag or ".." in tag or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", tag):
+        fatal(
+            "args",
+            f"Invalid release tag {tag!r}: must match ^[A-Za-z0-9][A-Za-z0-9._+-]{{0,127}}$ and must not contain '..'.",
+        )
+    return tag
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -213,7 +210,8 @@ def resolve_latest_tag() -> str:
     reason = "the request was not redirected to a release tag"
     try:
         opener = urllib.request.build_opener(_NoRedirect)
-        opener.open(urllib.request.Request(url, method="HEAD"), timeout=15)
+        with opener.open(urllib.request.Request(url, method="HEAD"), timeout=15):
+            pass
     except urllib.error.HTTPError as exc:
         location = exc.headers.get("Location", "") if exc.headers else ""
         if "/tag/" in location:
@@ -221,7 +219,7 @@ def resolve_latest_tag() -> str:
             if tag:
                 return tag
         reason = f"unexpected response {exc.code}" if not location else reason
-    except (urllib.error.URLError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, UnicodeDecodeError) as exc:
         reason = str(exc)
     fatal(
         "resolve-release",
@@ -244,6 +242,35 @@ def run_cmd(args: List[str], cwd: Optional[str] = None, check: bool = True) -> s
     return result
 
 
+@contextlib.contextmanager
+def open_url(
+    req: urllib.request.Request,
+    timeout: int,
+    stage: str,
+    action: str,
+    include_http_body: bool = False,
+    reraise_http_codes: Tuple[int, ...] = (),
+):
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            yield resp
+    except urllib.error.HTTPError as exc:
+        if exc.code in reraise_http_codes:
+            raise
+        detail = ""
+        if include_http_body and exc.fp:
+            try:
+                detail = exc.read().decode(errors="replace")
+            except (http.client.HTTPException, OSError):
+                detail = ""
+        suffix = f": {detail}" if detail else ""
+        fatal(stage, f"{action} (HTTP {exc.code}){suffix}")
+    except urllib.error.URLError as exc:
+        fatal(stage, f"{action}: {exc.reason}")
+    except (http.client.HTTPException, OSError) as exc:
+        fatal(stage, f"{action}: {exc}")
+
+
 def api_request(
     url: str,
     method: str = "GET",
@@ -256,15 +283,15 @@ def api_request(
         req.add_header("Content-Type", "application/json")
     if api_key:
         req.add_header("Authorization", f"Bearer {api_key}")
+    with open_url(req, API_REQUEST_TIMEOUT, "api", f"{method} {url} failed", include_http_body=True) as resp:
+        raw = resp.read()
     try:
-        with urllib.request.urlopen(req) as resp:
-            return json.loads(resp.read().decode())
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace") if exc.fp else ""
-        fatal("api", f"{method} {url} returned {exc.code}: {detail}")
-    except urllib.error.URLError as exc:
-        fatal("api", f"{method} {url} failed: {exc.reason}")
-    return {}  # unreachable
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fatal("api", f"{method} {url} returned invalid JSON: {exc}")
+    if not isinstance(parsed, dict):
+        fatal("api", f"{method} {url} returned unexpected JSON payload: {type(parsed).__name__}")
+    return parsed
 
 
 # ---------------------------------------------------------------------------
@@ -272,27 +299,8 @@ def api_request(
 # ---------------------------------------------------------------------------
 
 
-def has_docker() -> bool:
-    if shutil.which("docker") is None:
-        return False
-    result = run_cmd(["docker", "info"], check=False)
-    return result.returncode == 0
-
-
-def has_docker_compose() -> bool:
-    result = run_cmd(["docker", "compose", "version"], check=False)
-    return result.returncode == 0
-
-
-def has_systemd() -> bool:
-    if shutil.which("systemctl") is None:
-        return False
-    result = run_cmd(["systemctl", "--version"], check=False)
-    return result.returncode == 0
-
-
-def can_write_systemd() -> bool:
-    return os.access("/etc/systemd/system", os.W_OK)
+def cmd_ok(args: List[str]) -> bool:
+    return shutil.which(args[0]) is not None and run_cmd(args, check=False).returncode == 0
 
 
 def detect_environment(args: argparse.Namespace) -> DeploymentPlan:
@@ -303,9 +311,9 @@ def detect_environment(args: argparse.Namespace) -> DeploymentPlan:
     if ARCH_MAP.get(machine) is None:
         fatal("environment", f"Unsupported architecture: {machine}")
 
-    docker_ok = has_docker()
-    compose_ok = docker_ok and has_docker_compose()
-    systemd_ok = has_systemd() and can_write_systemd()
+    docker_ok = cmd_ok(["docker", "info"])
+    compose_ok = docker_ok and cmd_ok(["docker", "compose", "version"])
+    systemd_ok = cmd_ok(["systemctl", "--version"]) and os.access("/etc/systemd/system", os.W_OK)
 
     info(f"Docker available:         {'yes' if docker_ok else 'no'}")
     info(f"Docker Compose v2:        {'yes' if compose_ok else 'no'}")
@@ -396,30 +404,98 @@ def prepare_workdir(workdir: Path, plan: DeploymentPlan) -> None:
     info(f"Working directory ready: {workdir}")
 
 
-def download_and_extract_release(workdir: Path, tag: str, asset_template: str, binary_name: str) -> Path:
-    machine = platform.machine()
-    arch = ARCH_MAP.get(machine)
-    if arch is None:
-        fatal("arch", f"Unsupported architecture: {machine}")
+def parse_sha256sums(content: str) -> Dict[str, str]:
+    checksums: Dict[str, str] = {}
+    for line_no, raw_line in enumerate(content.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", line)
+        if not match:
+            raise ValueError(f"Malformed SHA256SUMS line {line_no}: {raw_line!r}")
+        digest = match.group(1).lower()
+        name = match.group(2).strip()
+        if name.startswith("./"):
+            name = name[2:]
+        checksums[name] = digest
+    return checksums
 
-    version_safe = sanitize_version(tag)
-    filename = asset_template.format(version_safe=version_safe, arch=arch)
+
+def fetch_release_sha256sums(tag: str, allow_missing: bool = False) -> Optional[Dict[str, str]]:
+    url = RELEASE_ASSET_URL.format(repo=GITHUB_REPO, tag=tag, filename="SHA256SUMS")
+    try:
+        with open_url(
+            urllib.request.Request(url),
+            CHECKSUM_TIMEOUT,
+            "verify",
+            f"Failed to download SHA256SUMS ({url})",
+            reraise_http_codes=(404,),
+        ) as resp:
+            raw_bytes = resp.read()
+    except urllib.error.HTTPError:
+        if allow_missing:
+            warn(
+                f"SHA256SUMS not found for release {tag} (HTTP 404); "
+                "skipping checksum verification (--allow-missing-checksum)."
+            )
+            return None
+        fatal(
+            "verify",
+            f"SHA256SUMS not found for release {tag} (HTTP 404): {url}\n"
+            "  Pass --allow-missing-checksum to install a release without SHA256SUMS.",
+        )
+
+    try:
+        raw = raw_bytes.decode("utf-8")
+        checksums = parse_sha256sums(raw)
+    except (UnicodeDecodeError, ValueError) as exc:
+        fatal("verify", f"Invalid SHA256SUMS ({url}): {exc}")
+    if not checksums:
+        fatal("verify", f"SHA256SUMS for release {tag} is empty.")
+    return checksums
+
+
+def verify_sha256(filename: str, actual_digest: str, checksums: Dict[str, str]) -> None:
+    expected = checksums.get(filename)
+    if expected is None:
+        fatal("verify", f"{filename} not found in release SHA256SUMS.")
+    if not secrets.compare_digest(actual_digest.lower(), expected.lower()):
+        fatal(
+            "verify",
+            f"SHA256 mismatch for {filename}: expected {expected}, got {actual_digest.lower()}",
+        )
+    info(f"SHA256 verified: {actual_digest.lower()}")
+
+
+def download_and_extract_release(
+    workdir: Path,
+    tag: str,
+    binary_name: str,
+    checksums: Optional[Dict[str, str]] = None,
+) -> Path:
+    arch = ARCH_MAP[platform.machine()]
+    filename = f"{binary_name}_{sanitize_version(tag)}_{PLATFORM_NAME}_{arch}.zip"
     url = RELEASE_ASSET_URL.format(repo=GITHUB_REPO, tag=tag, filename=filename)
 
     zip_path = workdir / "install-artifacts" / f"{binary_name}-release.zip"
     info(f"Downloading {url}")
 
+    hasher = hashlib.sha256()
     try:
-        req = urllib.request.Request(url)
-        with urllib.request.urlopen(req) as resp:
-            total = int(resp.headers.get("Content-Length", 0))
+        with open_url(
+            urllib.request.Request(url),
+            DOWNLOAD_TIMEOUT,
+            "download",
+            f"Failed to download release asset ({filename})",
+        ) as resp, open(zip_path, "wb") as out:
+            total = int(resp.headers.get("Content-Length", 0) or 0)
             downloaded = 0
-            chunks = []
             while True:
                 chunk = resp.read(64 * 1024)
                 if not chunk:
                     break
-                chunks.append(chunk)
+                out.write(chunk)
+                hasher.update(chunk)
                 downloaded += len(chunk)
                 if total and sys.stdout.isatty():
                     pct = downloaded * 100 // total
@@ -428,11 +504,13 @@ def download_and_extract_release(workdir: Path, tag: str, asset_template: str, b
                     print(f"\r  Downloading... {mb:.1f}/{total_mb:.1f} MB ({pct}%)", end="", flush=True)
             if total and sys.stdout.isatty():
                 print()
-            zip_path.write_bytes(b"".join(chunks))
-    except urllib.error.HTTPError as exc:
-        fatal("download", f"Failed to download release asset (HTTP {exc.code}): {filename}")
-    except urllib.error.URLError as exc:
-        fatal("download", f"Failed to download release asset: {exc.reason}")
+
+        if checksums is not None:
+            verify_sha256(filename, hasher.hexdigest(), checksums)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            zip_path.unlink()
+        raise
 
     info("Extracting binary...")
     bin_path = workdir / "bin" / binary_name
@@ -441,7 +519,7 @@ def download_and_extract_release(workdir: Path, tag: str, asset_template: str, b
         if len(names) != 1:
             fatal("extract", f"Expected 1 file in zip, got {len(names)}: {names}")
         with zf.open(names[0]) as src, open(bin_path, "wb") as dst:
-            dst.write(src.read())
+            shutil.copyfileobj(src, dst)
 
     bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     info(f"Binary installed at {bin_path}")
@@ -452,25 +530,16 @@ def render_compose(
     workdir: Path, tag: str, hash_key: str, admin_password: str,
     initial_api_key: str, http_port: int, grpc_port: int,
 ) -> None:
-    # Guards against editing the template without updating the substitutions below.
-    for ph in PLACEHOLDERS:
-        if ph not in COMPOSE_TEMPLATE:
-            fatal("template", f"Placeholder {ph} not found in compose template.")
-
-    rendered = COMPOSE_TEMPLATE
-    rendered = rendered.replace("{{IMAGE_TAG}}", tag)
-    rendered = rendered.replace("{{HASH_KEY}}", hash_key)
-    rendered = rendered.replace("{{ADMIN_PASSWORD}}", admin_password)
-    rendered = rendered.replace("{{INITIAL_API_KEY}}", initial_api_key)
-    rendered = rendered.replace("{{HTTP_PORT}}", str(http_port))
-    rendered = rendered.replace("{{GRPC_PORT}}", str(grpc_port))
-
-    leftover = re.findall(r"\{\{.*?\}\}", rendered)
-    if leftover:
-        fatal("template", f"Unreplaced placeholders remain: {leftover}")
-
+    rendered = COMPOSE_TEMPLATE.format(
+        image_tag=sanitize_version(tag),
+        hash_key=hash_key,
+        admin_password=admin_password,
+        initial_api_key=initial_api_key,
+        http_port=http_port,
+        grpc_port=grpc_port,
+    )
     compose_path = workdir / "docker-compose.yml"
-    compose_path.write_text(rendered)
+    write_secret_file(compose_path, rendered)
     info(f"Compose file written to {compose_path}")
 
 
@@ -480,25 +549,20 @@ def wait_console_ready(http_port: int, admin_password: str) -> None:
     deadline = time.monotonic() + CONSOLE_READY_TIMEOUT
     while time.monotonic() < deadline:
         try:
-            req = urllib.request.Request(url)
-            with urllib.request.urlopen(req, timeout=5):
+            with urllib.request.urlopen(urllib.request.Request(url), timeout=5):
                 pass
-            _print_console_ready(http_port, admin_password)
-            return
         except urllib.error.HTTPError:
-            _print_console_ready(http_port, admin_password)
-            return
-        except (urllib.error.URLError, OSError):
+            pass
+        except (urllib.error.URLError, http.client.HTTPException, OSError):
             time.sleep(POLL_INTERVAL)
+            continue
+        info("Console is ready.")
+        info(f"Console:  http://127.0.0.1:{http_port}")
+        info("Username: admin")
+        info(f"Password: {admin_password}")
+        return
 
     fatal("console", f"Console did not become ready within {CONSOLE_READY_TIMEOUT}s.")
-
-
-def _print_console_ready(http_port: int, admin_password: str) -> None:
-    info("Console is ready.")
-    info(f"Console:  http://127.0.0.1:{http_port}")
-    info(f"Username: admin")
-    info(f"Password: {admin_password}")
 
 
 
@@ -523,7 +587,8 @@ def create_worker(http_port: int, api_key: str) -> Tuple[str, str]:
 def install_systemd_service(service_name: str, unit_content: str) -> None:
     service_path = Path(f"/etc/systemd/system/{service_name}.service")
     try:
-        service_path.write_text(unit_content)
+        service_path.write_text(unit_content, encoding="utf-8")
+        service_path.chmod(0o644)
     except PermissionError:
         fatal("systemd", f"Permission denied writing {service_path}. Run as root or with sudo.")
 
@@ -543,101 +608,124 @@ def install_systemd_service(service_name: str, unit_content: str) -> None:
     info(f"Service {service_name} enabled and started.")
 
 
-def generate_console_binary_unit(workdir: Path, hash_key: str, admin_password: str,
-                                  initial_api_key: str, http_port: int, grpc_port: int) -> str:
-    bin_path = workdir / "bin" / "onlyboxes-console"
-    return f"""\
-[Unit]
-Description=Onlyboxes Console
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory={workdir}
-ExecStart={bin_path}
-Restart=always
-RestartSec=3
-Environment=CONSOLE_HASH_KEY={hash_key}
-Environment=CONSOLE_DASHBOARD_USERNAME=admin
-Environment=CONSOLE_DASHBOARD_PASSWORD={admin_password}
-Environment=CONSOLE_INITIAL_ADMIN_API_KEY={initial_api_key}
-Environment=CONSOLE_ENABLE_REGISTRATION=true
-Environment=CONSOLE_HTTP_ADDR=:{http_port}
-Environment=CONSOLE_GRPC_ADDR=:{grpc_port}
-Environment=CONSOLE_DB_PATH={workdir}/db/onlyboxes-console.db
-
-[Install]
-WantedBy=multi-user.target
-"""
+def _validate_no_newlines(label: str, value: str) -> None:
+    if "\n" in value or "\r" in value:
+        fatal("systemd", f"{label} must not contain newline characters.")
 
 
-def generate_worker_unit(plan: DeploymentPlan, workdir: Path, grpc_port: int,
-                          worker_id: str, worker_secret: str) -> str:
-    bin_path = workdir / "bin" / plan.worker_binary_name
+def systemd_escape_unit_path(path: Path) -> str:
+    raw = str(path)
+    _validate_no_newlines("systemd unit path", raw)
+    if raw != raw.strip():
+        fatal("systemd", f"systemd unit path must not have leading or trailing whitespace: {raw!r}")
+    return raw.replace("%", "%%")
 
-    if plan.worker_runtime == "docker":
-        after = "network-online.target docker.service"
-        requires = "Requires=docker.service\n"
-        extra_env = ""
-        description = "Onlyboxes Worker Docker"
-    else:
-        after = "network-online.target"
-        requires = ""
-        extra_env = f"Environment=WORKER_BOXLITE_HOME={workdir}/data/boxlite\n"
-        description = "Onlyboxes Worker Boxlite"
 
-    return f"""\
-[Unit]
-Description={description}
-After={after}
-Wants=network-online.target
-{requires}
-[Service]
-Type=simple
-WorkingDirectory={workdir}
-ExecStart={bin_path}
-Restart=always
-RestartSec=3
-Environment=WORKER_CONSOLE_INSECURE=true
-Environment=WORKER_CONSOLE_GRPC_TARGET=127.0.0.1:{grpc_port}
-Environment=WORKER_ID={worker_id}
-Environment=WORKER_SECRET={worker_secret}
-{extra_env}
-[Install]
-WantedBy=multi-user.target
-"""
+def systemd_quote_exec(path: Path) -> str:
+    raw = str(path)
+    _validate_no_newlines("ExecStart path", raw)
+    escaped = raw.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
+
+
+def format_systemd_env_file(env_vars: Dict[str, str]) -> str:
+    lines: List[str] = []
+    for k, v in env_vars.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            fatal("systemd", f"Invalid environment variable name: {k!r}")
+        _validate_no_newlines(f"Environment variable {k}", v)
+        escaped = v.replace("\\", "\\\\").replace('"', '\\"')
+        lines.append(f'{k}="{escaped}"')
+    return "\n".join(lines) + "\n"
+
+
+def console_env_vars(
+    workdir: Path, hash_key: str, admin_password: str,
+    initial_api_key: str, http_port: int, grpc_port: int,
+) -> Dict[str, str]:
+    return {
+        "CONSOLE_HASH_KEY": hash_key,
+        "CONSOLE_DASHBOARD_USERNAME": "admin",
+        "CONSOLE_DASHBOARD_PASSWORD": admin_password,
+        "CONSOLE_INITIAL_ADMIN_API_KEY": initial_api_key,
+        "CONSOLE_ENABLE_REGISTRATION": "true",
+        "CONSOLE_HTTP_ADDR": f":{http_port}",
+        "CONSOLE_GRPC_ADDR": f":{grpc_port}",
+        "CONSOLE_DB_PATH": str(workdir / "db" / "onlyboxes-console.db"),
+    }
+
+
+def worker_env_vars(
+    plan: DeploymentPlan, workdir: Path, grpc_port: int,
+    worker_id: str, worker_secret: str,
+) -> Dict[str, str]:
+    env = {
+        "WORKER_CONSOLE_INSECURE": "true",
+        "WORKER_CONSOLE_GRPC_TARGET": f"127.0.0.1:{grpc_port}",
+        "WORKER_ID": worker_id,
+        "WORKER_SECRET": worker_secret,
+    }
+    if plan.worker_runtime == "boxlite":
+        env["WORKER_BOXLITE_HOME"] = str(workdir / "data" / "boxlite")
+    return env
+
+
+def generate_systemd_unit(
+    description: str,
+    workdir: Path,
+    bin_path: Path,
+    env_file: Path,
+    after: str = "network-online.target",
+    requires: str = "",
+) -> str:
+    _validate_no_newlines("Description", description)
+    escaped_desc = description.replace("%", "%%")
+    requires_line = f"Requires={requires}\n" if requires else ""
+    return (
+        f"[Unit]\n"
+        f"Description={escaped_desc}\n"
+        f"After={after}\n"
+        f"Wants=network-online.target\n"
+        f"{requires_line}\n"
+        f"[Service]\n"
+        f"Type=simple\n"
+        f"WorkingDirectory={systemd_escape_unit_path(workdir)}\n"
+        f"EnvironmentFile={systemd_escape_unit_path(env_file)}\n"
+        f"ExecStart={systemd_quote_exec(bin_path)}\n"
+        f"Restart=always\n"
+        f"RestartSec=3\n\n"
+        f"[Install]\n"
+        f"WantedBy=multi-user.target\n"
+    )
+
+
+def launch_service(
+    mode: str,
+    service_name: str,
+    description: str,
+    workdir: Path,
+    env_vars: Dict[str, str],
+    after: str = "network-online.target",
+    requires: str = "",
+) -> None:
+    bin_path = workdir / "bin" / service_name
+    if mode == "systemd":
+        next_step(f"Setup {service_name} systemd service")
+        env_file = workdir / f"{service_name}.env"
+        write_secret_file(env_file, format_systemd_env_file(env_vars))
+        info(f"Environment file written to {env_file}")
+        unit = generate_systemd_unit(description, workdir, bin_path, env_file, after=after, requires=requires)
+        install_systemd_service(service_name, unit)
+    else:  # foreground
+        next_step(f"Start {service_name} (foreground)")
+        proc = subprocess.Popen([str(bin_path)], cwd=str(workdir), env={**os.environ, **env_vars})
+        _fg_processes.append(proc)
+        info(f"{description} started (pid={proc.pid})")
 
 
 # ---------------------------------------------------------------------------
 # Foreground loop
 # ---------------------------------------------------------------------------
-
-
-def build_console_env(workdir: Path, hash_key: str, admin_password: str,
-                      initial_api_key: str, http_port: int, grpc_port: int) -> Dict[str, str]:
-    env = os.environ.copy()
-    env["CONSOLE_HASH_KEY"] = hash_key
-    env["CONSOLE_DASHBOARD_USERNAME"] = "admin"
-    env["CONSOLE_DASHBOARD_PASSWORD"] = admin_password
-    env["CONSOLE_INITIAL_ADMIN_API_KEY"] = initial_api_key
-    env["CONSOLE_ENABLE_REGISTRATION"] = "true"
-    env["CONSOLE_HTTP_ADDR"] = f":{http_port}"
-    env["CONSOLE_GRPC_ADDR"] = f":{grpc_port}"
-    env["CONSOLE_DB_PATH"] = str(workdir / "db" / "onlyboxes-console.db")
-    return env
-
-
-def build_worker_env(plan: DeploymentPlan, workdir: Path, grpc_port: int,
-                     worker_id: str, worker_secret: str) -> Dict[str, str]:
-    env = os.environ.copy()
-    env["WORKER_CONSOLE_INSECURE"] = "true"
-    env["WORKER_CONSOLE_GRPC_TARGET"] = f"127.0.0.1:{grpc_port}"
-    env["WORKER_ID"] = worker_id
-    env["WORKER_SECRET"] = worker_secret
-    if plan.worker_runtime == "boxlite":
-        env["WORKER_BOXLITE_HOME"] = str(workdir / "data" / "boxlite")
-    return env
 
 
 def enter_foreground_loop() -> None:
@@ -686,8 +774,8 @@ def wait_worker_online(
 
     if plan.worker_start == "systemd":
         hint = (
-            f"  Check status:  systemctl status {plan.worker_service_name}\n"
-            f"  Check logs:    journalctl -u {plan.worker_service_name} -n 200 --no-pager"
+            f"  Check status:  systemctl status {plan.worker_name}\n"
+            f"  Check logs:    journalctl -u {plan.worker_name} -n 200 --no-pager"
         )
     else:
         hint = "  Check the terminal output above for errors."
@@ -707,72 +795,75 @@ def print_summary(
     plan: DeploymentPlan, workdir: Path, http_port: int,
     admin_password: str, worker_id: str, worker_secret: str,
 ) -> None:
-    lines = [
-        "",
-        "=" * 56,
-        "  Installation complete",
-        "=" * 56,
-        "",
-        f"  Console:          http://127.0.0.1:{http_port}",
-        f"  Username:         admin",
-        f"  Password:         {admin_password}",
-        f"  Worker ID:        {worker_id}",
-        f"  Worker Secret:    {worker_secret}",
-        f"  Console:          {plan.console_start}",
-        f"  Worker runtime:   {plan.worker_runtime}",
-        f"  Worker:           {plan.worker_start}",
-        "",
-        "  ⚠ Save the password and worker secret now.",
-        "    They cannot be retrieved later.",
+    bar = "=" * 56
+    sections = [
+        f"""
+{bar}
+  Installation complete
+{bar}
+
+  Console:          http://127.0.0.1:{http_port}
+  Username:         admin
+  Password:         {admin_password}
+  Worker ID:        {worker_id}
+  Worker Secret:    {worker_secret}
+  Console:          {plan.console_start}
+  Worker runtime:   {plan.worker_runtime}
+  Worker:           {plan.worker_start}
+
+  ⚠ Save the password and worker secret now.
+    They cannot be retrieved later."""
     ]
 
-    # Collect systemd services
-    systemd_services: List[str] = []
-    if plan.console_start == "systemd":
-        systemd_services.append(CONSOLE_SERVICE_NAME)
-    if plan.worker_start == "systemd":
-        systemd_services.append(plan.worker_service_name)
+    systemd_services = [
+        svc for svc, mode in (
+            (CONSOLE_SERVICE_NAME, plan.console_start),
+            (plan.worker_name, plan.worker_start),
+        )
+        if mode == "systemd"
+    ]
 
-    if systemd_services:
-        lines.append("")
-        for svc in systemd_services:
-            lines.append(f"  Start {svc}:")
-            lines.append(f"    systemctl start {svc}")
-            lines.append(f"  Stop {svc}:")
-            lines.append(f"    systemctl stop {svc}")
-            lines.append(f"  Status {svc}:")
-            lines.append(f"    systemctl status {svc}")
-            lines.append(f"  Logs {svc}:")
-            lines.append(f"    journalctl -u {svc} -n 200 --no-pager")
-            lines.append("")
+    for svc in systemd_services:
+        sections.append(
+            f"""
+  Start {svc}:
+    systemctl start {svc}
+  Stop {svc}:
+    systemctl stop {svc}
+  Status {svc}:
+    systemctl status {svc}
+  Logs {svc}:
+    journalctl -u {svc} -n 200 --no-pager"""
+        )
 
     if plan.has_foreground:
-        lines.append("")
-        lines.append("  Foreground services are running.")
-        lines.append("  Press Ctrl+C to stop them.")
+        sections.append("\n  Foreground services are running.\n  Press Ctrl+C to stop them.")
 
-    # Uninstall
-    lines.append("")
-    lines.append("  Uninstall:")
+    uninstall: List[str] = []
     for svc in systemd_services:
-        lines.append(f"    systemctl stop {svc}")
-        lines.append(f"    systemctl disable {svc}")
-        lines.append(f"    rm /etc/systemd/system/{svc}.service")
+        uninstall.extend([
+            f"    systemctl stop {svc}",
+            f"    systemctl disable {svc}",
+            f"    rm /etc/systemd/system/{svc}.service",
+        ])
     if systemd_services:
-        lines.append("    systemctl daemon-reload")
+        uninstall.append("    systemctl daemon-reload")
     if plan.console_start == "docker":
-        lines.append(f"    docker compose -f {workdir}/docker-compose.yml down")
-    lines.append(f"    rm -rf {workdir}")
+        uninstall.append(f"    docker compose -f {workdir}/docker-compose.yml down")
+    uninstall.append(f"    rm -rf {workdir}")
 
-    lines.append("")
-    lines.append("  Next:")
-    lines.append(f"    - Open the console in your browser: http://127.0.0.1:{http_port}")
-    lines.append('    - Log in with username "admin" and the password shown above')
-    lines.append("    - Create a mcp token and configure it in your MCP client")
-    lines.append("    - Also see: https://github.com/Coooolfan/onlyboxes?tab=readme-ov-file#6-verify-readiness")
-    lines.append("")
+    sections.append("\n  Uninstall:\n" + "\n".join(uninstall))
+    sections.append(
+        f"""
+  Next:
+    - Open the console in your browser: http://127.0.0.1:{http_port}
+    - Log in with username "admin" and the password shown above
+    - Create a mcp token and configure it in your MCP client
+    - Also see: https://github.com/Coooolfan/onlyboxes?tab=readme-ov-file#6-verify-readiness
+"""
+    )
 
-    print("\n".join(lines))
+    print("\n".join(sections))
 
 
 # ---------------------------------------------------------------------------
@@ -805,35 +896,36 @@ def parse_args() -> argparse.Namespace:
         "--worker-start", choices=["auto", "systemd", "foreground"], default="auto",
         help="Worker start mode (default: auto-detect)",
     )
+    parser.add_argument(
+        "--allow-missing-checksum",
+        action="store_true",
+        help="Allow installation to continue when a release lacks SHA256SUMS (HTTP 404)",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
-    global _fg_compose_workdir
-
     args = parse_args()
 
-    workdir = Path(args.workdir) if args.workdir else Path.cwd() / "onlyboxes"
-    workdir = workdir.resolve()
+    workdir = (Path(args.workdir) if args.workdir else Path.cwd() / "onlyboxes").resolve()
 
     tag = args.tag
     if not tag:
         info("Resolving latest release tag from GitHub...")
         tag = resolve_latest_tag()
         info(f"Latest release tag: {tag}")
+    tag = validate_release_tag(tag)
     http_port = args.console_http_port
     grpc_port = args.console_grpc_port
 
     admin_password = generate_password()
-    hash_key = generate_hash_key()
+    hash_key = secrets.token_hex(64)
     api_key = "obxk_" + secrets.token_hex(32)
-
-    sc = StepCounter()
 
     print_banner()
 
     # --- Step: Environment detection ---
-    sc.next("Environment detection")
+    next_step("Environment detection")
     plan = detect_environment(args)
 
     # --- Execution plan summary ---
@@ -863,69 +955,53 @@ def main() -> None:
             sys.exit(0)
 
     # --- Step: Prepare working directory ---
-    sc.next("Prepare working directory")
+    next_step("Prepare working directory")
     prepare_workdir(workdir, plan)
 
     # --- Step: Download releases ---
+    next_step("Download releases")
+    checksums = fetch_release_sha256sums(tag, allow_missing=args.allow_missing_checksum)
     if plan.console_start == "docker":
-        sc.next("Download releases")
         render_compose(workdir, tag, hash_key, admin_password, api_key, http_port, grpc_port)
-        download_and_extract_release(workdir, tag, plan.worker_asset_template, plan.worker_binary_name)
     else:
-        sc.next("Download releases")
-        download_and_extract_release(workdir, tag, CONSOLE_ASSET_TEMPLATE, "onlyboxes-console")
-        download_and_extract_release(workdir, tag, plan.worker_asset_template, plan.worker_binary_name)
+        download_and_extract_release(workdir, tag, "onlyboxes-console", checksums=checksums)
+    download_and_extract_release(workdir, tag, plan.worker_name, checksums=checksums)
 
     # --- Step: Deploy console ---
     if plan.console_start == "docker":
-        sc.next("Start console (Docker Compose)")
+        next_step("Start console (Docker Compose)")
         run_cmd(["docker", "compose", "up", "-d"], cwd=str(workdir))
-        # Track for cleanup only when the script will stay alive (foreground worker)
-        if plan.has_foreground:
-            _fg_compose_workdir = str(workdir)
-    elif plan.console_start == "systemd":
-        sc.next("Setup console systemd service")
-        unit = generate_console_binary_unit(workdir, hash_key, admin_password, api_key, http_port, grpc_port)
-        install_systemd_service(CONSOLE_SERVICE_NAME, unit)
-    else:  # foreground
-        sc.next("Start console (foreground)")
-        console_env = build_console_env(workdir, hash_key, admin_password, api_key, http_port, grpc_port)
-        console_bin = workdir / "bin" / "onlyboxes-console"
-        proc = subprocess.Popen(
-            [str(console_bin)],
-            cwd=str(workdir),
-            env=console_env,
+    else:
+        launch_service(
+            plan.console_start,
+            CONSOLE_SERVICE_NAME,
+            "Onlyboxes Console",
+            workdir,
+            console_env_vars(workdir, hash_key, admin_password, api_key, http_port, grpc_port),
         )
-        _fg_processes.append(proc)
-        info(f"Console started (pid={proc.pid})")
 
     # --- Step: Wait for console ready ---
-    sc.next("Wait for console to become ready")
+    next_step("Wait for console to become ready")
     wait_console_ready(http_port, admin_password)
 
     # --- Step: Create worker ---
-    sc.next("Create worker")
+    next_step("Create worker")
     worker_id, worker_secret = create_worker(http_port, api_key)
 
     # --- Step: Start worker ---
-    if plan.worker_start == "systemd":
-        sc.next(f"Setup {plan.worker_service_name} systemd service")
-        unit = generate_worker_unit(plan, workdir, grpc_port, worker_id, worker_secret)
-        install_systemd_service(plan.worker_service_name, unit)
-    else:  # foreground
-        sc.next(f"Start worker-{plan.worker_runtime} (foreground)")
-        worker_env = build_worker_env(plan, workdir, grpc_port, worker_id, worker_secret)
-        worker_bin = workdir / "bin" / plan.worker_binary_name
-        proc = subprocess.Popen(
-            [str(worker_bin)],
-            cwd=str(workdir),
-            env=worker_env,
-        )
-        _fg_processes.append(proc)
-        info(f"Worker started (pid={proc.pid})")
+    is_docker = plan.worker_runtime == "docker"
+    launch_service(
+        plan.worker_start,
+        plan.worker_name,
+        f"Onlyboxes Worker {plan.worker_runtime.capitalize()}",
+        workdir,
+        worker_env_vars(plan, workdir, grpc_port, worker_id, worker_secret),
+        after="network-online.target docker.service" if is_docker else "network-online.target",
+        requires="docker.service" if is_docker else "",
+    )
 
     # --- Step: Wait worker online ---
-    sc.next("Waiting for worker to come online")
+    next_step("Waiting for worker to come online")
     wait_worker_online(http_port, worker_id, api_key, plan)
 
     # Cleanup

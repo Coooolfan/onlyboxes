@@ -1,10 +1,9 @@
-import { ref, shallowRef } from 'vue'
+import { shallowRef } from 'vue'
 
 export interface ConfirmRequest {
   title: string
   message: string
   confirmLabel?: string
-  cancelLabel?: string
   /** Renders the confirm action in the destructive style. */
   destructive?: boolean
   /** Optional monospace detail line, e.g. the resource identifier. */
@@ -16,7 +15,6 @@ interface PendingConfirm extends ConfirmRequest {
 }
 
 const pending = shallowRef<PendingConfirm | null>(null)
-const busy = ref(false)
 
 /**
  * Application-level confirmation dialog. Replaces `window.confirm` so destructive
@@ -39,13 +37,11 @@ export function useConfirmHost() {
       return
     }
     pending.value = null
-    busy.value = false
     current.resolve(confirmed)
   }
 
   return {
     pending,
-    busy,
     accept: () => settle(true),
     dismiss: () => settle(false),
   }

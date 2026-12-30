@@ -5,15 +5,11 @@ import { writeTextToClipboard } from '@/utils/clipboard'
 export type CopyStatus = 'idle' | 'copying' | 'copied' | 'failed'
 
 export interface UseCopyFeedbackOptions {
-  /** How long the copied/failed state stays visible. */
-  resetDelayMs?: number
   fallbackErrorMessage?: string
 }
 
 export interface CopyFeedback {
   status: Ref<CopyStatus>
-  /** Key of the most recently copied payload, useful for lists of snippets. */
-  activeKey: Ref<string>
   busy: ComputedRef<boolean>
   copy: (value: string, key?: string) => Promise<boolean>
   statusFor: (key: string) => CopyStatus
@@ -24,9 +20,9 @@ export interface CopyFeedback {
  * Shared clipboard interaction state: transient `copying -> copied/failed -> idle`
  * transitions with automatic timer cleanup.
  */
-export function useCopyFeedback(options: UseCopyFeedbackOptions = {}): CopyFeedback {
-  const resetDelayMs = options.resetDelayMs ?? 1500
+const resetDelayMs = 1500
 
+export function useCopyFeedback(options: UseCopyFeedbackOptions = {}): CopyFeedback {
   const status = ref<CopyStatus>('idle')
   const activeKey = ref('')
 
@@ -85,7 +81,6 @@ export function useCopyFeedback(options: UseCopyFeedbackOptions = {}): CopyFeedb
 
   return {
     status,
-    activeKey,
     busy: computed(() => status.value === 'copying'),
     copy,
     statusFor,

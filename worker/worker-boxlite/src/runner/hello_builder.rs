@@ -41,33 +41,36 @@ pub(crate) fn build_hello(
         );
     }
 
-    let capabilities = vec![
-        CapabilityDeclaration {
-            name: ECHO_CAPABILITY_NAME.to_owned(),
-            max_inflight: cfg.echo_max_inflight,
-        },
-        CapabilityDeclaration {
-            name: PYTHON_EXEC_CAPABILITY_DECLARED.to_owned(),
-            max_inflight: cfg.python_exec_max_inflight,
-        },
-        CapabilityDeclaration {
-            name: TERMINAL_EXEC_CAPABILITY_DECLARED.to_owned(),
-            max_inflight: cfg.terminal_exec_max_inflight,
-        },
-        CapabilityDeclaration {
-            name: TERMINAL_LEASE_RENEW_CAPABILITY_DECLARED.to_owned(),
-            max_inflight: cfg.terminal_exec_max_inflight,
-        },
-        CapabilityDeclaration {
-            name: TERMINAL_RESOURCE_CAPABILITY_DECLARED.to_owned(),
-            max_inflight: cfg.terminal_resource_max_inflight,
-        },
-    ];
+    let capabilities = [
+        (ECHO_CAPABILITY_NAME, cfg.echo_max_inflight),
+        (
+            PYTHON_EXEC_CAPABILITY_DECLARED,
+            cfg.python_exec_max_inflight,
+        ),
+        (
+            TERMINAL_EXEC_CAPABILITY_DECLARED,
+            cfg.terminal_exec_max_inflight,
+        ),
+        (
+            TERMINAL_LEASE_RENEW_CAPABILITY_DECLARED,
+            cfg.terminal_exec_max_inflight,
+        ),
+        (
+            TERMINAL_RESOURCE_CAPABILITY_DECLARED,
+            cfg.terminal_resource_max_inflight,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, max_inflight)| CapabilityDeclaration {
+        name: name.to_owned(),
+        max_inflight,
+    })
+    .collect();
     Ok(ConnectHello {
         supports_managed_volumes: cfg.persistent_volume_enabled,
         node_id: cfg.worker_id.clone(),
         node_name,
-        executor_kind: cfg.executor_kind.clone(),
+        executor_kind: crate::config::EXECUTOR_KIND.to_owned(),
         labels,
         version: crate::buildinfo::version().to_owned(),
         capabilities,
@@ -83,58 +86,13 @@ pub(crate) fn build_hello(
 mod tests {
     use super::*;
     use crate::config::Config;
-    use std::time::Duration;
-
-    fn test_config() -> Config {
-        Config {
-            config_file: None,
-            console_grpc_target: "127.0.0.1:50051".to_owned(),
-            console_tls: false,
-            worker_id: "worker-12345678".to_owned(),
-            worker_secret: "secret".to_owned(),
-            heartbeat_interval: Duration::from_secs(5),
-            heartbeat_jitter_pct: 20,
-            call_timeout: Duration::from_secs(13),
-            node_name: String::new(),
-            executor_kind: "boxlite".to_owned(),
-            labels: Default::default(),
-            persistent_volume_enabled: false,
-            boxlite_home: String::new(),
-            python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
-            python_exec_memory_mib: 256,
-            python_exec_cpus: 1,
-            python_exec_max_processes: 128,
-            python_exec_disk_size_gb: 0,
-            terminal_exec_image: "coolfan1024/onlyboxes-runtime:default".to_owned(),
-            terminal_exec_memory_mib: 256,
-            terminal_exec_cpus: 1,
-            terminal_exec_max_processes: 128,
-            terminal_exec_disk_size_gb: 0,
-            terminal_lease_min_sec: 60,
-            terminal_lease_max_sec: 1800,
-            terminal_lease_default_sec: 60,
-            terminal_output_limit_bytes: 1024 * 1024,
-            terminal_export_max_bytes: 0,
-            terminal_session_max_inflight: 1,
-            terminal_max_active_sessions: 0,
-            echo_max_inflight: 4,
-            python_exec_max_inflight: 4,
-            terminal_exec_max_inflight: 4,
-            terminal_resource_max_inflight: 4,
-            proxy_enabled: false,
-            proxy_listen_addr: "0.0.0.0:8091".to_owned(),
-            proxy_advertise_addr: String::new(),
-            proxy_sandbox_ports: Vec::new(),
-            log_level: "info".to_owned(),
-            log_format: "json".to_owned(),
-            log_add_source: false,
-        }
-    }
 
     #[test]
     fn build_hello_contains_expected_capabilities_and_capacity() {
-        let mut cfg = test_config();
-        cfg.terminal_max_active_sessions = 12;
+        let cfg = Config {
+            terminal_max_active_sessions: 12,
+            ..Default::default()
+        };
         let hello = build_hello(&cfg, 7).expect("build hello");
         assert_eq!(hello.node_name, "worker-boxlite-worker-1");
         assert_eq!(hello.capabilities.len(), 5);
@@ -152,7 +110,7 @@ mod tests {
 
     #[test]
     fn hello_advertises_storage_only_when_enabled() {
-        let mut cfg = test_config();
+        let mut cfg = Config::default();
         assert!(!build_hello(&cfg, 0).unwrap().supports_managed_volumes);
         cfg.persistent_volume_enabled = true;
         assert!(build_hello(&cfg, 0).unwrap().supports_managed_volumes);
@@ -160,7 +118,7 @@ mod tests {
 
     #[test]
     fn build_hello_advertises_explicit_unlimited_capacity() {
-        let hello = build_hello(&test_config(), 0).expect("build hello");
+        let hello = build_hello(&Config::default(), 0).expect("build hello");
         let capacity = hello
             .terminal_session_capacity
             .expect("terminal capacity declaration");
@@ -169,9 +127,11 @@ mod tests {
 
     #[test]
     fn build_hello_advertises_proxy_endpoint_when_enabled() {
-        let mut cfg = test_config();
-        cfg.proxy_enabled = true;
-        cfg.proxy_advertise_addr = "10.0.2.16:8091".to_owned();
+        let mut cfg = Config {
+            proxy_enabled: true,
+            proxy_advertise_addr: "10.0.2.16:8091".to_owned(),
+            ..Default::default()
+        };
         cfg.labels.insert(
             super::super::PROXY_ENDPOINT_LABEL.to_owned(),
             "forged:1".to_owned(),
@@ -188,6 +148,6 @@ mod tests {
 
     #[test]
     fn build_hello_rejects_invalid_active_count() {
-        assert!(build_hello(&test_config(), -1).is_err());
+        assert!(build_hello(&Config::default(), -1).is_err());
     }
 }

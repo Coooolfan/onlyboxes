@@ -62,7 +62,7 @@ func (h *WorkerHandler) CreateVolume(c *gin.Context) {
 		writeVolumeError(c, err)
 		return
 	}
-	if record.Status == "deleting" {
+	if record.Status == "deleting" || record.Status == "recovery_required" {
 		writeVolumeError(c, grpcserver.ErrVolumeNotReady)
 		return
 	}

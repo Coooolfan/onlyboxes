@@ -1,6 +1,7 @@
 import { watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
+import { useAuthStore } from '@/stores/auth'
 import { useWorkersStore } from '@/stores/workers'
 import type { WorkerStatus } from '@/types/workers'
 
@@ -23,9 +24,14 @@ function parsePage(raw: unknown): number {
 export function useWorkersRouteSync() {
   const route = useRoute()
   const router = useRouter()
+  const authStore = useAuthStore()
   const workersStore = useWorkersStore()
 
   function applyRouteToStore(options: { load: boolean }): void {
+    if (route.path !== '/workers' || !authStore.isAuthenticated) {
+      return
+    }
+
     const targetStatus = parseStatus(route.query.status)
     const targetPage = parsePage(route.query.page)
 
@@ -43,6 +49,10 @@ export function useWorkersRouteSync() {
   }
 
   function applyStoreToRoute(): void {
+    if (route.path !== '/workers' || !authStore.isAuthenticated) {
+      return
+    }
+
     const sameStatus = parseStatus(route.query.status) === workersStore.statusFilter
     const samePage = parsePage(route.query.page) === workersStore.page
     if (sameStatus && samePage) {

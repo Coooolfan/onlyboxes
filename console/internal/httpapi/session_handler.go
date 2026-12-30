@@ -27,22 +27,25 @@ type sessionItem struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
-type listSessionsResponse struct {
-	Items    []sessionItem `json:"items"`
-	Total    int           `json:"total"`
-	Page     int           `json:"page"`
-	PageSize int           `json:"page_size"`
-}
-
-func (h *WorkerHandler) SetRegistryService(registry *grpcserver.RegistryService) {
-	if h == nil {
-		return
+func (h *WorkerHandler) requireSessionTarget(c *gin.Context) (string, string, bool) {
+	ownerID, ok := resolveScopedOwner(c, true, "session not found")
+	if !ok {
+		return "", "", false
 	}
-	h.registry = registry
+	if h.registry == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "session registry is unavailable"})
+		return "", "", false
+	}
+	sessionID := strings.TrimSpace(c.Param("session_id"))
+	if sessionID == "" {
+		c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
+		return "", "", false
+	}
+	return ownerID, sessionID, true
 }
 
 func (h *WorkerHandler) ListSessions(c *gin.Context) {
-	ownerID, ok := h.resolveConsoleSessionOwner(c, false)
+	ownerID, ok := resolveScopedOwner(c, false, "session not found")
 	if !ok {
 		return
 	}
@@ -51,37 +54,20 @@ func (h *WorkerHandler) ListSessions(c *gin.Context) {
 		return
 	}
 
-	page, ok := parsePositiveIntQuery(c, "page", 1)
+	page, pageSize, ok := parsePaginationQuery(c, defaultSessionPageSize, false)
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page must be a positive integer"})
-		return
-	}
-	pageSize, ok := parsePositiveIntQuery(c, "page_size", defaultSessionPageSize)
-	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be a positive integer"})
-		return
-	}
-	if pageSize > maxPageSize {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be <= 100"})
 		return
 	}
 
 	views := h.registry.ListTerminalSessions(ownerID, h.nowFn())
 	total := len(views)
-	start := (page - 1) * pageSize
-	if start > total {
-		start = total
-	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
+	start, end := pageBounds(total, page, pageSize)
 
 	items := make([]sessionItem, 0, end-start)
 	for _, view := range views[start:end] {
 		items = append(items, sessionItemFromView(view))
 	}
-	c.JSON(http.StatusOK, listSessionsResponse{
+	c.JSON(http.StatusOK, pagedResponse[sessionItem]{
 		Items:    items,
 		Total:    total,
 		Page:     page,
@@ -90,17 +76,8 @@ func (h *WorkerHandler) ListSessions(c *gin.Context) {
 }
 
 func (h *WorkerHandler) GetSession(c *gin.Context) {
-	ownerID, ok := h.resolveConsoleSessionOwner(c, true)
+	ownerID, sessionID, ok := h.requireSessionTarget(c)
 	if !ok {
-		return
-	}
-	if h.registry == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "session registry is unavailable"})
-		return
-	}
-	sessionID := strings.TrimSpace(c.Param("session_id"))
-	if sessionID == "" {
-		c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
 		return
 	}
 	view, found := h.registry.GetTerminalSession(ownerID, sessionID, h.nowFn())
@@ -112,17 +89,8 @@ func (h *WorkerHandler) GetSession(c *gin.Context) {
 }
 
 func (h *WorkerHandler) DeleteSession(c *gin.Context) {
-	ownerID, ok := h.resolveConsoleSessionOwner(c, true)
+	ownerID, sessionID, ok := h.requireSessionTarget(c)
 	if !ok {
-		return
-	}
-	if h.registry == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "session registry is unavailable"})
-		return
-	}
-	sessionID := strings.TrimSpace(c.Param("session_id"))
-	if sessionID == "" {
-		c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
 		return
 	}
 	deleted, err := h.registry.DeleteTerminalSession(ownerID, sessionID, h.nowFn())
@@ -138,17 +106,8 @@ func (h *WorkerHandler) DeleteSession(c *gin.Context) {
 }
 
 func (h *WorkerHandler) RenewSessionLease(c *gin.Context) {
-	ownerID, ok := h.resolveConsoleSessionOwner(c, true)
+	ownerID, sessionID, ok := h.requireSessionTarget(c)
 	if !ok {
-		return
-	}
-	if h.registry == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "session registry is unavailable"})
-		return
-	}
-	sessionID := strings.TrimSpace(c.Param("session_id"))
-	if sessionID == "" {
-		c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
 		return
 	}
 	req := renewSessionLeaseRequest{}
@@ -188,27 +147,6 @@ func (h *WorkerHandler) RenewSessionLease(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, sessionItemFromView(view))
-}
-
-func (h *WorkerHandler) resolveConsoleSessionOwner(c *gin.Context, requireAdminAccountID bool) (string, bool) {
-	accountOwner, isAdmin, ok := resolveWorkerAccessScope(c)
-	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-		return "", false
-	}
-	requested := strings.TrimSpace(c.Query("account_id"))
-	if isAdmin {
-		if requireAdminAccountID && requested == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "account_id is required"})
-			return "", false
-		}
-		return requested, true
-	}
-	if requested != "" && requested != accountOwner {
-		c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
-		return "", false
-	}
-	return accountOwner, true
 }
 
 func sessionItemFromView(view grpcserver.TerminalSessionView) sessionItem {

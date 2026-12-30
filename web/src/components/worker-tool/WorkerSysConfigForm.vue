@@ -4,7 +4,6 @@ import { computed } from 'vue'
 import AppField from '@/components/ui/AppField.vue'
 import AppInput from '@/components/ui/AppInput.vue'
 import AppSegmented from '@/components/ui/AppSegmented.vue'
-import AppTextarea from '@/components/ui/AppTextarea.vue'
 import WorkerAdvancedSection from '@/components/worker-tool/WorkerAdvancedSection.vue'
 import WorkerCoreConfigFields from '@/components/worker-tool/WorkerCoreConfigFields.vue'
 import WorkerFieldGrid from '@/components/worker-tool/WorkerFieldGrid.vue'
@@ -50,20 +49,12 @@ const whitelistModeDescription = computed(() => {
   }
 })
 
-function handlePresetUpdate(value: string): void {
+function handlePresetUpdate(value: WorkerSysStartupPreset): void {
   if (value === 'temporary-probe') {
     emit('applyTemporaryProbe')
     return
   }
-  if (value === 'custom') {
-    props.config.startupPreset = 'custom'
-  }
-}
-
-function handleWhitelistModeUpdate(value: string): void {
-  if (value === 'exact' || value === 'prefix' || value === 'allow_all') {
-    props.config.computerUseCommandWhitelistMode = value
-  }
+  props.config.startupPreset = 'custom'
 }
 </script>
 
@@ -117,11 +108,10 @@ function handleWhitelistModeUpdate(value: string): void {
         <span class="text-sm text-secondary">WORKER_COMPUTER_USE_COMMAND_WHITELIST_MODE</span>
         <span class="text-xs text-secondary">{{ whitelistModeDescription }}</span>
         <AppSegmented
-          :model-value="props.config.computerUseCommandWhitelistMode"
+          v-model="props.config.computerUseCommandWhitelistMode"
           :options="whitelistModeOptions"
           size="sm"
           aria-label="computerUse whitelist mode"
-          @update:model-value="handleWhitelistModeUpdate"
         />
       </div>
 
@@ -133,12 +123,13 @@ function handleWhitelistModeUpdate(value: string): void {
         "
         span
       >
-        <AppTextarea
+        <textarea
           v-model="props.config.computerUseCommandWhitelistText"
           data-testid="sys-whitelist-textarea"
-          :rows="3"
+          rows="3"
           :disabled="allowAllMode"
           placeholder="echo&#10;time"
+          class="ui-input rounded-md border px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
         />
       </AppField>
 
@@ -147,11 +138,12 @@ function handleWhitelistModeUpdate(value: string): void {
         hint="Serialized as JSON array. Empty value means readImage is denied by default."
         span
       >
-        <AppTextarea
+        <textarea
           v-model="props.config.readImageAllowedPathsText"
           data-testid="sys-paths-textarea"
-          :rows="3"
+          rows="3"
           placeholder="/data/images&#10;/tmp/a.png"
+          class="ui-input rounded-md border px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
         />
       </AppField>
     </WorkerAdvancedSection>

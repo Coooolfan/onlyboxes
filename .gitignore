@@ -59,3 +59,8 @@ console/config.toml
 scripts/.dev/
 scripts/dev.env
 scripts/public-preview.env
+
+# generated shared public assets (website)
+website/public/install.py
+website/public/install.sh
+website/public/docs-assets/

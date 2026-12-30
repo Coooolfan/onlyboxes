@@ -2,15 +2,14 @@ package grpcserver
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"strings"
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
-	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -38,8 +37,13 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 		return err
 	}
 
-	secret, ok := s.getCredential(hello.GetNodeId())
-	if !ok {
+	db := s.persistenceDB()
+	if db == nil {
+		return status.Error(codes.Unauthenticated, "unknown worker_id")
+	}
+	credential, credErr := db.Queries.GetWorkerCredentialByNode(stream.Context(), strings.TrimSpace(hello.GetNodeId()))
+	secretHash := strings.TrimSpace(credential.SecretHash)
+	if credErr != nil || secretHash == "" {
 		return status.Error(codes.Unauthenticated, "unknown worker_id")
 	}
 
@@ -47,16 +51,11 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 	if workerSecret == "" {
 		return status.Error(codes.Unauthenticated, "worker_secret is required")
 	}
-	hasher := func() *persistence.Hasher {
-		s.credentialsMu.RLock()
-		defer s.credentialsMu.RUnlock()
-		return s.hasher
-	}()
-	if hasher != nil {
-		if !hasher.Equal(secret, workerSecret) {
-			return status.Error(codes.Unauthenticated, "invalid worker credential")
-		}
-	} else if subtle.ConstantTimeCompare([]byte(secret), []byte(workerSecret)) != 1 {
+	hasher := db.Hasher
+	if hasher == nil {
+		return status.Error(codes.Internal, "worker credential hasher is unavailable")
+	}
+	if !hasher.Equal(secretHash, workerSecret) {
 		return status.Error(codes.Unauthenticated, "invalid worker credential")
 	}
 	resolvedHello, err := s.resolveHelloByWorkerType(hello)
@@ -72,6 +71,7 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 	}
 
 	session := newActiveSessionAt(hello.GetNodeId(), sessionID, hello, now)
+	session.setActivated(false)
 	if err := s.configureSessionProxy(session, hello, workerSecret); err != nil {
 		return status.Errorf(codes.InvalidArgument, "invalid proxy endpoint: %v", err)
 	}
@@ -88,6 +88,15 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 	}
 	session.setRecoveryCandidates(recoveryCandidates)
 	logTerminalSessionCapacityInvariant(session.nodeID, session.terminalSessionCapacitySnapshot())
+
+	if upsertErr := s.store.UpsertIfCredentialExists(hello, secretHash, now); upsertErr != nil {
+		if errors.Is(upsertErr, registry.ErrWorkerCredentialMissing) {
+			return status.Error(codes.Unauthenticated, "worker credential revoked")
+		}
+		return status.Error(codes.Internal, "failed to persist worker registration")
+	}
+	session.setActivated(true)
+
 	if s.workerConnectionPolicy != registry.WorkerConnectionConflictPolicyReject {
 		replaced := s.swapSession(session)
 		if replaced != nil {
@@ -95,18 +104,14 @@ func (s *RegistryService) Connect(stream grpc.BidiStreamingServer[registryv1.Con
 		}
 	}
 
-	if err := s.store.Upsert(hello, sessionID, now); err != nil {
-		return status.Error(codes.Internal, "failed to persist worker registration")
+	if err := session.enqueueControl(stream.Context(), newConnectAck(sessionID, s.heartbeatIntervalSec, volumeConfig, recoveryCandidates...)); err != nil {
+		return status.Error(codes.Internal, "failed to send connect ack")
 	}
 
 	writerErrCh := make(chan error, 1)
 	go func() {
 		writerErrCh <- writerLoop(stream, session)
 	}()
-
-	if err := session.enqueueControl(stream.Context(), newConnectAck(sessionID, s.heartbeatIntervalSec, volumeConfig, recoveryCandidates...)); err != nil {
-		return status.Error(codes.Internal, "failed to send connect ack")
-	}
 
 	type receivedFrame struct {
 		request *registryv1.ConnectRequest
@@ -197,7 +202,10 @@ func (s *RegistryService) resolveHelloByWorkerType(hello *registryv1.ConnectHell
 		return hello, nil
 	}
 
-	workerType := s.store.WorkerTypeByNodeID(hello.GetNodeId())
+	workerType, err := s.store.WorkerTypeByNodeID(hello.GetNodeId())
+	if err != nil {
+		return nil, status.Error(codes.Internal, "failed to resolve worker type")
+	}
 	if workerType != registry.WorkerTypeSys {
 		return hello, nil
 	}
@@ -225,11 +233,14 @@ func (s *RegistryService) resolveHelloByWorkerType(hello *registryv1.ConnectHell
 		}
 		resolvedCapabilities = append(resolvedCapabilities, &registryv1.CapabilityDeclaration{
 			Name:        workerSysAllowedCapabilities[name],
-			MaxInflight: int32(sysCapabilityMaxInflight(maxInflight)),
+			MaxInflight: int32(max(maxInflight, 1)),
 		})
 	}
 
-	labels := cloneLabels(hello.GetLabels())
+	labels := maps.Clone(hello.GetLabels())
+	if labels == nil {
+		labels = map[string]string{}
+	}
 	return &registryv1.ConnectHello{
 		NodeId:       hello.GetNodeId(),
 		NodeName:     hello.GetNodeName(),
@@ -239,27 +250,6 @@ func (s *RegistryService) resolveHelloByWorkerType(hello *registryv1.ConnectHell
 		WorkerSecret: hello.GetWorkerSecret(),
 		Capabilities: resolvedCapabilities,
 	}, nil
-}
-
-// sysCapabilityMaxInflight keeps the worker's declared concurrency. worker-sys
-// pins the capability set, but the per-capability limit is the worker's own
-// configuration and must not be overridden here.
-func sysCapabilityMaxInflight(declared int) int {
-	if declared <= 0 {
-		return 1
-	}
-	return declared
-}
-
-func cloneLabels(labels map[string]string) map[string]string {
-	if len(labels) == 0 {
-		return map[string]string{}
-	}
-	cloned := make(map[string]string, len(labels))
-	for key, value := range labels {
-		cloned[key] = value
-	}
-	return cloned
 }
 
 func (s *RegistryService) handleHeartbeat(ctx context.Context, session *activeSession, heartbeat *registryv1.HeartbeatFrame) error {
@@ -276,26 +266,24 @@ func (s *RegistryService) handleHeartbeat(ctx context.Context, session *activeSe
 		return status.Error(codes.InvalidArgument, "active_session_count must be non-negative")
 	}
 
+	if heartbeat.GetSessionId() != session.sessionID || s.getSession(session.nodeID) != session {
+		return status.Error(codes.FailedPrecondition, "session is outdated")
+	}
+
 	now := s.nowFn()
-	if err := s.store.TouchWithSession(heartbeat.GetNodeId(), heartbeat.GetSessionId(), now); err != nil {
+	if err := s.store.TouchLastSeen(heartbeat.GetNodeId(), now); err != nil {
 		if errors.Is(err, registry.ErrNodeNotFound) {
 			return status.Error(codes.NotFound, "node not found")
-		}
-		if errors.Is(err, registry.ErrSessionMismatch) {
-			return status.Error(codes.FailedPrecondition, "session is outdated")
 		}
 		return status.Error(codes.Internal, "failed to update heartbeat")
 	}
 	session.lastHeartbeatUnixMs.Store(now.UnixMilli())
-	session.setActiveSessionCount(heartbeat.GetActiveSessionCount(), now)
+	session.setActiveSessionCount(heartbeat.GetActiveSessionCount())
 	logTerminalSessionCapacityInvariant(session.nodeID, session.terminalSessionCapacitySnapshot())
 
 	if err := session.enqueueControl(ctx, newHeartbeatAck(s.heartbeatIntervalSec)); err != nil {
-		if status.Code(err) != codes.Unknown {
-			return err
-		}
-		if mapped := status.FromContextError(err); mapped.Code() != codes.Unknown {
-			return mapped.Err()
+		if mapped := mapStreamError(err); status.Code(mapped) != codes.Unknown {
+			return mapped
 		}
 		return status.Error(codes.Internal, "failed to send heartbeat ack")
 	}
@@ -383,6 +371,9 @@ func (s *RegistryService) claimSessionIfAvailable(session *activeSession) bool {
 		select {
 		case <-current.done:
 		default:
+			if s.offlineTTLSec <= 0 {
+				return false
+			}
 			lastHeartbeat := time.UnixMilli(current.lastHeartbeatUnixMs.Load())
 			if s.nowFn().Sub(lastHeartbeat) <= time.Duration(s.offlineTTLSec)*time.Second {
 				return false
@@ -398,13 +389,10 @@ func (s *RegistryService) swapSession(session *activeSession) *activeSession {
 	if session == nil {
 		return nil
 	}
-	replaced := func() *activeSession {
-		s.sessionsMu.Lock()
-		defer s.sessionsMu.Unlock()
-		replaced := s.sessions[session.nodeID]
-		s.sessions[session.nodeID] = session
-		return replaced
-	}()
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	replaced := s.sessions[session.nodeID]
+	s.sessions[session.nodeID] = session
 	return replaced
 }
 
@@ -412,43 +400,22 @@ func (s *RegistryService) removeSession(session *activeSession) {
 	if session == nil {
 		return
 	}
-	shouldClearStoreSession := false
-
-	func() {
-		s.sessionsMu.Lock()
-		defer s.sessionsMu.Unlock()
-		current, ok := s.sessions[session.nodeID]
-		if !ok {
-			return
-		}
-		if current.sessionID != session.sessionID {
-			return
-		}
+	s.sessionsMu.Lock()
+	current, ok := s.sessions[session.nodeID]
+	removed := ok && current.sessionID == session.sessionID
+	if removed {
 		delete(s.sessions, session.nodeID)
-		shouldClearStoreSession = true
-	}()
-	if !shouldClearStoreSession {
+	}
+	s.sessionsMu.Unlock()
+	if !removed {
 		return
 	}
-	unavailable := s.markTerminalSessionRoutesUnavailable(session.nodeID)
+	s.clearTerminalRouteReservationsByNode(session.nodeID)
 	slog.Info(
-		"terminal session routes unavailable",
+		"worker session disconnected",
+		"node_id", session.nodeID,
 		"executor_kind", session.executorKind,
-		"unavailable_route_count", unavailable,
 	)
-	if shouldClearStoreSession && s.store != nil {
-		if err := s.store.ClearSession(session.nodeID, session.sessionID); err != nil {
-			slog.Error(
-				"failed to clear worker session by node+session",
-				"node_id",
-				session.nodeID,
-				"session_id",
-				session.sessionID,
-				"error",
-				err,
-			)
-		}
-	}
 }
 
 func writerLoop(stream grpc.BidiStreamingServer[registryv1.ConnectRequest, registryv1.ConnectResponse], session *activeSession) error {

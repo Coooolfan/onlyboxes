@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/onlyboxes/onlyboxes/api/proxytoken"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 func TestSandboxProxyLinuxDockerIntegration(t *testing.T) {
@@ -52,7 +53,7 @@ func TestSandboxProxyLinuxDockerIntegration(t *testing.T) {
 	})
 	t.Cleanup(manager.Close)
 
-	created, err := manager.Execute(ctx, terminalExecRequest{
+	created, err := manager.Execute(ctx, workerbase.TerminalExecPayload{
 		Command: "printf 'docker-preview-ok\\n' >/usr/share/nginx/html/index.html && nginx",
 	})
 	if err != nil {

@@ -242,32 +242,18 @@ func filterTerminalResourceUploadHeaders(headers map[string]string) map[string]s
 
 	filtered := make(map[string]string, len(headers))
 	for name, value := range headers {
-		normalizedName := strings.ToLower(strings.TrimSpace(name))
-		if normalizedName == "" {
-			continue
+		normalized := strings.ToLower(strings.TrimSpace(name))
+		switch {
+		case normalized == "content-type":
+			filtered["Content-Type"] = value
+		case normalized == "content-md5":
+			filtered["Content-MD5"] = value
+		case strings.HasPrefix(normalized, "x-amz-"):
+			filtered[normalized] = value
 		}
-		if !isAllowedTerminalResourceUploadHeader(normalizedName) {
-			continue
-		}
-		filtered[canonicalTerminalResourceUploadHeaderName(normalizedName)] = value
 	}
 	if len(filtered) == 0 {
 		return nil
 	}
 	return filtered
-}
-
-func isAllowedTerminalResourceUploadHeader(name string) bool {
-	return strings.HasPrefix(name, "x-amz-") || name == "content-type" || name == "content-md5"
-}
-
-func canonicalTerminalResourceUploadHeaderName(name string) string {
-	switch name {
-	case "content-type":
-		return "Content-Type"
-	case "content-md5":
-		return "Content-MD5"
-	default:
-		return name
-	}
 }

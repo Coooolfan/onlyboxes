@@ -22,50 +22,111 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func TestRegisterAndListLifecycle(t *testing.T) {
-	store := registrytest.NewStore(t)
-	const workerID = "node-int-1"
-	const workerSecret = "secret-int-1"
+type integrationHarness struct {
+	store       *registry.Store
+	registrySvc *grpcserver.RegistryService
+	handler     *WorkerHandler
+	httpSrv     *httptest.Server
+	client      registryv1.WorkerRegistryServiceClient
+	ctx         context.Context
+}
 
-	registrySvc := grpcserver.NewRegistryService(
-		store,
-		map[string]string{workerID: workerSecret},
-		5,
-		15,
-		60*time.Second,
-	)
+func startIntegrationHarness(
+	t *testing.T,
+	store *registry.Store,
+	creds map[string]string,
+	mcpAuth *MCPAuth,
+) *integrationHarness {
+	t.Helper()
+	if store == nil {
+		store = registrytest.NewStore(t)
+	}
+	for nodeID, secret := range creds {
+		registrytest.SeedWorkerWithSecret(t, store, nodeID, secret)
+	}
+	registrySvc := grpcserver.NewRegistryService(store, 5, 15)
 	grpcSrv := grpcserver.NewServer(registrySvc)
 	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("failed to open grpc listener: %v", err)
 	}
-	defer grpcListener.Close()
 	go func() {
 		_ = grpcSrv.Serve(grpcListener)
 	}()
-	defer grpcSrv.Stop()
 
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
-	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
+	handler := NewWorkerHandler(store, 15*time.Second, registrySvc)
+	if mcpAuth == nil {
+		mcpAuth = newTestMCPAuth(t)
+	}
+	router := mustNewRouter(t, handler, newTestConsoleAuth(t), mcpAuth, nil)
 	httpSrv := httptest.NewServer(router)
-	defer httpSrv.Close()
-	dashboardClient := newAuthenticatedClient(t, httpSrv)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	conn, err := grpc.NewClient(grpcListener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
+		cancel()
+		httpSrv.Close()
+		grpcSrv.Stop()
+		_ = grpcListener.Close()
 		t.Fatalf("failed to dial grpc: %v", err)
 	}
-	defer conn.Close()
 
-	client := registryv1.NewWorkerRegistryServiceClient(conn)
-	stream, err := client.Connect(ctx)
-	if err != nil {
-		t.Fatalf("connect failed: %v", err)
+	t.Cleanup(func() {
+		cancel()
+		_ = conn.Close()
+		httpSrv.Close()
+		grpcSrv.Stop()
+		_ = grpcListener.Close()
+	})
+
+	return &integrationHarness{
+		store:       store,
+		registrySvc: registrySvc,
+		handler:     handler,
+		httpSrv:     httpSrv,
+		client:      registryv1.NewWorkerRegistryServiceClient(conn),
+		ctx:         ctx,
 	}
+}
 
-	hello := &registryv1.ConnectHello{
+func connectTestWorker(
+	t *testing.T,
+	h *integrationHarness,
+	hello *registryv1.ConnectHello,
+	completeRecovery bool,
+) (grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse], *registryv1.ConnectAck) {
+	t.Helper()
+	stream, err := h.client.Connect(h.ctx)
+	if err != nil {
+		t.Fatalf("connect worker %s failed: %v", hello.GetNodeId(), err)
+	}
+	if err := stream.Send(&registryv1.ConnectRequest{
+		Payload: &registryv1.ConnectRequest_Hello{Hello: hello},
+	}); err != nil {
+		t.Fatalf("send hello for %s failed: %v", hello.GetNodeId(), err)
+	}
+	connectResp, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("recv connect ack for %s failed: %v", hello.GetNodeId(), err)
+	}
+	connectAck := connectResp.GetConnectAck()
+	if connectAck == nil || connectAck.GetSessionId() == "" {
+		t.Fatalf("expected connect_ack with session_id for %s, got %#v", hello.GetNodeId(), connectResp.GetPayload())
+	}
+	if completeRecovery {
+		completeEmptyTerminalRecovery(t, stream, connectAck)
+	}
+	return stream, connectAck
+}
+
+func TestRegisterAndListLifecycle(t *testing.T) {
+	const workerID = "node-int-1"
+	const workerSecret = "secret-int-1"
+
+	h := startIntegrationHarness(t, nil, map[string]string{workerID: workerSecret}, nil)
+	dashboardClient := newAuthenticatedClient(t, h.httpSrv)
+
+	stream, connectAck := connectTestWorker(t, h, &registryv1.ConnectHello{
 		NodeId:       workerID,
 		NodeName:     "integration-node",
 		ExecutorKind: "docker",
@@ -74,21 +135,7 @@ func TestRegisterAndListLifecycle(t *testing.T) {
 		}},
 		Version:      "v0.1.0",
 		WorkerSecret: workerSecret,
-	}
-	if err := stream.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_Hello{Hello: hello},
-	}); err != nil {
-		t.Fatalf("send hello failed: %v", err)
-	}
-
-	connectResp, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv connect ack failed: %v", err)
-	}
-	connectAck := connectResp.GetConnectAck()
-	if connectAck == nil || connectAck.GetSessionId() == "" {
-		t.Fatalf("expected connect_ack with session_id, got %#v", connectResp.GetPayload())
-	}
+	}, false)
 
 	if err := stream.Send(&registryv1.ConnectRequest{
 		Payload: &registryv1.ConnectRequest_Heartbeat{
@@ -109,7 +156,7 @@ func TestRegisterAndListLifecycle(t *testing.T) {
 		t.Fatalf("expected heartbeat_ack, got %#v", heartbeatResp.GetPayload())
 	}
 
-	listOnline := requestList(t, dashboardClient, httpSrv.URL+"/api/v1/workers?status=online")
+	listOnline := requestList(t, dashboardClient, h.httpSrv.URL+"/api/v1/workers?status=online")
 	if listOnline.Total != 1 || len(listOnline.Items) != 1 {
 		t.Fatalf("expected one online worker after register, got total=%d len=%d", listOnline.Total, len(listOnline.Items))
 	}
@@ -117,10 +164,10 @@ func TestRegisterAndListLifecycle(t *testing.T) {
 		t.Fatalf("unexpected online worker payload")
 	}
 
-	handler.nowFn = func() time.Time {
+	h.handler.nowFn = func() time.Time {
 		return time.Now().Add(16 * time.Second)
 	}
-	listOffline := requestList(t, dashboardClient, httpSrv.URL+"/api/v1/workers?status=offline")
+	listOffline := requestList(t, dashboardClient, h.httpSrv.URL+"/api/v1/workers?status=offline")
 	if listOffline.Total != 1 || len(listOffline.Items) != 1 {
 		t.Fatalf("expected one offline worker after heartbeat timeout, got total=%d len=%d", listOffline.Total, len(listOffline.Items))
 	}
@@ -130,7 +177,7 @@ func TestRegisterAndListLifecycle(t *testing.T) {
 }
 
 func TestLegacyTokenHeaderIsRejected(t *testing.T) {
-	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil, nil, nil, ":50051")
+	handler := NewWorkerHandler(registrytest.NewStore(t), 15*time.Second, nil)
 	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/commands/echo", strings.NewReader(`{"message":"hello"}`))
@@ -145,68 +192,18 @@ func TestLegacyTokenHeaderIsRejected(t *testing.T) {
 }
 
 func TestEchoCommandLifecycle(t *testing.T) {
-	store := registrytest.NewStore(t)
 	const workerID = "node-echo-1"
 	const workerSecret = "secret-echo-1"
 
-	registrySvc := grpcserver.NewRegistryService(
-		store,
-		map[string]string{workerID: workerSecret},
-		5,
-		15,
-		60*time.Second,
-	)
-	grpcSrv := grpcserver.NewServer(registrySvc)
-	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to open grpc listener: %v", err)
-	}
-	defer grpcListener.Close()
-	go func() {
-		_ = grpcSrv.Serve(grpcListener)
-	}()
-	defer grpcSrv.Stop()
-
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
-	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
-	httpSrv := httptest.NewServer(router)
-	defer httpSrv.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, err := grpc.NewClient(grpcListener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("failed to dial grpc: %v", err)
-	}
-	defer conn.Close()
-
-	client := registryv1.NewWorkerRegistryServiceClient(conn)
-	stream, err := client.Connect(ctx)
-	if err != nil {
-		t.Fatalf("connect failed: %v", err)
-	}
-
-	hello := &registryv1.ConnectHello{
+	h := startIntegrationHarness(t, nil, map[string]string{workerID: workerSecret}, nil)
+	stream, _ := connectTestWorker(t, h, &registryv1.ConnectHello{
 		NodeId:       workerID,
 		NodeName:     "echo-worker",
 		ExecutorKind: "docker",
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: "echo"}},
 		Version:      "v0.1.0",
 		WorkerSecret: workerSecret,
-	}
-	if err := stream.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_Hello{Hello: hello},
-	}); err != nil {
-		t.Fatalf("send hello failed: %v", err)
-	}
-
-	connectResp, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv connect ack failed: %v", err)
-	}
-	if connectResp.GetConnectAck() == nil {
-		t.Fatalf("expected connect_ack, got %#v", connectResp.GetPayload())
-	}
+	}, false)
 
 	go func() {
 		for {
@@ -230,7 +227,7 @@ func TestEchoCommandLifecycle(t *testing.T) {
 		}
 	}()
 
-	res, err := postJSONWithMCPToken(httpSrv.URL+"/api/v1/commands/echo", `{"message":"hello echo"}`)
+	res, err := postJSONWithMCPToken(h.httpSrv.URL+"/api/v1/commands/echo", `{"message":"hello echo"}`)
 	if err != nil {
 		t.Fatalf("failed to call echo API: %v", err)
 	}
@@ -250,67 +247,19 @@ func TestEchoCommandLifecycle(t *testing.T) {
 
 func TestTaskLifecycleSync(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
 	const workerID = "node-task-1"
 	const workerSecret = "secret-task-1"
 
-	registrySvc := grpcserver.NewRegistryService(
-		store,
-		map[string]string{workerID: workerSecret},
-		5,
-		15,
-		60*time.Second,
-	)
-	grpcSrv := grpcserver.NewServer(registrySvc)
-	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to open grpc listener: %v", err)
-	}
-	defer grpcListener.Close()
-	go func() {
-		_ = grpcSrv.Serve(grpcListener)
-	}()
-	defer grpcSrv.Stop()
-
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
-	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
-	httpSrv := httptest.NewServer(router)
-	defer httpSrv.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, err := grpc.NewClient(grpcListener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("failed to dial grpc: %v", err)
-	}
-	defer conn.Close()
-
-	client := registryv1.NewWorkerRegistryServiceClient(conn)
-	stream, err := client.Connect(ctx)
-	if err != nil {
-		t.Fatalf("connect failed: %v", err)
-	}
-
-	hello := &registryv1.ConnectHello{
+	h := startIntegrationHarness(t, store, map[string]string{workerID: workerSecret}, nil)
+	stream, _ := connectTestWorker(t, h, &registryv1.ConnectHello{
 		NodeId:       workerID,
 		NodeName:     "task-worker",
 		ExecutorKind: "docker",
 		Capabilities: []*registryv1.CapabilityDeclaration{{Name: "echo", MaxInflight: 4}},
 		Version:      "v0.1.0",
 		WorkerSecret: workerSecret,
-	}
-	if err := stream.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_Hello{Hello: hello},
-	}); err != nil {
-		t.Fatalf("send hello failed: %v", err)
-	}
-
-	connectResp, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv connect ack failed: %v", err)
-	}
-	if connectResp.GetConnectAck() == nil {
-		t.Fatalf("expected connect_ack, got %#v", connectResp.GetPayload())
-	}
+	}, false)
 
 	go func() {
 		for {
@@ -335,7 +284,7 @@ func TestTaskLifecycleSync(t *testing.T) {
 	}()
 
 	res, err := postJSONWithMCPToken(
-		httpSrv.URL+"/api/v1/tasks",
+		h.httpSrv.URL+"/api/v1/tasks",
 		`{"capability":"echo","input":{"message":"hello task"},"mode":"sync","wait_ms":1000,"timeout_ms":5000}`,
 	)
 	if err != nil {
@@ -360,47 +309,14 @@ func TestTaskLifecycleSync(t *testing.T) {
 
 func TestMCPLifecycle(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
 	const workerID = "node-mcp-1"
 	const workerSecret = "secret-mcp-1"
 
-	registrySvc := grpcserver.NewRegistryService(
-		store,
-		map[string]string{workerID: workerSecret},
-		5,
-		15,
-		60*time.Second,
-	)
-	grpcSrv := grpcserver.NewServer(registrySvc)
-	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to open grpc listener: %v", err)
-	}
-	defer grpcListener.Close()
-	go func() {
-		_ = grpcSrv.Serve(grpcListener)
-	}()
-	defer grpcSrv.Stop()
-
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
-	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
-	httpSrv := httptest.NewServer(router)
-	defer httpSrv.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, err := grpc.NewClient(grpcListener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("failed to dial grpc: %v", err)
-	}
-	defer conn.Close()
-
-	client := registryv1.NewWorkerRegistryServiceClient(conn)
-	stream, err := client.Connect(ctx)
-	if err != nil {
-		t.Fatalf("connect failed: %v", err)
-	}
-
-	hello := &registryv1.ConnectHello{
+	h := startIntegrationHarness(t, store, map[string]string{workerID: workerSecret}, nil)
+	httpSrv := h.httpSrv
+	ctx := h.ctx
+	stream, _ := connectTestWorker(t, h, &registryv1.ConnectHello{
 		NodeId:       workerID,
 		NodeName:     "mcp-worker",
 		ExecutorKind: "docker",
@@ -410,20 +326,7 @@ func TestMCPLifecycle(t *testing.T) {
 		},
 		Version:      "v0.1.0",
 		WorkerSecret: workerSecret,
-	}
-	if err := stream.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_Hello{Hello: hello},
-	}); err != nil {
-		t.Fatalf("send hello failed: %v", err)
-	}
-
-	connectResp, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv connect ack failed: %v", err)
-	}
-	if connectResp.GetConnectAck() == nil {
-		t.Fatalf("expected connect_ack, got %#v", connectResp.GetPayload())
-	}
+	}, false)
 
 	go func() {
 		for {
@@ -497,7 +400,7 @@ func TestMCPLifecycle(t *testing.T) {
 		Name:    "mcp-integration-client",
 		Version: "v0.1.0",
 	}, nil)
-	_, err = mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
+	_, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             httpSrv.URL + "/mcp",
 		DisableStandaloneSSE: true,
 	}, nil)
@@ -526,7 +429,7 @@ func TestMCPLifecycle(t *testing.T) {
 		t.Fatalf("expected mcp echo tool success, got error=%q", firstTextContent(echoResult))
 	}
 	echoStructured := structuredContentMap(t, echoResult.StructuredContent)
-	if got := toString(t, echoStructured["message"]); got != "hello mcp" {
+	if got := asString(t, echoStructured["message"]); got != "hello mcp" {
 		t.Fatalf("expected echo message hello mcp, got %q", got)
 	}
 
@@ -541,57 +444,24 @@ func TestMCPLifecycle(t *testing.T) {
 		t.Fatalf("expected mcp pythonExec tool success, got error=%q", firstTextContent(pythonResult))
 	}
 	pythonStructured := structuredContentMap(t, pythonResult.StructuredContent)
-	if got := toString(t, pythonStructured["output"]); got != "ran:print('ok')" {
+	if got := asString(t, pythonStructured["output"]); got != "ran:print('ok')" {
 		t.Fatalf("unexpected pythonExec output: %q", got)
 	}
-	if got := toInt(t, pythonStructured["exit_code"]); got != 7 {
+	if got := asInt(t, pythonStructured["exit_code"]); got != 7 {
 		t.Fatalf("expected exit_code=7, got %d", got)
 	}
 }
 
 func TestTerminalLifecycle(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
 	const workerID = "node-terminal-1"
 	const workerSecret = "secret-terminal-1"
 
-	registrySvc := grpcserver.NewRegistryService(
-		store,
-		map[string]string{workerID: workerSecret},
-		5,
-		15,
-		60*time.Second,
-	)
-	grpcSrv := grpcserver.NewServer(registrySvc)
-	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to open grpc listener: %v", err)
-	}
-	defer grpcListener.Close()
-	go func() {
-		_ = grpcSrv.Serve(grpcListener)
-	}()
-	defer grpcSrv.Stop()
-
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
-	router := mustNewRouter(t, handler, newTestConsoleAuth(t), newTestMCPAuth(t), nil)
-	httpSrv := httptest.NewServer(router)
-	defer httpSrv.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, err := grpc.NewClient(grpcListener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("failed to dial grpc: %v", err)
-	}
-	defer conn.Close()
-
-	client := registryv1.NewWorkerRegistryServiceClient(conn)
-	stream, err := client.Connect(ctx)
-	if err != nil {
-		t.Fatalf("connect failed: %v", err)
-	}
-
-	hello := &registryv1.ConnectHello{
+	h := startIntegrationHarness(t, store, map[string]string{workerID: workerSecret}, nil)
+	httpSrv := h.httpSrv
+	ctx := h.ctx
+	stream, _ := connectTestWorker(t, h, &registryv1.ConnectHello{
 		NodeId:       workerID,
 		NodeName:     "terminal-worker",
 		ExecutorKind: "docker",
@@ -601,21 +471,7 @@ func TestTerminalLifecycle(t *testing.T) {
 		},
 		Version:      "v0.1.0",
 		WorkerSecret: workerSecret,
-	}
-	if err := stream.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_Hello{Hello: hello},
-	}); err != nil {
-		t.Fatalf("send hello failed: %v", err)
-	}
-
-	connectResp, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv connect ack failed: %v", err)
-	}
-	if connectResp.GetConnectAck() == nil {
-		t.Fatalf("expected connect_ack, got %#v", connectResp.GetPayload())
-	}
-	completeEmptyTerminalRecovery(t, stream, connectResp.GetConnectAck())
+	}, true)
 
 	go func() {
 		sessionContent := map[string]string{}
@@ -928,7 +784,7 @@ func TestTerminalLifecycle(t *testing.T) {
 		t.Fatalf("expected mcp terminalExec success, got error=%q", firstTextContent(toolResult))
 	}
 	terminalStructured := structuredContentMap(t, toolResult.StructuredContent)
-	if got := toString(t, terminalStructured["stdout"]); got != "persisted" {
+	if got := asString(t, terminalStructured["stdout"]); got != "persisted" {
 		t.Fatalf("unexpected terminalExec output: %q", got)
 	}
 
@@ -1037,62 +893,31 @@ func TestTerminalLifecycle(t *testing.T) {
 
 func TestTokenIsolationLifecycle(t *testing.T) {
 	store := registrytest.NewStore(t)
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
+	registrytest.SeedAccount(t, store, "acc-test-member")
 	const workerID = "node-token-isolation-1"
 	const workerSecret = "secret-token-isolation-1"
 
-	registrySvc := grpcserver.NewRegistryService(
-		store,
-		map[string]string{workerID: workerSecret},
-		5,
-		15,
-		60*time.Second,
-	)
-	grpcSrv := grpcserver.NewServer(registrySvc)
-	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to open grpc listener: %v", err)
-	}
-	defer grpcListener.Close()
-	go func() {
-		_ = grpcSrv.Serve(grpcListener)
-	}()
-	defer grpcSrv.Stop()
-
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
 	mcpAuth := newBareTestMCPAuth(t)
 	tokenA := testMCPToken
 	tokenB := testMCPTokenB
-	if _, _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-a", &tokenA); err != nil {
+	if _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-a", &tokenA); err != nil {
 		t.Fatalf("seed token-a failed: %v", err)
 	}
-	if _, _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-b", &tokenB); err != nil {
+	if _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-b", &tokenB); err != nil {
 		t.Fatalf("seed token-b failed: %v", err)
 	}
 	const secondAccountID = "acc-test-member"
 	seedTestAccount(t, mcpAuth.queries, secondAccountID, "member-test", "member-pass", false)
 	tokenC := "mcp-token-test-c"
-	if _, _, err := mcpAuth.createToken(context.Background(), secondAccountID, "token-c", &tokenC); err != nil {
+	if _, err := mcpAuth.createToken(context.Background(), secondAccountID, "token-c", &tokenC); err != nil {
 		t.Fatalf("seed token-c failed: %v", err)
 	}
-	router := mustNewRouter(t, handler, newTestConsoleAuth(t), mcpAuth, nil)
-	httpSrv := httptest.NewServer(router)
-	defer httpSrv.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, err := grpc.NewClient(grpcListener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("failed to dial grpc: %v", err)
-	}
-	defer conn.Close()
-
-	client := registryv1.NewWorkerRegistryServiceClient(conn)
-	stream, err := client.Connect(ctx)
-	if err != nil {
-		t.Fatalf("connect failed: %v", err)
-	}
-
-	hello := &registryv1.ConnectHello{
+	h := startIntegrationHarness(t, store, map[string]string{workerID: workerSecret}, mcpAuth)
+	httpSrv := h.httpSrv
+	ctx := h.ctx
+	stream, _ := connectTestWorker(t, h, &registryv1.ConnectHello{
 		NodeId:       workerID,
 		NodeName:     "token-isolation-worker",
 		ExecutorKind: "docker",
@@ -1103,21 +928,7 @@ func TestTokenIsolationLifecycle(t *testing.T) {
 		},
 		Version:      "v0.1.0",
 		WorkerSecret: workerSecret,
-	}
-	if err := stream.Send(&registryv1.ConnectRequest{
-		Payload: &registryv1.ConnectRequest_Hello{Hello: hello},
-	}); err != nil {
-		t.Fatalf("send hello failed: %v", err)
-	}
-
-	connectResp, err := stream.Recv()
-	if err != nil {
-		t.Fatalf("recv connect ack failed: %v", err)
-	}
-	if connectResp.GetConnectAck() == nil {
-		t.Fatalf("expected connect_ack, got %#v", connectResp.GetPayload())
-	}
-	completeEmptyTerminalRecovery(t, stream, connectResp.GetConnectAck())
+	}, true)
 
 	go func() {
 		sessionContent := map[string]string{}
@@ -1570,82 +1381,50 @@ func TestReadImageComputerUseRoutesByOwner(t *testing.T) {
 	tokenD := "mcp-token-test-d"
 
 	now := time.Unix(1_700_008_000, 0)
-	seeded := store.SeedProvisionedWorkers([]registry.ProvisionedWorker{
+	registrytest.SeedAccount(t, store, testDashboardAccountID)
+	registrytest.SeedAccount(t, store, secondAccountID)
+	registrytest.SeedAccount(t, store, thirdAccountID)
+	seeded := registrytest.SeedProvisionedWorkers(t, store, []registry.ProvisionedWorker{
 		{
-			NodeID: workerAID,
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    testDashboardAccountID,
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     workerAID,
+			OwnerID:    testDashboardAccountID,
+			WorkerType: registry.WorkerTypeSys,
 		},
 		{
-			NodeID: workerBID,
-			Labels: map[string]string{
-				registry.LabelOwnerIDKey:    secondAccountID,
-				registry.LabelWorkerTypeKey: registry.WorkerTypeSys,
-			},
+			NodeID:     workerBID,
+			OwnerID:    secondAccountID,
+			WorkerType: registry.WorkerTypeSys,
 		},
 	}, now, 15*time.Second)
 	if seeded != 2 {
 		t.Fatalf("expected two seeded worker-sys nodes, got %d", seeded)
 	}
 
-	registrySvc := grpcserver.NewRegistryService(
-		store,
-		map[string]string{
-			workerAID: workerASecret,
-			workerBID: workerBSecret,
-		},
-		5,
-		15,
-		60*time.Second,
-	)
-	grpcSrv := grpcserver.NewServer(registrySvc)
-	grpcListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("failed to open grpc listener: %v", err)
-	}
-	defer grpcListener.Close()
-	go func() {
-		_ = grpcSrv.Serve(grpcListener)
-	}()
-	defer grpcSrv.Stop()
-
-	handler := NewWorkerHandler(store, 15*time.Second, registrySvc, registrySvc, registrySvc, ":50051")
 	mcpAuth := newBareTestMCPAuth(t)
-	if _, _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-a", &tokenA); err != nil {
+	if _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-a", &tokenA); err != nil {
 		t.Fatalf("seed token-a failed: %v", err)
 	}
-	if _, _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-b", &tokenB); err != nil {
+	if _, err := mcpAuth.createToken(context.Background(), testDashboardAccountID, "token-b", &tokenB); err != nil {
 		t.Fatalf("seed token-b failed: %v", err)
 	}
 	seedTestAccount(t, mcpAuth.queries, secondAccountID, "member-test", "member-pass", false)
-	if _, _, err := mcpAuth.createToken(context.Background(), secondAccountID, "token-c", &tokenC); err != nil {
+	if _, err := mcpAuth.createToken(context.Background(), secondAccountID, "token-c", &tokenC); err != nil {
 		t.Fatalf("seed token-c failed: %v", err)
 	}
 	seedTestAccount(t, mcpAuth.queries, thirdAccountID, "no-worker-test", "no-worker-pass", false)
-	if _, _, err := mcpAuth.createToken(context.Background(), thirdAccountID, "token-d", &tokenD); err != nil {
+	if _, err := mcpAuth.createToken(context.Background(), thirdAccountID, "token-d", &tokenD); err != nil {
 		t.Fatalf("seed token-d failed: %v", err)
 	}
-	router := mustNewRouter(t, handler, newTestConsoleAuth(t), mcpAuth, nil)
-	httpSrv := httptest.NewServer(router)
-	defer httpSrv.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	conn, err := grpc.NewClient(grpcListener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("failed to dial grpc: %v", err)
-	}
-	defer conn.Close()
-	client := registryv1.NewWorkerRegistryServiceClient(conn)
+	h := startIntegrationHarness(t, store, map[string]string{
+		workerAID: workerASecret,
+		workerBID: workerBSecret,
+	}, mcpAuth)
+	httpSrv := h.httpSrv
+	ctx := h.ctx
 
 	startWorker := func(workerID string, workerSecret string, marker string) grpc.BidiStreamingClient[registryv1.ConnectRequest, registryv1.ConnectResponse] {
-		stream, connectErr := client.Connect(ctx)
-		if connectErr != nil {
-			t.Fatalf("connect worker %s failed: %v", workerID, connectErr)
-		}
-		hello := &registryv1.ConnectHello{
+		stream, _ := connectTestWorker(t, h, &registryv1.ConnectHello{
 			NodeId:       workerID,
 			NodeName:     workerID,
 			ExecutorKind: "sys",
@@ -1655,19 +1434,7 @@ func TestReadImageComputerUseRoutesByOwner(t *testing.T) {
 			},
 			Version:      "v0.1.0",
 			WorkerSecret: workerSecret,
-		}
-		if err := stream.Send(&registryv1.ConnectRequest{
-			Payload: &registryv1.ConnectRequest_Hello{Hello: hello},
-		}); err != nil {
-			t.Fatalf("send hello for %s failed: %v", workerID, err)
-		}
-		resp, err := stream.Recv()
-		if err != nil {
-			t.Fatalf("recv connect ack for %s failed: %v", workerID, err)
-		}
-		if resp.GetConnectAck() == nil {
-			t.Fatalf("expected connect_ack for %s, got %#v", workerID, resp.GetPayload())
-		}
+		}, false)
 
 		go func() {
 			for {
@@ -1859,28 +1626,6 @@ func firstTextContent(result *mcp.CallToolResult) string {
 	return text.Text
 }
 
-func toString(t *testing.T, value any) string {
-	t.Helper()
-	parsed, ok := value.(string)
-	if !ok {
-		t.Fatalf("expected string value, got %#v", value)
-	}
-	return parsed
-}
-
-func toInt(t *testing.T, value any) int {
-	t.Helper()
-	switch typed := value.(type) {
-	case int:
-		return typed
-	case float64:
-		return int(typed)
-	default:
-		t.Fatalf("expected numeric value, got %#v", value)
-		return 0
-	}
-}
-
 type mcpTokenTransport struct {
 	base  http.RoundTripper
 	token string
@@ -1926,7 +1671,7 @@ func postJSONWithToken(url string, body string, token string) (*http.Response, e
 	return http.DefaultClient.Do(req)
 }
 
-func requestList(t *testing.T, client *http.Client, url string) listWorkersResponse {
+func requestList(t *testing.T, client *http.Client, url string) pagedResponse[workerItem] {
 	t.Helper()
 
 	res, err := client.Get(url)
@@ -1938,7 +1683,7 @@ func requestList(t *testing.T, client *http.Client, url string) listWorkersRespo
 		t.Fatalf("expected 200 response, got %d", res.StatusCode)
 	}
 
-	var payload listWorkersResponse
+	var payload pagedResponse[workerItem]
 	if err := json.NewDecoder(res.Body).Decode(&payload); err != nil {
 		t.Fatalf("failed to decode list response: %v", err)
 	}

@@ -17,10 +17,6 @@ const statusOptions = [
   { value: 'online', label: 'Online' },
   { value: 'offline', label: 'Offline' },
 ] as const satisfies ReadonlyArray<{ value: WorkerStatus; label: string }>
-
-function handleStatusUpdate(value: string): void {
-  emit('setStatus', value as WorkerStatus)
-}
 </script>
 
 <template>
@@ -31,7 +27,7 @@ function handleStatusUpdate(value: string): void {
       :model-value="statusFilter"
       :options="statusOptions"
       aria-label="Filter workers by status"
-      @update:model-value="handleStatusUpdate"
+      @update:model-value="emit('setStatus', $event)"
     />
 
     <label
@@ -39,7 +35,7 @@ function handleStatusUpdate(value: string): void {
     >
       <input
         type="checkbox"
-        class="ui-checkbox h-4 w-4 rounded"
+        class="h-4 w-4 rounded border-stroke bg-surface accent-accent"
         :checked="showDetails"
         @change="emit('update:showDetails', ($event.target as HTMLInputElement).checked)"
       />

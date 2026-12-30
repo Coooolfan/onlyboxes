@@ -1,8 +1,9 @@
 -- name: GetWorkerNodeByID :one
 SELECT
     node_id,
-    session_id,
     provisioned,
+    owner_id,
+    worker_type,
     node_name,
     executor_kind,
     version,
@@ -15,8 +16,9 @@ LIMIT 1;
 -- name: ListWorkerNodesOrdered :many
 SELECT
     node_id,
-    session_id,
     provisioned,
+    owner_id,
+    worker_type,
     node_name,
     executor_kind,
     version,
@@ -28,17 +30,19 @@ ORDER BY registered_at_unix_ms ASC, node_id ASC;
 -- name: UpsertWorkerNode :exec
 INSERT INTO worker_nodes (
     node_id,
-    session_id,
     provisioned,
+    owner_id,
+    worker_type,
     node_name,
     executor_kind,
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(node_id) DO UPDATE SET
-    session_id = excluded.session_id,
     provisioned = excluded.provisioned,
+    owner_id = excluded.owner_id,
+    worker_type = excluded.worker_type,
     node_name = excluded.node_name,
     executor_kind = excluded.executor_kind,
     version = excluded.version,
@@ -48,39 +52,25 @@ ON CONFLICT(node_id) DO UPDATE SET
 -- name: InsertProvisionedWorkerNodeIfAbsent :execrows
 INSERT INTO worker_nodes (
     node_id,
-    session_id,
     provisioned,
+    owner_id,
+    worker_type,
     node_name,
     executor_kind,
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, '', 1, ?, '', '', ?, ?)
+) VALUES (?, 1, ?, ?, ?, '', '', ?, ?)
 ON CONFLICT(node_id) DO NOTHING;
 
 -- name: DeleteWorkerNodeByID :execrows
 DELETE FROM worker_nodes
 WHERE node_id = ?;
 
--- name: UpdateWorkerHeartbeatBySession :execrows
+-- name: UpdateWorkerLastSeen :execrows
 UPDATE worker_nodes
 SET last_seen_at_unix_ms = ?
-WHERE node_id = ? AND session_id = ?;
-
--- name: ClearWorkerSessionByNode :execrows
-UPDATE worker_nodes
-SET session_id = ''
 WHERE node_id = ?;
-
--- name: ClearWorkerSessionByNodeAndSession :execrows
-UPDATE worker_nodes
-SET session_id = ''
-WHERE node_id = ? AND session_id = ?;
-
--- name: ClearAllWorkerSessions :execrows
-UPDATE worker_nodes
-SET session_id = ''
-WHERE session_id <> '';
 
 -- name: ListWorkerCapabilitiesAll :many
 SELECT
@@ -140,50 +130,22 @@ INSERT INTO worker_labels (
 ON CONFLICT(node_id, label_key) DO UPDATE SET
     label_value = excluded.label_value;
 
--- name: ListOnlineWorkerNodeIDsByCapability :many
-SELECT wn.node_id
-FROM worker_nodes wn
-JOIN worker_capabilities wc ON wc.node_id = wn.node_id
-WHERE LOWER(wc.capability_name) = ?
-  AND wn.last_seen_at_unix_ms >= ?
-  AND wn.session_id <> ''
-ORDER BY wn.node_id ASC;
-
 -- name: ListWorkerNodeIDsByOwnerAndType :many
-SELECT wn.node_id
-FROM worker_nodes wn
-JOIN worker_labels owner_label
-  ON owner_label.node_id = wn.node_id
-  AND owner_label.label_key = 'obx.owner_id'
-JOIN worker_labels type_label
-  ON type_label.node_id = wn.node_id
-  AND type_label.label_key = 'obx.worker_type'
-WHERE owner_label.label_value = ?
-  AND type_label.label_value = ?
-ORDER BY wn.node_id ASC;
-
--- name: ListOnlineWorkerNodeIDsByOwnerTypeAndCapability :many
-SELECT wn.node_id
-FROM worker_nodes wn
-JOIN worker_capabilities wc
-  ON wc.node_id = wn.node_id
-JOIN worker_labels owner_label
-  ON owner_label.node_id = wn.node_id
-  AND owner_label.label_key = 'obx.owner_id'
-JOIN worker_labels type_label
-  ON type_label.node_id = wn.node_id
-  AND type_label.label_key = 'obx.worker_type'
-WHERE LOWER(wc.capability_name) = ?
-  AND owner_label.label_value = ?
-  AND type_label.label_value = ?
-  AND wn.last_seen_at_unix_ms >= ?
-  AND wn.session_id <> ''
-ORDER BY wn.node_id ASC;
+SELECT node_id
+FROM worker_nodes
+WHERE owner_id = ?
+  AND worker_type = ?
+ORDER BY node_id ASC;
 
 -- name: DeleteOfflineRuntimeWorkers :execrows
 DELETE FROM worker_nodes
 WHERE provisioned = 0
-  AND last_seen_at_unix_ms < ?;
+  AND last_seen_at_unix_ms < ?
+  AND NOT EXISTS (
+      SELECT 1
+      FROM terminal_session_routes t
+      WHERE t.node_id = worker_nodes.node_id
+  );
 
 -- name: GetWorkerCredentialByNode :one
 SELECT
@@ -195,16 +157,6 @@ SELECT
 FROM worker_credentials
 WHERE node_id = ?
 LIMIT 1;
-
--- name: ListWorkerCredentials :many
-SELECT
-    node_id,
-    secret_hash,
-    hash_algo,
-    created_at_unix_ms,
-    updated_at_unix_ms
-FROM worker_credentials
-ORDER BY node_id ASC;
 
 -- name: InsertWorkerCredentialIfAbsent :execrows
 INSERT INTO worker_credentials (

@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/onlyboxes/onlyboxes/pkg/volume"
-	"github.com/onlyboxes/onlyboxes/worker/worker-docker/internal/logging"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 const (
@@ -35,10 +35,10 @@ func releaseUnusedVolume(id string) bool {
 	defer cancel()
 	start := time.Now()
 	if err := releaseVolume(ctx, id); err != nil {
-		logging.Warnf("volume release pending: lease=%s err=%v", id, err)
+		workerbase.Warnf("volume release pending: lease=%s err=%v", id, err)
 		return false
 	}
-	logging.Infof("persistent volume released: lease=%s duration=%s", id, time.Since(start))
+	workerbase.Infof("persistent volume released: lease=%s duration=%s", id, time.Since(start))
 	return true
 }
 
@@ -49,7 +49,7 @@ func (m *terminalSessionManager) acquireVolume(ctx context.Context, session *ter
 	if err != nil {
 		return "", err
 	}
-	logging.Infof("persistent volume mounted: key=%s duration=%s", session.volumeKey, time.Since(start))
+	workerbase.Infof("persistent volume mounted: key=%s duration=%s", session.volumeKey, time.Since(start))
 	return lease.Mount, nil
 }
 
@@ -60,24 +60,24 @@ func (m *terminalSessionManager) releaseUnusedVolumes() {
 		var err error
 		leases, err = volume.Owned(m.workerID)
 		if err != nil && !(os.IsPermission(err) && getVolumeConfig().Dir == "") {
-			logging.Warnf("volume lease discovery failed: %v", err)
+			workerbase.Warnf("volume lease discovery failed: %v", err)
 		}
 	}
 	m.cleanupUnusedVolumeLeases(leases)
 }
 
 func (m *terminalSessionManager) cleanupUnusedVolumeLeases(leases []volume.Lease) {
-	m.mu.Lock()
-	managed := make(map[string]bool, len(m.sessions)+len(m.retiringVolumes))
-	for _, s := range m.sessions {
+	m.pool.Lock()
+	managed := make(map[string]bool, m.pool.LenLocked()+len(m.retiringVolumes))
+	m.pool.ForEachLocked(func(_ string, s *terminalSession) {
 		managed[s.containerName] = true
-	}
+	})
 	retired := make([]*terminalSession, 0, len(m.retiringVolumes))
 	for _, s := range m.retiringVolumes {
 		managed[s.containerName] = true
 		retired = append(retired, s)
 	}
-	m.mu.Unlock()
+	m.pool.Unlock()
 	for _, s := range retired {
 		m.cleanupSession(s)
 	}

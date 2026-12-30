@@ -1,13 +1,5 @@
 <script setup lang="ts">
-type BadgeTone =
-  | 'soft'
-  | 'warning'
-  | 'admin'
-  | 'member'
-  | 'online'
-  | 'offline'
-  | 'stale'
-  | 'neutral'
+type BadgeTone = 'soft' | 'admin' | 'member' | 'online' | 'offline' | 'stale' | 'neutral'
 
 withDefaults(
   defineProps<{
@@ -24,13 +16,12 @@ withDefaults(
 )
 
 const toneClass: Record<BadgeTone, string> = {
-  soft: 'ui-badge-soft',
-  warning: 'ui-badge-warning',
-  admin: 'ui-role-badge-admin',
-  member: 'ui-role-badge-member',
-  online: 'ui-status-badge-online',
-  offline: 'ui-status-badge-offline',
-  stale: 'ui-status-badge-stale',
+  soft: 'bg-surface-soft text-secondary border-stroke',
+  admin: 'bg-admin-surface text-admin border-admin-border',
+  member: 'bg-member-surface text-member border-member-border',
+  online: 'bg-online-surface text-online border-online-border',
+  offline: 'bg-offline-surface text-offline border-offline-border',
+  stale: 'bg-stale-surface text-stale border-stale-border',
   neutral: 'border-stroke bg-surface text-tertiary',
 }
 </script>

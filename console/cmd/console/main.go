@@ -87,38 +87,19 @@ func main() {
 	if err != nil {
 		fatal("failed to initialize registry store", "error", err)
 	}
-	initialCredentialHashes := store.ListCredentialHashes()
-
 	registryService := grpcserver.NewRegistryService(
 		store,
-		initialCredentialHashes,
 		cfg.HeartbeatIntervalSec,
 		int32(cfg.OfflineTTL/time.Second),
-		cfg.ReplayWindow,
 	)
-	registryService.SetHasher(db.Hasher)
 	registryService.SetPersistentVolumeConfig(volumeConfig)
 	registryService.SetWorkerConnectionConflictPolicy(cfg.WorkerConnectionPolicy)
 	registryService.SetTaskRetention(time.Duration(cfg.TaskRetentionDays) * 24 * time.Hour)
 	registryService.SetComputerUseSessionIDPrefix(cfg.ComputerUseSessionIDPrefix)
 	registryService.ConfigureProxy(cfg.ProxyEnabled, cfg.ProxyAllowedWorkerCIDRs, cfg.ProxyAllowedWorkerPorts, cfg.ProxyAllowedDirectDomains)
-	restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	if err := registryService.RestoreTerminalSessionRoutes(restoreCtx, time.Now()); err != nil {
-		restoreCancel()
-		fatal("failed to restore terminal session routes", "error", err)
-	}
-	restoreCancel()
 	grpcSrv := grpcserver.NewServer(registryService)
-	httpHandler := httpapi.NewWorkerHandler(
-		store,
-		cfg.OfflineTTL,
-		registryService,
-		registryService,
-		registryService,
-		cfg.GRPCAddr,
-	)
+	httpHandler := httpapi.NewWorkerHandler(store, cfg.OfflineTTL, registryService)
 	httpHandler.SetComputerUseSessionIDPrefix(cfg.ComputerUseSessionIDPrefix)
-	httpHandler.SetRegistryService(registryService)
 	var proxyRouteHandler *httpapi.ProxyRouteHandler
 	if cfg.ProxyEnabled {
 		if len(cfg.ProxyAllowedDirectDomains) == 0 {
@@ -138,13 +119,6 @@ func main() {
 		if err != nil {
 			fatal("failed to initialize proxy routes", "error", err)
 		}
-		restoreCtx, restoreCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if err := proxyRouteHandler.Restore(restoreCtx, time.Now()); err != nil {
-			restoreCancel()
-			fatal("failed to restore proxy routes", "error", err)
-		}
-		restoreCancel()
-		registryService.SetProxyRouteSessionRevoker(proxyRouteHandler)
 		httpHandler.SetProxyRouteHandler(proxyRouteHandler)
 	}
 	if cfg.ExportFileEnabled() {
@@ -166,14 +140,11 @@ func main() {
 			cfg.ExportReturnSchema,
 		)
 	}
-	consoleAuth, err := httpapi.NewConsoleAuth(db.Queries, cfg.EnableRegistration)
+	consoleAuth, err := httpapi.NewConsoleAuth(db, cfg.EnableRegistration)
 	if err != nil {
 		fatal("failed to initialize console auth", "error", err)
 	}
-	consoleAuth.SetPersistenceDB(db)
-	if proxyRouteHandler != nil {
-		consoleAuth.SetProxyRouteRevoker(proxyRouteHandler)
-	}
+	consoleAuth.SetAccountDeletedHook(registryService.EvictAccountRuntime)
 	if trimmedDashboardKey := strings.TrimSpace(cfg.DashboardJITSigningKey); trimmedDashboardKey != "" {
 		if trimmedDashboardKey == strings.TrimSpace(cfg.JITSigningKey) {
 			fatal("CONSOLE_DASHBOARD_JIT_SIGNING_KEY must differ from CONSOLE_JIT_SIGNING_KEY")
@@ -200,12 +171,27 @@ func main() {
 	}
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	defer cancelRun()
-	go startOfflinePruner(runCtx, store, cfg.OfflineTTL)
-	go startTaskPruner(runCtx, registryService)
+	go runPruner(runCtx, time.Second, "offline workers", func(now time.Time) (int, error) {
+		return store.PruneOffline(now, cfg.OfflineTTL), nil
+	})
+	go runPruner(runCtx, time.Minute, "expired tasks", func(now time.Time) (int, error) {
+		return registryService.PruneExpiredTasks(now), nil
+	})
 	go registryService.RunVolumeOperations(runCtx)
-	go startTerminalSessionRoutePruner(runCtx, registryService)
+	go runPruner(runCtx, time.Minute, "expired terminal session routes", func(now time.Time) (int, error) {
+		return registryService.PruneExpiredTerminalSessionRoutes(now), nil
+	})
+	go runPruner(runCtx, time.Minute, "expired dashboard sessions", func(now time.Time) (int, error) {
+		pruneCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
+		defer cancel()
+		return consoleAuth.PruneExpiredDashboardSessions(pruneCtx, now)
+	})
 	if proxyRouteHandler != nil {
-		go startProxyRoutePruner(runCtx, proxyRouteHandler)
+		go runPruner(runCtx, time.Minute, "expired proxy routes", func(now time.Time) (int, error) {
+			pruneCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
+			defer cancel()
+			return proxyRouteHandler.PruneExpired(pruneCtx, now)
+		})
 	}
 
 	grpcListener, err := net.Listen("tcp", cfg.GRPCAddr)
@@ -261,8 +247,8 @@ func reportServeErr(runCtx context.Context, errCh chan<- error, err error) {
 	}
 }
 
-func startOfflinePruner(ctx context.Context, store *registry.Store, offlineTTL time.Duration) {
-	ticker := time.NewTicker(1 * time.Second)
+func runPruner(ctx context.Context, interval time.Duration, label string, prune func(time.Time) (int, error)) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -270,9 +256,13 @@ func startOfflinePruner(ctx context.Context, store *registry.Store, offlineTTL t
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			removed := store.PruneOffline(now, offlineTTL)
+			removed, err := prune(now)
+			if err != nil {
+				slog.Warn("failed to prune "+label, "error", err)
+				continue
+			}
 			if removed > 0 {
-				slog.Info("pruned offline workers", "removed", removed)
+				slog.Info("pruned "+label, "removed", removed)
 			}
 		}
 	}
@@ -294,72 +284,10 @@ func stopGRPCWithTimeout(grpcSrv *grpc.Server, timeout time.Duration) {
 	}
 }
 
-func startTaskPruner(ctx context.Context, service *grpcserver.RegistryService) {
-	ticker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			removed := service.PruneExpiredTasks(now)
-			if removed > 0 {
-				slog.Info("pruned expired tasks", "removed", removed)
-			}
-		}
-	}
-}
-
-func startTerminalSessionRoutePruner(ctx context.Context, service *grpcserver.RegistryService) {
-	ticker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			removed := service.PruneExpiredTerminalSessionRoutes(now)
-			if removed > 0 {
-				slog.Info("pruned expired terminal session routes", "removed", removed)
-			}
-		}
-	}
-}
-
-func startProxyRoutePruner(ctx context.Context, handler *httpapi.ProxyRouteHandler) {
-	ticker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-ticker.C:
-			pruneCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			removed, err := handler.PruneExpired(pruneCtx, now)
-			cancel()
-			if err != nil {
-				slog.Warn("failed to prune expired proxy routes", "error", err)
-				continue
-			}
-			if removed > 0 {
-				slog.Info("pruned expired proxy routes", "removed", removed)
-			}
-		}
-	}
-}
-
 func newLogger(cfg config.Config) *slog.Logger {
-	level := slog.LevelInfo
-	switch cfg.LogLevel {
-	case "debug":
-		level = slog.LevelDebug
-	case "warn":
-		level = slog.LevelWarn
-	case "error":
-		level = slog.LevelError
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
+		level = slog.LevelInfo
 	}
 
 	options := &slog.HandlerOptions{

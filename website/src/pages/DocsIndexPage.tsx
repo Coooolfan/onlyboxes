@@ -3,24 +3,8 @@ import { Languages } from 'lucide-react'
 import { docsLocaleLabels, getDocsRootHref } from '../features/docs/registry'
 import { useSiteContext } from '../features/site/SiteContext'
 
-const copy = {
-  en: {
-    title: 'OnlyBoxes Docs',
-    body: 'Choose a documentation language to browse the static docs site.',
-    defaultLocale: 'Default',
-    recommended: 'Recommended',
-  },
-  'zh-CN': {
-    title: 'OnlyBoxes 文档',
-    body: '请选择一种文档语言以浏览预生成的静态文档站点。',
-    defaultLocale: '默认',
-    recommended: '推荐',
-  },
-} as const
-
 export default function DocsIndexPage() {
-  const { isDark, locale } = useSiteContext()
-  const pageCopy = copy[locale]
+  const { isDark } = useSiteContext()
 
   return (
     <div
@@ -37,9 +21,9 @@ export default function DocsIndexPage() {
           <Languages className="h-5 w-5" />
           Docs
         </div>
-        <h1 className="mb-4 text-4xl font-semibold tracking-tight">{pageCopy.title}</h1>
+        <h1 className="mb-4 text-4xl font-semibold tracking-tight">OnlyBoxes Docs</h1>
         <p className={`max-w-2xl text-base leading-8 ${isDark ? 'text-neutral-400' : 'text-neutral-600'}`}>
-          {pageCopy.body}
+          Choose a documentation language to browse the static docs site.
         </p>
         <div className="mt-10 grid gap-4 md:grid-cols-2">
           {(['en', 'zh-CN'] as const).map((docsLocale) => (
@@ -57,7 +41,7 @@ export default function DocsIndexPage() {
                 <div>
                   <p className="text-lg font-semibold tracking-tight">{docsLocaleLabels[docsLocale]}</p>
                   <p className={`mt-2 text-sm ${isDark ? 'text-neutral-400' : 'text-neutral-500'}`}>
-                    {docsLocale === 'en' ? pageCopy.defaultLocale : pageCopy.recommended}
+                    {docsLocale === 'en' ? 'Default' : 'Recommended'}
                   </p>
                 </div>
               </div>

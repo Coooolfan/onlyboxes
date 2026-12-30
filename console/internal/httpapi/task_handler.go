@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -11,8 +10,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/onlyboxes/onlyboxes/console/internal/grpcserver"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 const (
@@ -51,12 +48,16 @@ type taskResponse struct {
 	StatusURL   string          `json:"status_url,omitempty"`
 }
 
-func (h *WorkerHandler) SubmitTask(c *gin.Context) {
+func (h *WorkerHandler) requireTaskOwner(c *gin.Context) (string, bool) {
 	if h.dispatcher == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "task dispatcher is unavailable"})
-		return
+		return "", false
 	}
-	ownerID, ok := requireRequestOwnerID(c)
+	return requireRequestOwnerID(c)
+}
+
+func (h *WorkerHandler) SubmitTask(c *gin.Context) {
+	ownerID, ok := h.requireTaskOwner(c)
 	if !ok {
 		return
 	}
@@ -67,20 +68,14 @@ func (h *WorkerHandler) SubmitTask(c *gin.Context) {
 		return
 	}
 
-	waitMS := defaultTaskWaitMS
-	if req.WaitMS != nil {
-		waitMS = *req.WaitMS
-	}
-	timeoutMS := defaultTaskTimeoutMS
-	if req.TimeoutMS != nil {
-		timeoutMS = *req.TimeoutMS
-	}
-	if waitMS <= 0 || waitMS > maxTaskWaitMS {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "wait_ms must be between 1 and 60000"})
+	wait, errMsg := parseBoundedMS(req.WaitMS, "wait_ms", defaultTaskWaitMS, 1, maxTaskWaitMS)
+	if errMsg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
 	}
-	if timeoutMS <= 0 || timeoutMS > maxTaskTimeoutMS {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "timeout_ms must be between 1 and 600000"})
+	timeout, errMsg := parseBoundedMS(req.TimeoutMS, "timeout_ms", defaultTaskTimeoutMS, 1, maxTaskTimeoutMS)
+	if errMsg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
 	}
 
@@ -94,8 +89,8 @@ func (h *WorkerHandler) SubmitTask(c *gin.Context) {
 		Capability: req.Capability,
 		InputJSON:  append([]byte(nil), req.Input...),
 		Mode:       mode,
-		Wait:       time.Duration(waitMS) * time.Millisecond,
-		Timeout:    time.Duration(timeoutMS) * time.Millisecond,
+		Wait:       wait,
+		Timeout:    timeout,
 		RequestID:  strings.TrimSpace(req.RequestID),
 		OwnerID:    ownerID,
 	})
@@ -116,11 +111,7 @@ func (h *WorkerHandler) SubmitTask(c *gin.Context) {
 }
 
 func (h *WorkerHandler) GetTask(c *gin.Context) {
-	if h.dispatcher == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "task dispatcher is unavailable"})
-		return
-	}
-	ownerID, ok := requireRequestOwnerID(c)
+	ownerID, ok := h.requireTaskOwner(c)
 	if !ok {
 		return
 	}
@@ -135,11 +126,7 @@ func (h *WorkerHandler) GetTask(c *gin.Context) {
 }
 
 func (h *WorkerHandler) CancelTask(c *gin.Context) {
-	if h.dispatcher == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "task dispatcher is unavailable"})
-		return
-	}
-	ownerID, ok := requireRequestOwnerID(c)
+	ownerID, ok := h.requireTaskOwner(c)
 	if !ok {
 		return
 	}
@@ -161,33 +148,8 @@ func (h *WorkerHandler) CancelTask(c *gin.Context) {
 }
 
 func (h *WorkerHandler) writeTaskSubmitError(c *gin.Context, err error) {
-	var commandErr *grpcserver.CommandExecutionError
-	switch {
-	case errors.Is(err, grpcserver.ErrTaskRequestInProgress):
-		c.JSON(http.StatusConflict, gin.H{"error": "task request already in progress"})
-	case errors.Is(err, grpcserver.ErrNoCapabilityWorker):
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "no online worker supports requested capability"})
-	case errors.Is(err, grpcserver.ErrTargetWorkerOffline):
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": grpcserver.ErrTargetWorkerOffline.Error()})
-	case errors.Is(err, grpcserver.ErrTargetWorkerCapabilityUnavailable):
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": grpcserver.ErrTargetWorkerCapabilityUnavailable.Error()})
-	case errors.Is(err, grpcserver.ErrNoWorkerCapacity):
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "no online worker capacity for requested capability"})
-	case errors.As(err, &commandErr):
-		if strings.EqualFold(strings.TrimSpace(commandErr.Code), terminalExecSessionUnavailableCode) {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": commandErr.Error()})
-		} else {
-			c.JSON(http.StatusBadGateway, gin.H{"error": commandErr.Error()})
-		}
-	case errors.Is(err, context.DeadlineExceeded):
-		c.JSON(http.StatusGatewayTimeout, gin.H{"error": "task timed out"})
-	case status.Code(err) == codes.InvalidArgument:
-		c.JSON(http.StatusBadRequest, gin.H{"error": status.Convert(err).Message()})
-	case status.Code(err) == codes.PermissionDenied:
-		c.JSON(http.StatusForbidden, gin.H{"error": status.Convert(err).Message()})
-	default:
-		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to submit task"})
-	}
+	statusCode, msg := classifyTaskSubmitError(err)
+	c.JSON(statusCode, gin.H{"error": msg})
 }
 
 func mapTaskTerminalStatusToHTTP(task grpcserver.TaskSnapshot) int {

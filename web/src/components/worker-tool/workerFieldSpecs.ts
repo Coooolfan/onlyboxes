@@ -5,7 +5,6 @@ export interface WorkerFieldSpec {
   label: string
   hint: string
   kind: 'text' | 'number'
-  placeholder?: string
   min?: number
   max?: number
   step?: number
@@ -61,140 +60,95 @@ const terminalLeaseFields: WorkerFieldSpec[] = [
   },
 ]
 
-export const dockerAdvancedFields: WorkerFieldSpec[] = [
-  ...heartbeatFields,
-  {
-    key: 'pythonExecDockerImage',
-    label: 'WORKER_PYTHON_EXEC_DOCKER_IMAGE',
-    hint: 'Container image used for pythonExec capability.',
-    kind: 'text',
-  },
-  {
-    key: 'terminalExecDockerImage',
-    label: 'WORKER_TERMINAL_EXEC_DOCKER_IMAGE',
-    hint: 'Container image used for terminalExec sessions.',
-    kind: 'text',
-  },
-  {
-    key: 'pythonExecMemoryMib',
-    label: 'WORKER_PYTHON_EXEC_MEMORY_MIB',
-    hint: 'Memory limit for pythonExec containers in MiB.',
-    kind: 'number',
-    min: 1,
-  },
-  {
-    key: 'terminalExecMemoryMib',
-    label: 'WORKER_TERMINAL_EXEC_MEMORY_MIB',
-    hint: 'Memory limit for terminalExec containers in MiB.',
-    kind: 'number',
-    min: 1,
-  },
-  {
-    key: 'pythonExecCpus',
-    label: 'WORKER_PYTHON_EXEC_CPUS',
-    hint: 'CPU limit for pythonExec containers.',
-    kind: 'number',
-    min: 0.1,
-    step: 0.1,
-  },
-  {
-    key: 'terminalExecCpus',
-    label: 'WORKER_TERMINAL_EXEC_CPUS',
-    hint: 'CPU limit for terminalExec containers.',
-    kind: 'number',
-    min: 0.1,
-    step: 0.1,
-  },
-  {
-    key: 'pythonExecMaxProcesses',
-    label: 'WORKER_PYTHON_EXEC_MAX_PROCESSES',
-    hint: 'Maximum process count inside pythonExec containers.',
-    kind: 'number',
-    min: 1,
-  },
-  {
-    key: 'terminalExecMaxProcesses',
-    label: 'WORKER_TERMINAL_EXEC_MAX_PROCESSES',
-    hint: 'Maximum process count inside terminalExec containers.',
-    kind: 'number',
-    min: 1,
-  },
-  ...terminalLeaseFields,
-  {
-    key: 'terminalExportMaxBytes',
-    label: 'WORKER_TERMINAL_EXPORT_MAX_BYTES',
-    hint: 'Maximum export file size in bytes; 0 disables the limit.',
-    kind: 'number',
-    min: 0,
-  },
-]
+function createSandboxAdvancedFields(opts: {
+  imageKeyPrefix: 'Docker' | 'Boxlite'
+  envSuffix: 'DOCKER' | 'BOXLITE'
+  unit: string
+  fractionalCpus?: boolean
+  exportSpan?: boolean
+}): WorkerFieldSpec[] {
+  const cpuStep = opts.fractionalCpus ? { min: 0.1, step: 0.1 } : { min: 1 }
+  return [
+    ...heartbeatFields,
+    {
+      key: `pythonExec${opts.imageKeyPrefix}Image`,
+      label: `WORKER_PYTHON_EXEC_${opts.envSuffix}_IMAGE`,
+      hint: `Image used for pythonExec ${opts.unit}.`,
+      kind: 'text',
+    },
+    {
+      key: `terminalExec${opts.imageKeyPrefix}Image`,
+      label: `WORKER_TERMINAL_EXEC_${opts.envSuffix}_IMAGE`,
+      hint: `Image used for terminalExec ${opts.unit}.`,
+      kind: 'text',
+    },
+    {
+      key: 'pythonExecMemoryMib',
+      label: 'WORKER_PYTHON_EXEC_MEMORY_MIB',
+      hint: `Memory limit for pythonExec ${opts.unit} in MiB.`,
+      kind: 'number',
+      min: 1,
+    },
+    {
+      key: 'terminalExecMemoryMib',
+      label: 'WORKER_TERMINAL_EXEC_MEMORY_MIB',
+      hint: `Memory limit for terminalExec ${opts.unit} in MiB.`,
+      kind: 'number',
+      min: 1,
+    },
+    {
+      key: 'pythonExecCpus',
+      label: 'WORKER_PYTHON_EXEC_CPUS',
+      hint: `CPU limit for pythonExec ${opts.unit}.`,
+      kind: 'number',
+      ...cpuStep,
+    },
+    {
+      key: 'terminalExecCpus',
+      label: 'WORKER_TERMINAL_EXEC_CPUS',
+      hint: `CPU limit for terminalExec ${opts.unit}.`,
+      kind: 'number',
+      ...cpuStep,
+    },
+    {
+      key: 'pythonExecMaxProcesses',
+      label: 'WORKER_PYTHON_EXEC_MAX_PROCESSES',
+      hint: `Maximum process count inside pythonExec ${opts.unit}.`,
+      kind: 'number',
+      min: 1,
+    },
+    {
+      key: 'terminalExecMaxProcesses',
+      label: 'WORKER_TERMINAL_EXEC_MAX_PROCESSES',
+      hint: `Maximum process count inside terminalExec ${opts.unit}.`,
+      kind: 'number',
+      min: 1,
+    },
+    ...terminalLeaseFields,
+    {
+      key: 'terminalExportMaxBytes',
+      label: 'WORKER_TERMINAL_EXPORT_MAX_BYTES',
+      hint: 'Maximum export file size in bytes; 0 disables the limit.',
+      kind: 'number',
+      min: 0,
+      span: opts.exportSpan,
+    },
+  ]
+}
 
-export const boxliteAdvancedFields: WorkerFieldSpec[] = [
-  ...heartbeatFields,
-  {
-    key: 'pythonExecBoxliteImage',
-    label: 'WORKER_PYTHON_EXEC_BOXLITE_IMAGE',
-    hint: 'Boxlite image used for one-shot pythonExec workloads.',
-    kind: 'text',
-  },
-  {
-    key: 'terminalExecBoxliteImage',
-    label: 'WORKER_TERMINAL_EXEC_BOXLITE_IMAGE',
-    hint: 'Boxlite image used for terminalExec and terminalResource sessions.',
-    kind: 'text',
-  },
-  {
-    key: 'pythonExecMemoryMib',
-    label: 'WORKER_PYTHON_EXEC_MEMORY_MIB',
-    hint: 'Python VM memory limit in MiB.',
-    kind: 'number',
-    min: 1,
-  },
-  {
-    key: 'terminalExecMemoryMib',
-    label: 'WORKER_TERMINAL_EXEC_MEMORY_MIB',
-    hint: 'Terminal VM memory limit in MiB.',
-    kind: 'number',
-    min: 1,
-  },
-  {
-    key: 'pythonExecCpus',
-    label: 'WORKER_PYTHON_EXEC_CPUS',
-    hint: 'CPU count allocated to pythonExec boxes.',
-    kind: 'number',
-    min: 1,
-  },
-  {
-    key: 'terminalExecCpus',
-    label: 'WORKER_TERMINAL_EXEC_CPUS',
-    hint: 'CPU count allocated to terminal boxes.',
-    kind: 'number',
-    min: 1,
-  },
-  {
-    key: 'pythonExecMaxProcesses',
-    label: 'WORKER_PYTHON_EXEC_MAX_PROCESSES',
-    hint: 'Maximum process count inside pythonExec boxes.',
-    kind: 'number',
-    min: 1,
-  },
-  {
-    key: 'terminalExecMaxProcesses',
-    label: 'WORKER_TERMINAL_EXEC_MAX_PROCESSES',
-    hint: 'Maximum process count inside terminal boxes.',
-    kind: 'number',
-    min: 1,
-  },
-  ...terminalLeaseFields,
-  {
-    key: 'terminalExportMaxBytes',
-    label: 'WORKER_TERMINAL_EXPORT_MAX_BYTES',
-    hint: 'Maximum export payload size in bytes. Use 0 for unlimited.',
-    kind: 'number',
-    min: 0,
-    span: true,
-  },
-]
+export const dockerAdvancedFields = createSandboxAdvancedFields({
+  imageKeyPrefix: 'Docker',
+  envSuffix: 'DOCKER',
+  unit: 'containers',
+  fractionalCpus: true,
+})
+
+export const boxliteAdvancedFields = createSandboxAdvancedFields({
+  imageKeyPrefix: 'Boxlite',
+  envSuffix: 'BOXLITE',
+  unit: 'boxes',
+  exportSpan: true,
+})
 
 export const sysAdvancedNumberFields: WorkerFieldSpec[] = [
   ...heartbeatFields,

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -51,26 +53,15 @@ type jitTokenVerifier struct {
 	nowFn         func() time.Time
 }
 
-func newJITTokenVerifier(key string) *jitTokenVerifier {
-	trimmed := strings.TrimSpace(key)
-	if trimmed == "" {
-		return nil
-	}
-	return &jitTokenVerifier{
-		key:         []byte(trimmed),
-		tokenPrefix: jitTokenPrefix,
-	}
-}
-
-func newDashboardJITTokenVerifier(key string) *jitTokenVerifier {
+func newJITTokenVerifier(key, tokenPrefix, requiredScope string) *jitTokenVerifier {
 	trimmed := strings.TrimSpace(key)
 	if trimmed == "" {
 		return nil
 	}
 	return &jitTokenVerifier{
 		key:           []byte(trimmed),
-		tokenPrefix:   dashboardJitTokenPrefix,
-		requiredScope: dashboardJitScope,
+		tokenPrefix:   cmp.Or(tokenPrefix, jitTokenPrefix),
+		requiredScope: requiredScope,
 	}
 }
 
@@ -86,21 +77,17 @@ func (v *jitTokenVerifier) verify(token string) (jitAccountIdentity, bool) {
 	if v == nil || len(v.key) == 0 {
 		return jitAccountIdentity{}, false
 	}
-	trimmedToken := strings.TrimSpace(token)
-	prefix := v.tokenPrefix
-	if prefix == "" {
-		prefix = jitTokenPrefix
-	}
-	if !strings.HasPrefix(trimmedToken, prefix) {
+	prefix := cmp.Or(v.tokenPrefix, jitTokenPrefix)
+	rest, ok := strings.CutPrefix(strings.TrimSpace(token), prefix)
+	if !ok {
 		return jitAccountIdentity{}, false
 	}
-
-	parts := strings.SplitN(strings.TrimPrefix(trimmedToken, prefix), ".", 2)
-	if len(parts) != 2 {
+	payloadEncoded, signatureEncoded, ok := strings.Cut(rest, ".")
+	if !ok {
 		return jitAccountIdentity{}, false
 	}
-	payloadEncoded := strings.TrimSpace(parts[0])
-	signatureEncoded := strings.TrimSpace(parts[1])
+	payloadEncoded = strings.TrimSpace(payloadEncoded)
+	signatureEncoded = strings.TrimSpace(signatureEncoded)
 	if payloadEncoded == "" || signatureEncoded == "" {
 		return jitAccountIdentity{}, false
 	}
@@ -127,14 +114,8 @@ func (v *jitTokenVerifier) verify(token string) (jitAccountIdentity, bool) {
 	if v.requiredScope != "" && strings.TrimSpace(claims.Scope) != v.requiredScope {
 		return jitAccountIdentity{}, false
 	}
-	if claims.ExpiresAtUnixMs > 0 {
-		now := time.Now()
-		if v.nowFn != nil {
-			now = v.nowFn()
-		}
-		if now.UnixMilli() >= claims.ExpiresAtUnixMs {
-			return jitAccountIdentity{}, false
-		}
+	if claims.ExpiresAtUnixMs > 0 && nowFrom(v.nowFn).UnixMilli() >= claims.ExpiresAtUnixMs {
+		return jitAccountIdentity{}, false
 	}
 
 	return deriveJITAccountIdentity(claims)
@@ -199,11 +180,11 @@ func (a *MCPAuth) SetJITSigningKey(key string) {
 	if a == nil {
 		return
 	}
-	a.jitVerifier = newJITTokenVerifier(key)
+	a.jitVerifier = newJITTokenVerifier(key, jitTokenPrefix, "")
 }
 
 func (a *MCPAuth) verifyAndEnsureJITAccount(ctx context.Context, token string) (jitAccountIdentity, bool) {
-	if a == nil || a.db == nil || a.queries == nil {
+	if a == nil || a.db == nil {
 		return jitAccountIdentity{}, false
 	}
 	identity, ok := a.jitVerifier.verify(token)
@@ -212,7 +193,7 @@ func (a *MCPAuth) verifyAndEnsureJITAccount(ctx context.Context, token string) (
 	}
 	// A valid JIT signature is sufficient to authenticate. We persist a
 	// deterministic non-admin account so request ownership stays account-scoped.
-	account, ok := ensureJITAccount(ctx, a.db, a.queries, a.nowFn, identity)
+	account, ok := ensureJITAccount(ctx, a.db, a.nowFn, identity)
 	if !ok {
 		return jitAccountIdentity{}, false
 	}
@@ -221,8 +202,8 @@ func (a *MCPAuth) verifyAndEnsureJITAccount(ctx context.Context, token string) (
 	return identity, true
 }
 
-func ensureJITAccount(ctx context.Context, db *persistence.DB, queries *sqlc.Queries, nowFn func() time.Time, identity jitAccountIdentity) (sqlc.Account, bool) {
-	if db == nil || queries == nil {
+func ensureJITAccount(ctx context.Context, db *persistence.DB, nowFn func() time.Time, identity jitAccountIdentity) (sqlc.Account, bool) {
+	if db == nil || db.Queries == nil {
 		return sqlc.Account{}, false
 	}
 	if ctx == nil {
@@ -235,7 +216,7 @@ func ensureJITAccount(ctx context.Context, db *persistence.DB, queries *sqlc.Que
 		return sqlc.Account{}, false
 	}
 
-	account, err := queries.GetAccountByID(ctx, accountID)
+	account, err := db.Queries.GetAccountByID(ctx, accountID)
 	if err == nil {
 		return account, true
 	}
@@ -243,12 +224,7 @@ func ensureJITAccount(ctx context.Context, db *persistence.DB, queries *sqlc.Que
 		return sqlc.Account{}, false
 	}
 
-	now := time.Now()
-	if nowFn != nil {
-		now = nowFn()
-	}
-	nowMS := now.UnixMilli()
-
+	nowMS := nowFrom(nowFn).UnixMilli()
 	created := sqlc.Account{
 		AccountID:       accountID,
 		Username:        username,
@@ -260,45 +236,25 @@ func ensureJITAccount(ctx context.Context, db *persistence.DB, queries *sqlc.Que
 		UpdatedAtUnixMs: nowMS,
 	}
 
-	err = db.WithTx(ctx, func(q *sqlc.Queries) error {
-		existing, getErr := q.GetAccountByID(ctx, accountID)
-		if getErr == nil {
-			created = existing
-			return nil
-		}
-		if getErr != nil && !errors.Is(getErr, sql.ErrNoRows) {
-			return getErr
-		}
-
-		insertErr := q.InsertAccount(ctx, sqlc.InsertAccountParams{
-			AccountID:       accountID,
-			Username:        username,
-			UsernameKey:     strings.ToLower(username),
-			PasswordHash:    jitAccountPasswordHash,
-			HashAlgo:        jitAccountHashAlgo,
-			IsAdmin:         0,
-			CreatedAtUnixMs: nowMS,
-			UpdatedAtUnixMs: nowMS,
-		})
-		if insertErr == nil {
-			return nil
-		}
-		if !isSQLiteConstraintError(insertErr) {
-			return insertErr
-		}
-
-		existing, getErr = q.GetAccountByID(ctx, accountID)
-		if getErr == nil {
-			created = existing
-			return nil
-		}
-		if getErr != nil && !errors.Is(getErr, sql.ErrNoRows) {
-			return getErr
-		}
-		return insertErr
+	insertErr := db.Queries.InsertAccount(ctx, sqlc.InsertAccountParams{
+		AccountID:       created.AccountID,
+		Username:        created.Username,
+		UsernameKey:     created.UsernameKey,
+		PasswordHash:    created.PasswordHash,
+		HashAlgo:        created.HashAlgo,
+		IsAdmin:         created.IsAdmin,
+		CreatedAtUnixMs: created.CreatedAtUnixMs,
+		UpdatedAtUnixMs: created.UpdatedAtUnixMs,
 	})
-	if err != nil {
+	if insertErr == nil {
+		return created, true
+	}
+	if !isSQLiteErrorCode(insertErr, sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY) {
 		return sqlc.Account{}, false
 	}
-	return created, true
+	existing, getErr := db.Queries.GetAccountByID(ctx, accountID)
+	if getErr != nil {
+		return sqlc.Account{}, false
+	}
+	return existing, true
 }

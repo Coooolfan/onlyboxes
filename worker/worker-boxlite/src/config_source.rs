@@ -13,6 +13,8 @@ const ENV_PREFIX: &str = "WORKER_";
 pub struct Source {
     path: Option<String>,
     values: BTreeMap<String, String>,
+    #[cfg(test)]
+    env_overrides: Option<BTreeMap<String, String>>,
 }
 
 impl Source {
@@ -21,33 +23,76 @@ impl Source {
             return Self::default();
         };
 
-        let raw = match fs::read_to_string(&path) {
-            Ok(raw) => raw,
+        match Self::from_file(&path) {
+            Ok(source) => source,
+            Err(LoadFileError::NotFound(_)) if !explicit => Self::default(),
             Err(err) => {
-                if !explicit && err.kind() == std::io::ErrorKind::NotFound {
-                    return Self::default();
-                }
-                eprintln!("failed to read config file {}: {err}", path.display());
+                eprintln!("{err}");
                 std::process::exit(1);
             }
-        };
+        }
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self, LoadFileError> {
+        let raw = fs::read_to_string(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                LoadFileError::NotFound(format!(
+                    "failed to read config file {}: {err}",
+                    path.display()
+                ))
+            } else {
+                LoadFileError::Other(format!(
+                    "failed to read config file {}: {err}",
+                    path.display()
+                ))
+            }
+        })?;
 
         let parsed = match raw.parse::<toml::Value>() {
             Ok(toml::Value::Table(table)) => table,
             Ok(_) => {
-                eprintln!("config file {} must be a TOML table", path.display());
-                std::process::exit(1);
+                return Err(LoadFileError::Other(format!(
+                    "config file {} must be a TOML table",
+                    path.display()
+                )));
             }
             Err(err) => {
-                eprintln!("failed to parse config file {}: {err}", path.display());
-                std::process::exit(1);
+                return Err(LoadFileError::Other(format!(
+                    "failed to parse config file {}: {err}",
+                    path.display()
+                )));
             }
         };
 
-        Self {
+        Ok(Self {
             path: Some(path.to_string_lossy().into_owned()),
             values: flatten(parsed),
+            #[cfg(test)]
+            env_overrides: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_env_map<K, V>(vars: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        Self {
+            path: None,
+            values: BTreeMap::new(),
+            env_overrides: Some(
+                vars.into_iter()
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .collect(),
+            ),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_empty_env(mut self) -> Self {
+        self.env_overrides = Some(BTreeMap::new());
+        self
     }
 
     /// Returns the loaded config file path, `None` when no file was used.
@@ -58,6 +103,18 @@ impl Source {
     /// Returns the value for an environment variable key, falling back to the
     /// matching config file key (env key without the `WORKER_` prefix, lowercased).
     pub fn get(&self, env_key: &str) -> String {
+        #[cfg(test)]
+        if let Some(env_overrides) = &self.env_overrides {
+            return match env_overrides.get(env_key) {
+                Some(value) => value.clone(),
+                None => self
+                    .values
+                    .get(&file_key(env_key))
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+        }
+
         match env::var(env_key) {
             Ok(value) => value,
             Err(_) => self
@@ -77,26 +134,7 @@ impl Source {
         }
     }
 
-    pub fn positive_u64(&self, env_key: &str, default_value: u64) -> u64 {
-        self.parse_positive(env_key, default_value)
-    }
-
-    pub fn positive_u32(&self, env_key: &str, default_value: u32) -> u32 {
-        self.parse_positive(env_key, default_value)
-    }
-
-    pub fn positive_usize(&self, env_key: &str, default_value: usize) -> usize {
-        self.parse_positive(env_key, default_value)
-    }
-
-    pub fn non_negative_u32(&self, env_key: &str, default_value: u32) -> u32 {
-        self.get(env_key)
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(default_value)
-    }
-
-    fn parse_positive<T>(&self, env_key: &str, default_value: T) -> T
+    pub fn positive<T>(&self, env_key: &str, default_value: T) -> T
     where
         T: std::str::FromStr + PartialOrd + Default,
     {
@@ -105,6 +143,18 @@ impl Source {
             .parse::<T>()
             .ok()
             .filter(|value| *value > T::default())
+            .unwrap_or(default_value)
+    }
+
+    pub fn non_negative<T>(&self, env_key: &str, default_value: T) -> T
+    where
+        T: std::str::FromStr + PartialOrd + Default,
+    {
+        self.get(env_key)
+            .trim()
+            .parse::<T>()
+            .ok()
+            .filter(|value| *value >= T::default())
             .unwrap_or(default_value)
     }
 
@@ -125,19 +175,12 @@ impl Source {
         }
     }
 
-    pub fn log_level(&self, env_key: &str, default_value: &str) -> String {
+    pub fn one_of(&self, env_key: &str, allowed: &[&str], default_value: &str) -> String {
         let value = self.get(env_key).trim().to_ascii_lowercase();
-        match value.as_str() {
-            "debug" | "info" | "warn" | "error" => value,
-            _ => default_value.to_owned(),
-        }
-    }
-
-    pub fn log_format(&self, env_key: &str, default_value: &str) -> String {
-        let value = self.get(env_key).trim().to_ascii_lowercase();
-        match value.as_str() {
-            "json" | "text" => value,
-            _ => default_value.to_owned(),
+        if allowed.contains(&value.as_str()) {
+            value
+        } else {
+            default_value.to_owned()
         }
     }
 }
@@ -156,22 +199,18 @@ fn config_file_path() -> Option<(PathBuf, bool)> {
         let executable = fs::canonicalize(&executable).unwrap_or(executable);
         if let Some(dir) = executable.parent() {
             let candidate = dir.join(CONFIG_FILE_NAME);
-            if is_file(&candidate) {
+            if candidate.is_file() {
                 return Some((candidate, false));
             }
         }
     }
 
     let candidate = PathBuf::from(CONFIG_FILE_NAME);
-    if is_file(&candidate) {
+    if candidate.is_file() {
         return Some((candidate, false));
     }
 
     None
-}
-
-fn is_file(path: &Path) -> bool {
-    path.metadata().map(|meta| meta.is_file()).unwrap_or(false)
 }
 
 fn file_key(env_key: &str) -> String {
@@ -190,11 +229,7 @@ fn encode_value(value: &toml::Value) -> Option<String> {
         toml::Value::Float(value) => Some(value.to_string()),
         toml::Value::Boolean(value) => Some(value.to_string()),
         toml::Value::Array(items) => {
-            let encoded = items
-                .iter()
-                .map(encode_value)
-                .collect::<Option<Vec<String>>>()?;
-            serde_json::to_string(&encoded).ok()
+            (!items.iter().any(has_datetime)).then(|| serde_json::to_string(items).ok())?
         }
         toml::Value::Table(table) => {
             let encoded = table
@@ -204,6 +239,15 @@ fn encode_value(value: &toml::Value) -> Option<String> {
             serde_json::to_string(&encoded).ok()
         }
         toml::Value::Datetime(_) => None,
+    }
+}
+
+fn has_datetime(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Datetime(_) => true,
+        toml::Value::Array(items) => items.iter().any(has_datetime),
+        toml::Value::Table(table) => table.values().any(has_datetime),
+        _ => false,
     }
 }
 
@@ -232,6 +276,14 @@ fn flatten_into(values: &mut BTreeMap<String, String>, prefix: &str, table: &tom
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoadFileError {
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Other(String),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,6 +296,7 @@ mod tests {
         Source {
             path: None,
             values: flatten(table),
+            env_overrides: Some(BTreeMap::new()),
         }
     }
 
@@ -261,6 +314,7 @@ console_grpc_target = "10.0.0.1:50051"
 heartbeat_interval_sec = 7
 console_insecure = true
 read_image_allowed_paths = ["/tmp", "/var"]
+proxy_sandbox_ports = [3000, 8080]
 
 [labels]
 owner = "team-a"
@@ -289,6 +343,10 @@ region = "cn"
             Some(r#"["/tmp","/var"]"#)
         );
         assert_eq!(
+            src.values.get("proxy_sandbox_ports").map(String::as_str),
+            Some("[3000,8080]")
+        );
+        assert_eq!(
             src.values.get("labels").map(String::as_str),
             Some(r#"{"owner":"team-a","region":"cn"}"#)
         );
@@ -299,23 +357,62 @@ region = "cn"
         let src = source_from_toml("log_level = \"nope\"\n");
 
         assert_eq!(src.string_value("WORKER_NODE_NAME", "local"), "local");
-        assert_eq!(src.log_level("WORKER_LOG_LEVEL", "info"), "info");
-        assert_eq!(src.log_format("WORKER_LOG_FORMAT", "json"), "json");
+        assert_eq!(
+            src.one_of(
+                "WORKER_LOG_LEVEL",
+                &["debug", "info", "warn", "error"],
+                "info"
+            ),
+            "info"
+        );
+        assert_eq!(
+            src.one_of("WORKER_LOG_FORMAT", &["json", "text"], "json"),
+            "json"
+        );
         assert_eq!(src.percent_u8("WORKER_HEARTBEAT_JITTER_PCT", 20), 20);
     }
 
     #[test]
-    fn non_negative_u32_accepts_zero_and_falls_back_for_invalid_values() {
-        let src = source_from_toml("limit = 7\n");
-        assert_eq!(src.non_negative_u32("WORKER_LIMIT", 0), 7);
+    fn from_file_reads_toml_and_reports_errors() {
+        let path = env::temp_dir().join(format!(
+            "obx-boxlite-source-file-{}.toml",
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&path, "proxy_sandbox_ports = [8080, 3000]\n").expect("write toml");
 
-        let mut zero = Source::default();
-        zero.values.insert("limit".to_owned(), "0".to_owned());
-        assert_eq!(zero.non_negative_u32("WORKER_LIMIT", 9), 0);
+        let src = Source::from_file(&path)
+            .expect("load config file")
+            .with_empty_env();
+        assert_eq!(src.path(), Some(path.to_string_lossy().as_ref()));
+        assert_eq!(src.get("WORKER_PROXY_SANDBOX_PORTS"), "[8080,3000]");
 
-        let mut invalid = Source::default();
-        invalid.values.insert("limit".to_owned(), "-1".to_owned());
-        assert_eq!(invalid.non_negative_u32("WORKER_LIMIT", 9), 9);
+        let _ = fs::remove_file(&path);
+        assert!(matches!(
+            Source::from_file(&path),
+            Err(LoadFileError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn non_negative_accepts_zero_even_when_default_is_non_zero() {
+        let src = Source::from_env_map([
+            ("WORKER_ZERO_U32", "0"),
+            ("WORKER_ZERO_SPACED", " 0 "),
+            ("WORKER_POSITIVE", "42"),
+            ("WORKER_NEGATIVE", "-1"),
+            ("WORKER_INVALID", "abc"),
+            ("WORKER_EMPTY", ""),
+        ]);
+
+        assert_eq!(src.non_negative::<u32>("WORKER_ZERO_U32", 10), 0);
+        assert_eq!(src.non_negative::<usize>("WORKER_ZERO_SPACED", 10), 0);
+        assert_eq!(src.non_negative::<i32>("WORKER_ZERO_U32", 10), 0);
+        assert_eq!(src.non_negative::<u32>("WORKER_POSITIVE", 10), 42);
+        assert_eq!(src.non_negative::<u32>("WORKER_NEGATIVE", 10), 10);
+        assert_eq!(src.non_negative::<i32>("WORKER_NEGATIVE", 10), 10);
+        assert_eq!(src.non_negative::<u32>("WORKER_INVALID", 10), 10);
+        assert_eq!(src.non_negative::<u32>("WORKER_EMPTY", 10), 10);
+        assert_eq!(src.non_negative::<u32>("WORKER_MISSING", 10), 10);
     }
 
     #[test]

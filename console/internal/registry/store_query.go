@@ -2,21 +2,20 @@ package registry
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 )
 
-func (s *Store) List(status WorkerStatus, page int, pageSize int, now time.Time, offlineTTL time.Duration) ([]WorkerView, int) {
-	return s.ListScoped(status, page, pageSize, now, offlineTTL, "", "")
-}
-
 func (s *Store) ListByOwnerAndType(ownerID string, workerType string, now time.Time, offlineTTL time.Duration) []WorkerView {
 	return s.listFilteredViews(StatusAll, now, offlineTTL, ownerID, workerType)
 }
 
-func (s *Store) ListScoped(
+func (s *Store) List(
 	status WorkerStatus,
 	page int,
 	pageSize int,
@@ -33,16 +32,55 @@ func (s *Store) ListScoped(
 	if pageSize <= 0 {
 		pageSize = 20
 	}
+	if page-1 > total/pageSize {
+		return []WorkerView{}, total
+	}
 
 	start := (page - 1) * pageSize
 	if start >= total {
 		return []WorkerView{}, total
 	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
+	end := start + min(pageSize, total-start)
 	return filtered[start:end], total
+}
+
+func statusForWorker(
+	nodeID string,
+	lastSeenAt time.Time,
+	now time.Time,
+	offlineTTL time.Duration,
+	onlineNodes map[string]struct{},
+	hasOnlineProvider bool,
+) WorkerStatus {
+	if hasOnlineProvider {
+		if _, online := onlineNodes[nodeID]; online {
+			return StatusOnline
+		}
+		return StatusOffline
+	}
+	return statusOf(lastSeenAt, now, offlineTTL)
+}
+
+func workerFromSQL(node sqlc.WorkerNode, capabilities []CapabilityDeclaration, labels map[string]string) Worker {
+	if capabilities == nil {
+		capabilities = []CapabilityDeclaration{}
+	}
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	return Worker{
+		NodeID:       node.NodeID,
+		Provisioned:  node.Provisioned != 0,
+		OwnerID:      node.OwnerID.String,
+		WorkerType:   node.WorkerType,
+		NodeName:     node.NodeName,
+		ExecutorKind: node.ExecutorKind,
+		Capabilities: capabilities,
+		Labels:       labels,
+		Version:      node.Version,
+		RegisteredAt: time.UnixMilli(node.RegisteredAtUnixMs),
+		LastSeenAt:   time.UnixMilli(node.LastSeenAtUnixMs),
+	}
 }
 
 func (s *Store) listFilteredViews(
@@ -84,41 +122,40 @@ func (s *Store) listFilteredViews(
 		labelsByNode[row.NodeID][row.LabelKey] = row.LabelValue
 	}
 
+	onlineNodes, hasOnlineProvider := s.onlineNodesSnapshot(now)
 	filtered := make([]WorkerView, 0, len(nodes))
 	normalizedOwnerID := strings.TrimSpace(ownerID)
-	normalizedWorkerType := normalizeWorkerType(workerType)
+	normalizedWorkerType := normalizeLower(workerType)
 	for _, node := range nodes {
-		worker := Worker{
-			NodeID:       node.NodeID,
-			SessionID:    node.SessionID,
-			Provisioned:  node.Provisioned != 0,
-			NodeName:     node.NodeName,
-			ExecutorKind: node.ExecutorKind,
-			Capabilities: cloneCapabilities(capabilityByNode[node.NodeID]),
-			Labels:       cloneMap(labelsByNode[node.NodeID]),
-			Version:      node.Version,
-			RegisteredAt: time.UnixMilli(node.RegisteredAtUnixMs),
-			LastSeenAt:   time.UnixMilli(node.LastSeenAtUnixMs),
-		}
-		workerStatus := statusOf(worker.LastSeenAt, now, offlineTTL)
+		worker := workerFromSQL(node, capabilityByNode[node.NodeID], labelsByNode[node.NodeID])
+		workerStatus := statusForWorker(worker.NodeID, worker.LastSeenAt, now, offlineTTL, onlineNodes, hasOnlineProvider)
 		if status != StatusAll && status != workerStatus {
 			continue
 		}
-		if normalizedOwnerID != "" {
-			if strings.TrimSpace(worker.Labels[LabelOwnerIDKey]) != normalizedOwnerID {
-				continue
-			}
-			if normalizedWorkerType != "" && resolveWorkerType(worker.Labels) != normalizedWorkerType {
-				continue
-			}
+		if normalizedOwnerID != "" && worker.OwnerID != normalizedOwnerID {
+			continue
+		}
+		if normalizedWorkerType != "" && worker.WorkerType != normalizedWorkerType {
+			continue
 		}
 		filtered = append(filtered, WorkerView{Worker: worker, Status: workerStatus})
 	}
 	return filtered
 }
 
-func (s *Store) Stats(now time.Time, offlineTTL time.Duration, staleAfter time.Duration) WorkerStats {
-	return s.StatsScoped(now, offlineTTL, staleAfter, "", "")
+func (s *Store) NodeExists(ctx context.Context, nodeID string) (bool, error) {
+	trimmedNodeID := strings.TrimSpace(nodeID)
+	if trimmedNodeID == "" || s == nil || s.queries == nil {
+		return false, nil
+	}
+	_, err := s.queries.GetWorkerNodeByID(ctx, trimmedNodeID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Store) GetByNodeID(nodeID string, now time.Time, offlineTTL time.Duration) (WorkerView, bool) {
@@ -152,46 +189,30 @@ func (s *Store) GetByNodeID(nodeID string, now time.Time, offlineTTL time.Durati
 		labels[row.LabelKey] = row.LabelValue
 	}
 
-	worker := Worker{
-		NodeID:       node.NodeID,
-		SessionID:    node.SessionID,
-		Provisioned:  node.Provisioned != 0,
-		NodeName:     node.NodeName,
-		ExecutorKind: node.ExecutorKind,
-		Capabilities: capabilities,
-		Labels:       labels,
-		Version:      node.Version,
-		RegisteredAt: time.UnixMilli(node.RegisteredAtUnixMs),
-		LastSeenAt:   time.UnixMilli(node.LastSeenAtUnixMs),
-	}
+	worker := workerFromSQL(node, capabilities, labels)
+	onlineNodes, hasOnlineProvider := s.onlineNodesSnapshot(now)
 	return WorkerView{
 		Worker: worker,
-		Status: statusOf(worker.LastSeenAt, now, offlineTTL),
+		Status: statusForWorker(worker.NodeID, worker.LastSeenAt, now, offlineTTL, onlineNodes, hasOnlineProvider),
 	}, true
 }
 
-func (s *Store) LabelsByNodeID(nodeID string) map[string]string {
+func (s *Store) WorkerTypeByNodeID(nodeID string) (string, error) {
 	trimmedNodeID := strings.TrimSpace(nodeID)
 	if trimmedNodeID == "" || s == nil || s.queries == nil {
-		return map[string]string{}
+		return "", nil
 	}
-
-	labelRows, err := s.queries.ListWorkerLabelsByNode(context.Background(), trimmedNodeID)
+	node, err := s.queries.GetWorkerNodeByID(context.Background(), trimmedNodeID)
 	if err != nil {
-		return map[string]string{}
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", err
 	}
-	labels := make(map[string]string, len(labelRows))
-	for _, row := range labelRows {
-		labels[row.LabelKey] = row.LabelValue
-	}
-	return labels
+	return node.WorkerType, nil
 }
 
-func (s *Store) WorkerTypeByNodeID(nodeID string) string {
-	return resolveWorkerType(s.LabelsByNodeID(nodeID))
-}
-
-func (s *Store) StatsScoped(
+func (s *Store) Stats(
 	now time.Time,
 	offlineTTL time.Duration,
 	staleAfter time.Duration,
@@ -216,14 +237,14 @@ func (s *Store) StatsScoped(
 
 func (s *Store) ListNodeIDsByOwnerAndType(ownerID string, workerType string) []string {
 	trimmedOwnerID := strings.TrimSpace(ownerID)
-	normalizedWorkerType := normalizeWorkerType(workerType)
+	normalizedWorkerType := normalizeLower(workerType)
 	if trimmedOwnerID == "" || normalizedWorkerType == "" || s == nil || s.queries == nil {
 		return []string{}
 	}
 
 	nodeIDs, err := s.queries.ListWorkerNodeIDsByOwnerAndType(context.Background(), sqlc.ListWorkerNodeIDsByOwnerAndTypeParams{
-		LabelValue:   trimmedOwnerID,
-		LabelValue_2: normalizedWorkerType,
+		OwnerID:    trimmedOwnerID,
+		WorkerType: normalizedWorkerType,
 	})
 	if err != nil {
 		return []string{}
@@ -231,50 +252,30 @@ func (s *Store) ListNodeIDsByOwnerAndType(ownerID string, workerType string) []s
 	return append([]string(nil), nodeIDs...)
 }
 
-func (s *Store) ListOnlineNodeIDsByOwnerTypeAndCapability(
-	ownerID string,
-	workerType string,
+func (s *Store) ListOnlineNodeIDsByCapability(
 	capability string,
 	now time.Time,
 	offlineTTL time.Duration,
+	ownerID string,
+	workerType string,
 ) []string {
-	trimmedOwnerID := strings.TrimSpace(ownerID)
-	normalizedWorkerType := normalizeWorkerType(workerType)
-	normalizedCapability := normalizeCapabilityName(capability)
-	if trimmedOwnerID == "" || normalizedWorkerType == "" || normalizedCapability == "" || s == nil || s.queries == nil {
+	normalizedCapability := normalizeLower(capability)
+	if normalizedCapability == "" || s == nil || s.queries == nil {
 		return []string{}
 	}
 
-	nodeIDs, err := s.queries.ListOnlineWorkerNodeIDsByOwnerTypeAndCapability(
-		context.Background(),
-		sqlc.ListOnlineWorkerNodeIDsByOwnerTypeAndCapabilityParams{
-			CapabilityName:   normalizedCapability,
-			LabelValue:       trimmedOwnerID,
-			LabelValue_2:     normalizedWorkerType,
-			LastSeenAtUnixMs: now.Add(-offlineTTL).UnixMilli(),
-		},
-	)
-	if err != nil {
-		return []string{}
+	views := s.listFilteredViews(StatusOnline, now, offlineTTL, ownerID, workerType)
+	nodeIDs := make([]string, 0, len(views))
+	for _, view := range views {
+		for _, capDecl := range view.Capabilities {
+			if normalizeLower(capDecl.Name) == normalizedCapability {
+				nodeIDs = append(nodeIDs, view.NodeID)
+				break
+			}
+		}
 	}
-	return append([]string(nil), nodeIDs...)
-}
-
-func (s *Store) ListOnlineNodeIDsByCapability(capability string, now time.Time, offlineTTL time.Duration) []string {
-	trimmed := normalizeCapabilityName(capability)
-	if trimmed == "" || s == nil || s.queries == nil {
-		return []string{}
-	}
-
-	nodeIDs, err := s.queries.ListOnlineWorkerNodeIDsByCapability(context.Background(), sqlc.ListOnlineWorkerNodeIDsByCapabilityParams{
-		CapabilityName:   trimmed,
-		LastSeenAtUnixMs: now.Add(-offlineTTL).UnixMilli(),
-	})
-	if err != nil {
-		return []string{}
-	}
-
-	return append([]string(nil), nodeIDs...)
+	sort.Strings(nodeIDs)
+	return nodeIDs
 }
 
 func (s *Store) PruneOffline(now time.Time, offlineTTL time.Duration) int {

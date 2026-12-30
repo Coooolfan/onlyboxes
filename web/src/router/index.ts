@@ -74,6 +74,10 @@ const router = createRouter({
   ],
 })
 
+export function resolveSafeRedirect(redirect: unknown, fallback: string): string {
+  return typeof redirect === 'string' && redirect.startsWith('/') ? redirect : fallback
+}
+
 router.beforeEach(async (to) => {
   const authStore = useAuthStore()
 
@@ -101,11 +105,7 @@ router.beforeEach(async (to) => {
   }
 
   if (to.path === '/login' && authStore.isAuthenticated) {
-    const redirect =
-      typeof to.query.redirect === 'string' && to.query.redirect.startsWith('/')
-        ? to.query.redirect
-        : authStore.homePath
-    return redirect
+    return resolveSafeRedirect(to.query.redirect, authStore.homePath)
   }
 
   return true

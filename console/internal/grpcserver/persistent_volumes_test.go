@@ -21,7 +21,9 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	registrytest.SeedAccount(t, store, "alice")
+	registrytest.SeedAccount(t, store, "bob")
+	svc := NewRegistryService(store, 5, 15)
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	hello := &registryv1.ConnectHello{
 		NodeId: "volume-node", SupportsManagedVolumes: true,
@@ -33,7 +35,7 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	if caps := hello.GetCapabilities(); len(caps) != 2 || normalizeCapability(caps[1].Name) != volumeproto.CapabilityNormalized || caps[1].MaxInflight != 8 {
 		t.Fatalf("configured capabilities = %v", caps)
 	}
-	if err := store.Upsert(hello, "worker-session", time.Now()); err != nil {
+	if err := registrytest.UpsertWorker(t, store, hello, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	worker := newActiveSessionAt(hello.NodeId, "worker-session", hello, time.Now())
@@ -164,7 +166,7 @@ func TestPersistentVolumeLifecycleGuardsMountsAndDeletion(t *testing.T) {
 	if err := <-mountDone; err == nil {
 		t.Fatal("a lost worker result succeeded")
 	}
-	restarted := NewRegistryService(store, nil, 5, 15, time.Minute)
+	restarted := NewRegistryService(store, 5, 15)
 	if err := restarted.DeleteVolume(ctx, "alice", "project"); !errors.Is(err, ErrVolumeInUse) {
 		t.Fatalf("delete after lost mount result and restart = %v", err)
 	}
@@ -178,7 +180,7 @@ func addVolumeWorker(t *testing.T, svc *RegistryService, nodeID string, online b
 			{Name: volumeproto.CapabilityNormalized, MaxInflight: 8},
 		},
 	}
-	if err := svc.store.Upsert(hello, nodeID+"-session", time.Now()); err != nil {
+	if err := registrytest.UpsertWorker(t, svc.store, hello, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	worker := newActiveSessionAt(nodeID, nodeID+"-session", hello, time.Now())
@@ -193,7 +195,9 @@ func TestVolumeCheckAfterWorkerRetirement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	registrytest.SeedAccount(t, store, "alice")
+	registrytest.SeedAccount(t, store, "bob")
+	svc := NewRegistryService(store, 5, 15)
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	worker := addVolumeWorker(t, svc, "replacement", true)
 	q := store.Persistence().Queries
@@ -268,7 +272,9 @@ func TestVolumeCreateRetriesOnAnotherWorkerOnlyBeforeNBDMount(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+	registrytest.SeedAccount(t, store, "alice")
+	registrytest.SeedAccount(t, store, "bob")
+	svc := NewRegistryService(store, 5, 15)
 	svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 	available := addVolumeWorker(t, svc, "a-available", true)
 	original := addVolumeWorker(t, svc, "z-original", true)
@@ -320,7 +326,8 @@ func TestVolumeOperationsPauseWhenAssignedWorkerIsRemoved(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			ctx := context.Background()
 			store := registrytest.NewStore(t)
-			svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+			registrytest.SeedAccount(t, store, "alice")
+			svc := NewRegistryService(store, 5, 15)
 			svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 			addVolumeWorker(t, svc, "original", false)
 			addVolumeWorker(t, svc, "replacement", true)
@@ -367,7 +374,7 @@ func TestVolumeOperationsPauseWhenAssignedWorkerIsRemoved(t *testing.T) {
 			}
 			svc.runVolumeOperation(ctx, pending[0])
 			blocked, err := svc.GetVolume(ctx, "alice", "project")
-			if err != nil || blocked.Status != state || blocked.OperationNode != "original" ||
+			if err != nil || blocked.Status != "recovery_required" || blocked.OperationNode != "original" ||
 				blocked.OperationUntilUnixMs != offline.OperationUntilUnixMs || blocked.LastError != volumeManualRecoveryCode {
 				t.Fatalf("operation did not pause for manual recovery: %#v, %v", blocked, err)
 			}
@@ -384,14 +391,13 @@ func TestVolumeOperationsPauseWhenAssignedWorkerIsRemoved(t *testing.T) {
 
 func TestConnectSendsPersistentVolumeConfigOnlyToAuthenticatedSupportedWorker(t *testing.T) {
 	store := registrytest.NewStore(t)
-	svc := NewRegistryService(store, map[string]string{"worker": "worker-secret"}, 5, 15, time.Minute)
+	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"worker": "worker-secret"}, 5, 15)
 	settings := &registryv1.PersistentVolumeConfig{
 		Endpoint: "http://storage.example/", Bucket: "volumes", AccessKeyId: "volume-test",
 		SecretAccessKey: "volume-test-secret", Size: "64M", Prefix: "sandbox/prod",
 	}
 	svc.SetPersistentVolumeConfig(settings)
-	client, cleanup := newBufClient(t, svc)
-	defer cleanup()
+	client := newBufClient(t, svc)
 
 	connect := func(t *testing.T, secret string, supports bool) (*registryv1.ConnectAck, error) {
 		t.Helper()
@@ -442,11 +448,12 @@ func TestVolumeMountChecksPreviousWriter(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			store := registrytest.NewStore(t)
-			svc := NewRegistryService(store, nil, 5, 15, time.Minute)
+			registrytest.SeedAccount(t, store, "alice")
+			svc := NewRegistryService(store, 5, 15)
 			svc.SetPersistentVolumeConfig(&registryv1.PersistentVolumeConfig{})
 			old := addVolumeWorker(t, svc, "old", true)
 			hello, _ := svc.configureWorkerVolumes(&registryv1.ConnectHello{NodeId: "new", SupportsManagedVolumes: true, Capabilities: []*registryv1.CapabilityDeclaration{{Name: taskCapabilityTerminalExec, MaxInflight: 1}}})
-			if err := store.Upsert(hello, "new-session", time.Now()); err != nil {
+			if err := registrytest.UpsertWorker(t, store, hello, time.Now()); err != nil {
 				t.Fatal(err)
 			}
 			next := newActiveSessionAt("new", "new-session", hello, time.Now())

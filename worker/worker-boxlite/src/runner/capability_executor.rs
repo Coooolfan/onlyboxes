@@ -1,7 +1,4 @@
-use std::collections::HashMap;
-
-use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::boxlite_runtime::{self, BoxliteCommandError, PythonExecRunResult};
 use crate::config::Config;
@@ -10,14 +7,16 @@ use crate::proto::registryv1::{
 };
 
 use super::terminal_session_manager::{
-    shared_terminal_session_manager, TerminalExecRequest, TerminalExecRunResult,
-    TerminalLeaseRenewRequest, TerminalLeaseRenewResult, TerminalOperationError,
-    TerminalResourceRequest, TerminalResourceRunResult,
+    normalize_terminal_resource_action, shared_terminal_session_manager, TerminalExecRequest,
+    TerminalLeaseRenewRequest, TerminalOperationError, TerminalResourceRequest,
+    TERMINAL_RESOURCE_ACTION_EXPORT,
 };
 use super::{
     ECHO_CAPABILITY_NAME, PYTHON_EXEC_CAPABILITY_NAME, TERMINAL_EXEC_CAPABILITY_NAME,
     TERMINAL_LEASE_RENEW_CAPABILITY_NAME, TERMINAL_RESOURCE_CAPABILITY_NAME,
 };
+
+const VOLUME_LIFECYCLE_CAPABILITY_NAME: &str = "volumelifecycle";
 
 #[derive(Debug, Deserialize, Serialize)]
 struct EchoPayload {
@@ -29,72 +28,17 @@ struct PythonExecPayload {
     code: String,
 }
 
-#[derive(Debug, Serialize)]
-struct PythonExecResult {
-    output: String,
-    stderr: String,
-    exit_code: i32,
-}
-
-#[derive(Debug, Deserialize)]
-struct TerminalExecPayload {
-    #[serde(default)]
-    volume_key: String,
-    #[serde(default)]
-    volume_backend: String,
-    command: String,
-    #[serde(default)]
-    session_id: String,
-    #[serde(default)]
-    create_if_missing: bool,
-    #[serde(default)]
-    lease_ttl_sec: Option<i32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TerminalResourcePayload {
-    session_id: String,
-    file_path: String,
-    #[serde(default)]
-    action: String,
-    #[serde(default)]
-    signed_url: String,
-    #[serde(default)]
-    headers: HashMap<String, String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TerminalLeaseRenewPayload {
-    session_id: String,
-    lease_ttl_sec: i32,
-}
-
-static DEFAULT_CAPABILITY_RUNTIME: DefaultCapabilityRuntime = DefaultCapabilityRuntime;
-
 pub(crate) async fn build_command_result(
     cfg: &Config,
     dispatch: CommandDispatch,
 ) -> ConnectRequest {
-    build_command_result_with_runtime(cfg, dispatch, &DEFAULT_CAPABILITY_RUNTIME).await
-}
-
-async fn build_command_result_with_runtime<R>(
-    cfg: &Config,
-    dispatch: CommandDispatch,
-    runtime: &R,
-) -> ConnectRequest
-where
-    R: CapabilityRuntime + Sync,
-{
     let command_id = dispatch.command_id.trim().to_owned();
     if command_id.is_empty() {
         return command_error_result("", "invalid_command_id", "command_id is required");
     }
 
-    if dispatch.deadline_unix_ms > 0
-        && boxlite_runtime::remaining_until_deadline(dispatch.deadline_unix_ms)
-            .map(|duration| duration.is_zero())
-            .unwrap_or(false)
+    if boxlite_runtime::remaining_until_deadline(dispatch.deadline_unix_ms)
+        .is_some_and(|duration| duration.is_zero())
     {
         return command_error_result(
             &command_id,
@@ -112,7 +56,6 @@ where
                 &command_id,
                 &dispatch.payload_json,
                 dispatch.deadline_unix_ms,
-                runtime,
             )
             .await
         }
@@ -122,13 +65,11 @@ where
                 &command_id,
                 &dispatch.payload_json,
                 dispatch.deadline_unix_ms,
-                runtime,
             )
             .await
         }
         TERMINAL_LEASE_RENEW_CAPABILITY_NAME => {
-            build_terminal_lease_renew_result(cfg, &command_id, &dispatch.payload_json, runtime)
-                .await
+            build_terminal_lease_renew_result(cfg, &command_id, &dispatch.payload_json).await
         }
         TERMINAL_RESOURCE_CAPABILITY_NAME => {
             build_terminal_resource_result(
@@ -136,11 +77,10 @@ where
                 &command_id,
                 &dispatch.payload_json,
                 dispatch.deadline_unix_ms,
-                runtime,
             )
             .await
         }
-        "volumelifecycle" => {
+        VOLUME_LIFECYCLE_CAPABILITY_NAME => {
             if dispatch.deadline_unix_ms <= 0
                 || serde_json::from_slice::<serde::de::IgnoredAny>(&dispatch.payload_json).is_err()
             {
@@ -176,122 +116,95 @@ where
     }
 }
 
-async fn build_terminal_lease_renew_result<R>(
-    cfg: &Config,
+fn finish_terminal_op<T: Serialize>(
     command_id: &str,
-    payload: &[u8],
-    runtime: &R,
-) -> ConnectRequest
-where
-    R: CapabilityRuntime + Sync,
-{
-    let decoded = match serde_json::from_slice::<TerminalLeaseRenewPayload>(payload) {
-        Ok(decoded) if !decoded.session_id.trim().is_empty() && decoded.lease_ttl_sec > 0 => {
-            decoded
-        }
-        _ => {
-            return command_error_result(
-                command_id,
-                "invalid_payload",
-                "payload_json is not valid terminalLeaseRenew payload",
-            )
-        }
-    };
-    let result = match runtime
-        .run_terminal_lease_renew(
-            cfg,
-            TerminalLeaseRenewRequest {
-                session_id: decoded.session_id,
-                lease_ttl_sec: decoded.lease_ttl_sec,
-            },
-        )
-        .await
-    {
-        Ok(result) => result,
+    label: &str,
+    fail_prefix: &str,
+    result: Result<T, TerminalOperationError>,
+) -> ConnectRequest {
+    match result {
+        Ok(value) => command_json_result(command_id, &value, label),
         Err(TerminalOperationError::DeadlineExceeded) => {
-            return command_error_result(
-                command_id,
-                "deadline_exceeded",
-                "command deadline exceeded",
-            )
+            command_error_result(command_id, "deadline_exceeded", "command deadline exceeded")
         }
         Err(TerminalOperationError::Terminal(err)) => {
-            return command_error_result(command_id, err.code(), &err.to_string())
+            command_error_result(command_id, err.code(), &err.to_string())
         }
-        Err(TerminalOperationError::ExecutionFailed(message)) => {
-            return command_error_result(
-                command_id,
-                "execution_failed",
-                &format!("terminalLeaseRenew failed: {message}"),
-            )
-        }
-    };
-    command_json_result(command_id, &result, "terminalLeaseRenew")
+        Err(TerminalOperationError::ExecutionFailed(message)) => command_error_result(
+            command_id,
+            "execution_failed",
+            &format!("{fail_prefix}: {message}"),
+        ),
+    }
 }
 
-async fn build_python_exec_result<R>(
+fn finish_python_exec_result(
+    command_id: &str,
+    result: Result<PythonExecRunResult, BoxliteCommandError>,
+) -> ConnectRequest {
+    match result {
+        Ok(exec_result) => command_json_result(command_id, &exec_result, "pythonExec"),
+        Err(BoxliteCommandError::DeadlineExceeded) => {
+            command_error_result(command_id, "deadline_exceeded", "command deadline exceeded")
+        }
+        Err(BoxliteCommandError::MissingBox) => command_error_result(
+            command_id,
+            "execution_failed",
+            "pythonExec execution failed: pythonExec box not found",
+        ),
+        Err(BoxliteCommandError::ExecutionFailed(message)) => command_error_result(
+            command_id,
+            "execution_failed",
+            &format!("pythonExec execution failed: {message}"),
+        ),
+    }
+}
+
+async fn build_terminal_lease_renew_result(
+    cfg: &Config,
+    command_id: &str,
+    payload: &[u8],
+) -> ConnectRequest {
+    let decoded = match parse_terminal_lease_renew_payload(payload) {
+        Ok(decoded) => decoded,
+        Err(msg) => return command_error_result(command_id, "invalid_payload", msg),
+    };
+    finish_terminal_op(
+        command_id,
+        "terminalLeaseRenew",
+        "terminalLeaseRenew failed",
+        shared_terminal_session_manager(cfg)
+            .renew_lease(decoded)
+            .await,
+    )
+}
+
+async fn build_python_exec_result(
     cfg: &Config,
     command_id: &str,
     payload: &[u8],
     deadline_unix_ms: i64,
-    runtime: &R,
-) -> ConnectRequest
-where
-    R: CapabilityRuntime + Sync,
-{
+) -> ConnectRequest {
     let decoded = match parse_python_exec_payload(payload) {
         Ok(decoded) => decoded,
-        Err(error_message) => {
-            return command_error_result(command_id, "invalid_payload", error_message);
-        }
+        Err(msg) => return command_error_result(command_id, "invalid_payload", msg),
     };
 
-    let exec_result = match runtime
-        .run_python_exec(cfg, &decoded.code, deadline_unix_ms)
-        .await
-    {
-        Ok(exec_result) => exec_result,
-        Err(BoxliteCommandError::DeadlineExceeded) => {
-            return command_error_result(
-                command_id,
-                "deadline_exceeded",
-                "command deadline exceeded",
-            );
-        }
-        Err(BoxliteCommandError::MissingBox) => {
-            return command_error_result(
-                command_id,
-                "execution_failed",
-                "pythonExec execution failed: pythonExec box not found",
-            );
-        }
-        Err(BoxliteCommandError::ExecutionFailed(message)) => {
-            return command_error_result(
-                command_id,
-                "execution_failed",
-                &format!("pythonExec execution failed: {message}"),
-            );
-        }
-    };
-
-    encode_python_exec_result(command_id, exec_result)
+    finish_python_exec_result(
+        command_id,
+        boxlite_runtime::run_python_exec(cfg, &decoded.code, deadline_unix_ms).await,
+    )
 }
 
-async fn build_terminal_exec_result<R>(
+async fn build_terminal_exec_result(
     cfg: &Config,
     command_id: &str,
     payload: &[u8],
     deadline_unix_ms: i64,
-    runtime: &R,
-) -> ConnectRequest
-where
-    R: CapabilityRuntime + Sync,
-{
-    let decoded = match parse_terminal_exec_payload(payload) {
+) -> ConnectRequest {
+    let mut decoded = match parse_terminal_exec_payload(payload) {
         Ok(decoded) => decoded,
-        Err(error_message) => {
-            return command_error_result(command_id, "invalid_payload", error_message);
-        }
+        Err(msg) => return command_error_result(command_id, "invalid_payload", msg),
     };
 
     if let Err(error) = crate::volume::verify_backend(&decoded.volume_backend) {
@@ -303,145 +216,95 @@ where
         );
     }
 
-    let exec_result = match runtime
-        .run_terminal_exec(
-            cfg,
-            TerminalExecRequest {
-                command: decoded.command,
-                volume_key: decoded.volume_key,
-                session_id: decoded.session_id,
-                create_if_missing: decoded.create_if_missing,
-                lease_ttl_sec: decoded.lease_ttl_sec,
-                deadline_unix_ms,
-            },
-        )
-        .await
-    {
-        Ok(exec_result) => exec_result,
-        Err(TerminalOperationError::DeadlineExceeded) => {
-            return command_error_result(
-                command_id,
-                "deadline_exceeded",
-                "command deadline exceeded",
-            );
-        }
-        Err(TerminalOperationError::Terminal(err)) => {
-            return command_error_result(command_id, err.code(), &err.to_string());
-        }
-        Err(TerminalOperationError::ExecutionFailed(message)) => {
-            return command_error_result(
-                command_id,
-                "execution_failed",
-                &format!("terminalExec execution failed: {message}"),
-            );
-        }
-    };
-
-    command_json_result(command_id, &exec_result, "terminalExec")
+    decoded.deadline_unix_ms = deadline_unix_ms;
+    finish_terminal_op(
+        command_id,
+        "terminalExec",
+        "terminalExec execution failed",
+        shared_terminal_session_manager(cfg).execute(decoded).await,
+    )
 }
 
-async fn build_terminal_resource_result<R>(
+async fn build_terminal_resource_result(
     cfg: &Config,
     command_id: &str,
     payload: &[u8],
     deadline_unix_ms: i64,
-    runtime: &R,
-) -> ConnectRequest
-where
-    R: CapabilityRuntime + Sync,
-{
-    let decoded = match parse_terminal_resource_payload(payload) {
+) -> ConnectRequest {
+    let mut decoded = match parse_terminal_resource_payload(payload) {
         Ok(decoded) => decoded,
-        Err(error_message) => {
-            return command_error_result(command_id, "invalid_payload", error_message);
-        }
+        Err(msg) => return command_error_result(command_id, "invalid_payload", msg),
     };
 
-    let resource_result = match runtime
-        .run_terminal_resource(
-            cfg,
-            TerminalResourceRequest {
-                session_id: decoded.session_id,
-                file_path: decoded.file_path,
-                action: decoded.action,
-                signed_url: decoded.signed_url,
-                headers: decoded.headers,
-                deadline_unix_ms,
-            },
-        )
-        .await
-    {
-        Ok(exec_result) => exec_result,
-        Err(TerminalOperationError::DeadlineExceeded) => {
-            return command_error_result(
-                command_id,
-                "deadline_exceeded",
-                "command deadline exceeded",
-            );
-        }
-        Err(TerminalOperationError::Terminal(err)) => {
-            return command_error_result(command_id, err.code(), &err.to_string());
-        }
-        Err(TerminalOperationError::ExecutionFailed(message)) => {
-            return command_error_result(
-                command_id,
-                "execution_failed",
-                &format!("terminalResource execution failed: {message}"),
-            );
-        }
-    };
-
-    command_json_result(command_id, &resource_result, "terminalResource")
+    decoded.deadline_unix_ms = deadline_unix_ms;
+    finish_terminal_op(
+        command_id,
+        "terminalResource",
+        "terminalResource execution failed",
+        shared_terminal_session_manager(cfg)
+            .resolve_resource(decoded)
+            .await,
+    )
 }
 
 fn build_echo_result(command_id: &str, payload: &[u8]) -> ConnectRequest {
-    let decoded: EchoPayload = match serde_json::from_slice(payload) {
+    let decoded = match parse_echo_payload(payload) {
         Ok(decoded) => decoded,
-        Err(_) => {
-            return command_error_result(
-                command_id,
-                "invalid_payload",
-                "payload_json is not valid echo payload",
-            )
-        }
+        Err(msg) => return command_error_result(command_id, "invalid_payload", msg),
     };
-    if decoded.message.trim().is_empty() {
-        return command_error_result(command_id, "invalid_payload", "echo payload is required");
-    }
 
     command_json_result(command_id, &decoded, "echo")
 }
 
-fn encode_python_exec_result(command_id: &str, exec_result: PythonExecRunResult) -> ConnectRequest {
-    command_json_result(
-        command_id,
-        &PythonExecResult {
-            output: exec_result.output,
-            stderr: exec_result.stderr,
-            exit_code: exec_result.exit_code,
-        },
-        "pythonExec",
-    )
+fn parse_echo_payload(payload: &[u8]) -> Result<EchoPayload, &'static str> {
+    let decoded: EchoPayload =
+        serde_json::from_slice(payload).map_err(|_| "payload_json is not valid echo payload")?;
+    if decoded.message.trim().is_empty() {
+        return Err("echo payload is required");
+    }
+    Ok(decoded)
+}
+
+fn parse_terminal_lease_renew_payload(
+    payload: &[u8],
+) -> Result<TerminalLeaseRenewRequest, &'static str> {
+    let decoded: TerminalLeaseRenewRequest = serde_json::from_slice(payload)
+        .map_err(|_| "payload_json is not valid terminalLeaseRenew payload")?;
+    if decoded.session_id.trim().is_empty() || decoded.lease_ttl_sec <= 0 {
+        return Err("payload_json is not valid terminalLeaseRenew payload");
+    }
+    Ok(decoded)
+}
+
+fn decode_json_payload<T: DeserializeOwned>(
+    payload: &[u8],
+    empty_err: &'static str,
+    invalid_err: &'static str,
+) -> Result<T, &'static str> {
+    if payload.is_empty() {
+        return Err(empty_err);
+    }
+    serde_json::from_slice(payload).map_err(|_| invalid_err)
 }
 
 fn parse_python_exec_payload(payload: &[u8]) -> Result<PythonExecPayload, &'static str> {
-    if payload.is_empty() {
-        return Err("pythonExec payload is required");
-    }
-    let decoded: PythonExecPayload = serde_json::from_slice(payload)
-        .map_err(|_| "payload_json is not valid pythonExec payload")?;
+    let decoded: PythonExecPayload = decode_json_payload(
+        payload,
+        "pythonExec payload is required",
+        "payload_json is not valid pythonExec payload",
+    )?;
     if decoded.code.trim().is_empty() {
         return Err("pythonExec code is required");
     }
     Ok(decoded)
 }
 
-fn parse_terminal_exec_payload(payload: &[u8]) -> Result<TerminalExecPayload, &'static str> {
-    if payload.is_empty() {
-        return Err("terminalExec payload is required");
-    }
-    let decoded: TerminalExecPayload = serde_json::from_slice(payload)
-        .map_err(|_| "payload_json is not valid terminalExec payload")?;
+fn parse_terminal_exec_payload(payload: &[u8]) -> Result<TerminalExecRequest, &'static str> {
+    let decoded: TerminalExecRequest = decode_json_payload(
+        payload,
+        "terminalExec payload is required",
+        "payload_json is not valid terminalExec payload",
+    )?;
     if decoded.command.trim().is_empty() {
         return Err("terminalExec command is required");
     }
@@ -450,16 +313,17 @@ fn parse_terminal_exec_payload(payload: &[u8]) -> Result<TerminalExecPayload, &'
 
 fn parse_terminal_resource_payload(
     payload: &[u8],
-) -> Result<TerminalResourcePayload, &'static str> {
-    if payload.is_empty() {
-        return Err("terminalResource payload is required");
-    }
-    let decoded: TerminalResourcePayload = serde_json::from_slice(payload)
-        .map_err(|_| "payload_json is not valid terminalResource payload")?;
+) -> Result<TerminalResourceRequest, &'static str> {
+    let decoded: TerminalResourceRequest = decode_json_payload(
+        payload,
+        "terminalResource payload is required",
+        "payload_json is not valid terminalResource payload",
+    )?;
     if decoded.session_id.trim().is_empty() || decoded.file_path.trim().is_empty() {
         return Err("terminalResource session_id and file_path are required");
     }
-    if decoded.action.trim().eq_ignore_ascii_case("export") && decoded.signed_url.trim().is_empty()
+    if normalize_terminal_resource_action(&decoded.action) == Some(TERMINAL_RESOURCE_ACTION_EXPORT)
+        && decoded.signed_url.trim().is_empty()
     {
         return Err("terminalResource signed_url is required for export");
     }
@@ -505,86 +369,63 @@ fn command_error_result(command_id: &str, code: &str, message: &str) -> ConnectR
 }
 
 pub(crate) fn command_dispatch_summary_for_log(capability: &str, payload: &[u8]) -> String {
-    let parse_failed = format!("payload_len={} summary=parse_failed", payload.len());
+    let parse_failed = || format!("payload_len={} summary=parse_failed", payload.len());
 
     match capability.trim().to_ascii_lowercase().as_str() {
-        ECHO_CAPABILITY_NAME => {
-            let Ok(decoded) = serde_json::from_slice::<EchoPayload>(payload) else {
-                return parse_failed;
-            };
-            if decoded.message.trim().is_empty() {
-                return parse_failed;
+        ECHO_CAPABILITY_NAME => match parse_echo_payload(payload) {
+            Ok(decoded) => format!("message_len={}", decoded.message.len()),
+            Err(_) => parse_failed(),
+        },
+        PYTHON_EXEC_CAPABILITY_NAME => match parse_python_exec_payload(payload) {
+            Ok(decoded) => format!("code_len={}", decoded.code.len()),
+            Err(_) => parse_failed(),
+        },
+        TERMINAL_EXEC_CAPABILITY_NAME => match parse_terminal_exec_payload(payload) {
+            Ok(decoded) => {
+                let lease_ttl = decoded
+                    .lease_ttl_sec
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "default".to_owned());
+                format!(
+                    "command_len={} session_id_present={} create_if_missing={} lease_ttl_sec={}",
+                    decoded.command.len(),
+                    !decoded.session_id.trim().is_empty(),
+                    decoded.create_if_missing,
+                    lease_ttl
+                )
             }
-            format!("message_len={}", decoded.message.len())
-        }
-        PYTHON_EXEC_CAPABILITY_NAME => {
-            let Ok(decoded) = serde_json::from_slice::<PythonExecPayload>(payload) else {
-                return parse_failed;
-            };
-            if decoded.code.trim().is_empty() {
-                return parse_failed;
-            }
-            format!("code_len={}", decoded.code.len())
-        }
-        TERMINAL_EXEC_CAPABILITY_NAME => {
-            let Ok(decoded) = serde_json::from_slice::<TerminalExecPayload>(payload) else {
-                return parse_failed;
-            };
-            if decoded.command.trim().is_empty() {
-                return parse_failed;
-            }
-            let lease_ttl = decoded
-                .lease_ttl_sec
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "default".to_owned());
-            format!(
-                "command_len={} session_id_present={} create_if_missing={} lease_ttl_sec={}",
-                decoded.command.len(),
-                !decoded.session_id.trim().is_empty(),
-                decoded.create_if_missing,
-                lease_ttl
-            )
-        }
-        TERMINAL_LEASE_RENEW_CAPABILITY_NAME => {
-            let Ok(decoded) = serde_json::from_slice::<TerminalLeaseRenewPayload>(payload) else {
-                return parse_failed;
-            };
-            if decoded.session_id.trim().is_empty() || decoded.lease_ttl_sec <= 0 {
-                return parse_failed;
-            }
-            format!(
+            Err(_) => parse_failed(),
+        },
+        TERMINAL_LEASE_RENEW_CAPABILITY_NAME => match parse_terminal_lease_renew_payload(payload) {
+            Ok(decoded) => format!(
                 "session_id_present=true lease_ttl_sec={}",
                 decoded.lease_ttl_sec
-            )
-        }
-        TERMINAL_RESOURCE_CAPABILITY_NAME => {
-            let Ok(decoded) = serde_json::from_slice::<TerminalResourcePayload>(payload) else {
-                return parse_failed;
-            };
-            if decoded.session_id.trim().is_empty() || decoded.file_path.trim().is_empty() {
-                return parse_failed;
+            ),
+            Err(_) => parse_failed(),
+        },
+        TERMINAL_RESOURCE_CAPABILITY_NAME => match parse_terminal_resource_payload(payload) {
+            Ok(decoded) => {
+                let action = if decoded.action.trim().is_empty() {
+                    "default"
+                } else {
+                    normalize_terminal_resource_action(&decoded.action).unwrap_or("invalid")
+                };
+                format!(
+                    "action={} session_id_present=true file_path_len={}",
+                    action,
+                    decoded.file_path.len()
+                )
             }
-            let action = match decoded.action.trim().to_ascii_lowercase().as_str() {
-                "" => "default",
-                "validate" => "validate",
-                "read" => "read",
-                "export" => "export",
-                _ => "invalid",
-            };
-            format!(
-                "action={} session_id_present=true file_path_len={}",
-                action,
-                decoded.file_path.len()
-            )
-        }
-        "volumelifecycle" => {
+            Err(_) => parse_failed(),
+        },
+        VOLUME_LIFECYCLE_CAPABILITY_NAME => {
             #[derive(Deserialize)]
             struct VolumeOperation {
                 operation: String,
             }
             match serde_json::from_slice::<VolumeOperation>(payload) {
                 Ok(req) => format!("operation={:?}", req.operation),
-                Err(_) => format!("payload_len={} summary=parse_failed", payload.len()),
+                Err(_) => parse_failed(),
             }
         }
         _ => format!(
@@ -594,252 +435,21 @@ pub(crate) fn command_dispatch_summary_for_log(capability: &str, payload: &[u8])
     }
 }
 
-struct DefaultCapabilityRuntime;
-
-#[async_trait]
-trait CapabilityRuntime {
-    async fn run_python_exec(
-        &self,
-        cfg: &Config,
-        code: &str,
-        deadline_unix_ms: i64,
-    ) -> Result<PythonExecRunResult, BoxliteCommandError>;
-
-    async fn run_terminal_exec(
-        &self,
-        cfg: &Config,
-        req: TerminalExecRequest,
-    ) -> Result<TerminalExecRunResult, TerminalOperationError>;
-
-    async fn run_terminal_lease_renew(
-        &self,
-        cfg: &Config,
-        req: TerminalLeaseRenewRequest,
-    ) -> Result<TerminalLeaseRenewResult, TerminalOperationError> {
-        shared_terminal_session_manager(cfg).renew_lease(req).await
-    }
-
-    async fn run_terminal_resource(
-        &self,
-        cfg: &Config,
-        req: TerminalResourceRequest,
-    ) -> Result<TerminalResourceRunResult, TerminalOperationError>;
-}
-
-#[async_trait]
-impl CapabilityRuntime for DefaultCapabilityRuntime {
-    async fn run_python_exec(
-        &self,
-        cfg: &Config,
-        code: &str,
-        deadline_unix_ms: i64,
-    ) -> Result<PythonExecRunResult, BoxliteCommandError> {
-        boxlite_runtime::run_python_exec(cfg, code, deadline_unix_ms).await
-    }
-
-    async fn run_terminal_exec(
-        &self,
-        cfg: &Config,
-        req: TerminalExecRequest,
-    ) -> Result<TerminalExecRunResult, TerminalOperationError> {
-        shared_terminal_session_manager(cfg).execute(req).await
-    }
-
-    async fn run_terminal_resource(
-        &self,
-        cfg: &Config,
-        req: TerminalResourceRequest,
-    ) -> Result<TerminalResourceRunResult, TerminalOperationError> {
-        shared_terminal_session_manager(cfg)
-            .resolve_resource(req)
-            .await
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::terminal_session_manager::{
+        TerminalExecError, TerminalExecRunResult, TerminalLeaseRenewResult,
+        TerminalResourceRunResult, TERMINAL_EXEC_CAPACITY_MESSAGE,
+        TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED,
+    };
     use super::*;
-    use std::time::Duration;
 
-    struct FakeCapabilityRuntime;
-
-    struct PythonOnlyCapabilityRuntime {
-        result: Result<PythonExecRunResult, BoxliteCommandError>,
-    }
-
-    struct TerminalErrorCapabilityRuntime;
-
-    #[async_trait]
-    impl CapabilityRuntime for FakeCapabilityRuntime {
-        async fn run_python_exec(
-            &self,
-            _cfg: &Config,
-            code: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<PythonExecRunResult, BoxliteCommandError> {
-            Ok(PythonExecRunResult {
-                output: format!("ran:{code}"),
-                stderr: String::new(),
-                exit_code: 0,
-            })
-        }
-
-        async fn run_terminal_exec(
-            &self,
-            _cfg: &Config,
-            req: TerminalExecRequest,
-        ) -> Result<TerminalExecRunResult, TerminalOperationError> {
-            Ok(TerminalExecRunResult {
-                session_id: if req.session_id.is_empty() {
-                    "sess-1".to_owned()
-                } else {
-                    req.session_id
-                },
-                created: true,
-                stdout: "hello\n".to_owned(),
-                stderr: String::new(),
-                exit_code: 0,
-                stdout_truncated: false,
-                stderr_truncated: false,
-                lease_expires_unix_ms: 123456789,
-            })
-        }
-
-        async fn run_terminal_lease_renew(
-            &self,
-            _cfg: &Config,
-            req: TerminalLeaseRenewRequest,
-        ) -> Result<TerminalLeaseRenewResult, TerminalOperationError> {
-            Ok(TerminalLeaseRenewResult {
-                session_id: req.session_id,
-                lease_expires_unix_ms: 123456789,
-            })
-        }
-
-        async fn run_terminal_resource(
-            &self,
-            _cfg: &Config,
-            req: TerminalResourceRequest,
-        ) -> Result<TerminalResourceRunResult, TerminalOperationError> {
-            if req.file_path == "/with-headers" {
-                assert_eq!(
-                    req.headers.get("x-amz-acl").map(String::as_str),
-                    Some("public-read")
-                );
-            }
-            Ok(TerminalResourceRunResult {
-                session_id: req.session_id,
-                file_path: req.file_path,
-                mime_type: "text/plain".to_owned(),
-                size_bytes: 3,
-                blob: b"abc".to_vec(),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl CapabilityRuntime for TerminalErrorCapabilityRuntime {
-        async fn run_python_exec(
-            &self,
-            _cfg: &Config,
-            _code: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<PythonExecRunResult, BoxliteCommandError> {
-            unreachable!()
-        }
-
-        async fn run_terminal_exec(
-            &self,
-            _cfg: &Config,
-            _req: TerminalExecRequest,
-        ) -> Result<TerminalExecRunResult, TerminalOperationError> {
-            Err(super::super::terminal_session_manager::TerminalExecError::new(
-                super::super::terminal_session_manager::TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED,
-                super::super::terminal_session_manager::TERMINAL_EXEC_CAPACITY_MESSAGE,
-            )
-            .into())
-        }
-
-        async fn run_terminal_resource(
-            &self,
-            _cfg: &Config,
-            _req: TerminalResourceRequest,
-        ) -> Result<TerminalResourceRunResult, TerminalOperationError> {
-            unreachable!()
-        }
-    }
-
-    #[async_trait]
-    impl CapabilityRuntime for PythonOnlyCapabilityRuntime {
-        async fn run_python_exec(
-            &self,
-            _cfg: &Config,
-            _code: &str,
-            _deadline_unix_ms: i64,
-        ) -> Result<PythonExecRunResult, BoxliteCommandError> {
-            self.result.clone()
-        }
-
-        async fn run_terminal_exec(
-            &self,
-            _cfg: &Config,
-            _req: TerminalExecRequest,
-        ) -> Result<TerminalExecRunResult, TerminalOperationError> {
-            unreachable!()
-        }
-
-        async fn run_terminal_resource(
-            &self,
-            _cfg: &Config,
-            _req: TerminalResourceRequest,
-        ) -> Result<TerminalResourceRunResult, TerminalOperationError> {
-            unreachable!()
-        }
-    }
-
-    fn test_config() -> Config {
-        Config {
-            config_file: None,
-            console_grpc_target: "127.0.0.1:50051".to_owned(),
-            console_tls: false,
-            worker_id: "worker-12345678".to_owned(),
-            worker_secret: "secret".to_owned(),
-            heartbeat_interval: Duration::from_secs(5),
-            heartbeat_jitter_pct: 20,
-            call_timeout: Duration::from_secs(13),
-            node_name: String::new(),
-            executor_kind: "boxlite".to_owned(),
-            labels: Default::default(),
-            persistent_volume_enabled: false,
-            boxlite_home: String::new(),
-            python_exec_image: "ghcr.io/astral-sh/uv:python3.12-bookworm-slim".to_owned(),
-            python_exec_memory_mib: 256,
-            python_exec_cpus: 1,
-            python_exec_max_processes: 128,
-            python_exec_disk_size_gb: 0,
-            terminal_exec_image: "coolfan1024/onlyboxes-runtime:default".to_owned(),
-            terminal_exec_memory_mib: 256,
-            terminal_exec_cpus: 1,
-            terminal_exec_max_processes: 128,
-            terminal_exec_disk_size_gb: 0,
-            terminal_lease_min_sec: 60,
-            terminal_lease_max_sec: 1800,
-            terminal_lease_default_sec: 60,
-            terminal_output_limit_bytes: 1024 * 1024,
-            terminal_export_max_bytes: 0,
-            terminal_session_max_inflight: 1,
-            terminal_max_active_sessions: 0,
-            echo_max_inflight: 4,
-            python_exec_max_inflight: 4,
-            terminal_exec_max_inflight: 4,
-            terminal_resource_max_inflight: 4,
-            proxy_enabled: false,
-            proxy_listen_addr: "0.0.0.0:8091".to_owned(),
-            proxy_advertise_addr: String::new(),
-            proxy_sandbox_ports: Vec::new(),
-            log_level: "info".to_owned(),
-            log_format: "json".to_owned(),
-            log_add_source: false,
+    fn dispatch(command_id: &str, capability: &str, payload_json: &[u8]) -> CommandDispatch {
+        CommandDispatch {
+            command_id: command_id.to_owned(),
+            capability: capability.to_owned(),
+            payload_json: payload_json.to_vec(),
+            deadline_unix_ms: 0,
         }
     }
 
@@ -853,13 +463,8 @@ mod tests {
     #[tokio::test]
     async fn build_command_result_round_trips_echo_payload() {
         let request = build_command_result(
-            &test_config(),
-            CommandDispatch {
-                command_id: "cmd-1".to_owned(),
-                capability: "echo".to_owned(),
-                payload_json: br#"{"message":"hello"}"#.to_vec(),
-                deadline_unix_ms: 0,
-            },
+            &Config::default(),
+            dispatch("cmd-1", "echo", br#"{"message":"hello"}"#),
         )
         .await;
 
@@ -871,13 +476,8 @@ mod tests {
     #[tokio::test]
     async fn build_command_result_rejects_invalid_python_payload() {
         let request = build_command_result(
-            &test_config(),
-            CommandDispatch {
-                command_id: "cmd-2".to_owned(),
-                capability: "pythonExec".to_owned(),
-                payload_json: br#"{"code":"   "}"#.to_vec(),
-                deadline_unix_ms: 0,
-            },
+            &Config::default(),
+            dispatch("cmd-2", "pythonExec", br#"{"code":"   "}"#),
         )
         .await;
 
@@ -886,226 +486,333 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_command_result_encodes_python_exec_success() {
-        let request = build_command_result_with_runtime(
-            &test_config(),
-            CommandDispatch {
-                command_id: "cmd-py-1".to_owned(),
-                capability: "pythonExec".to_owned(),
-                payload_json: br#"{"code":"print('hi')"}"#.to_vec(),
-                deadline_unix_ms: 0,
-            },
-            &PythonOnlyCapabilityRuntime {
-                result: Ok(PythonExecRunResult {
-                    output: "hi\n".to_owned(),
-                    stderr: "warn\n".to_owned(),
-                    exit_code: 0,
-                }),
-            },
-        )
-        .await;
+    async fn build_command_result_rejects_empty_command_id() {
+        for command_id in ["", "   "] {
+            let result = unwrap_command_result(
+                build_command_result(
+                    &Config::default(),
+                    dispatch(command_id, "echo", br#"{"message":"hello"}"#),
+                )
+                .await,
+            );
+            assert_eq!(result.command_id, "");
+            assert_eq!(result.error.unwrap().code, "invalid_command_id");
+        }
+    }
 
-        let result = unwrap_command_result(request);
-        assert!(result.error.is_none());
+    #[tokio::test]
+    async fn build_command_result_rejects_expired_deadline() {
+        let mut req = dispatch("cmd-expired", "echo", br#"{"message":"hello"}"#);
+        req.deadline_unix_ms = boxlite_runtime::now_unix_ms() - 1;
+        let result = unwrap_command_result(build_command_result(&Config::default(), req).await);
+        assert_eq!(result.command_id, "cmd-expired");
+        assert_eq!(result.error.unwrap().code, "deadline_exceeded");
+    }
+
+    #[tokio::test]
+    async fn build_command_result_rejects_unsupported_capability() {
+        let result = unwrap_command_result(
+            build_command_result(
+                &Config::default(),
+                dispatch("cmd-unknown", "unknownCap", b"{}"),
+            )
+            .await,
+        );
+        let err = result.error.expect("expected error");
+        assert_eq!(err.code, "unsupported_capability");
+        assert!(err.message.contains("unknownCap"));
+    }
+
+    #[tokio::test]
+    async fn build_command_result_rejects_invalid_payloads_for_all_capabilities() {
+        let cfg = Config::default();
+        let future_deadline = boxlite_runtime::now_unix_ms() + 60_000;
+
+        let cases: &[(&str, &[u8], i64)] = &[
+            ("echo", b"{}", 0),
+            ("echo", br#"{"message":"  "}"#, 0),
+            ("pythonExec", b"", 0),
+            ("pythonExec", b"not-json", 0),
+            ("terminalExec", b"", 0),
+            ("terminalExec", b"not-json", 0),
+            ("terminalExec", br#"{"command":"   "}"#, 0),
+            ("terminalLeaseRenew", b"not-json", 0),
+            (
+                "terminalLeaseRenew",
+                br#"{"session_id":" ","lease_ttl_sec":60}"#,
+                0,
+            ),
+            (
+                "terminalLeaseRenew",
+                br#"{"session_id":"sess-1","lease_ttl_sec":0}"#,
+                0,
+            ),
+            ("terminalResource", b"", 0),
+            ("terminalResource", b"not-json", 0),
+            (
+                "terminalResource",
+                br#"{"session_id":"","file_path":"/a"}"#,
+                0,
+            ),
+            (
+                "terminalResource",
+                br#"{"session_id":"sess-1","file_path":" "}"#,
+                0,
+            ),
+            (
+                "terminalResource",
+                br#"{"session_id":"sess-1","file_path":"/a","action":"export"}"#,
+                0,
+            ),
+            ("volumeLifecycle", br#"{"operation":"create"}"#, 0),
+            ("volumeLifecycle", b"not-json", future_deadline),
+        ];
+
+        for (index, &(capability, payload, deadline_unix_ms)) in cases.iter().enumerate() {
+            let mut req = dispatch(&format!("cmd-invalid-{index}"), capability, payload);
+            req.deadline_unix_ms = deadline_unix_ms;
+            let result = unwrap_command_result(build_command_result(&cfg, req).await);
+            assert_eq!(
+                result.error.expect("expected invalid_payload").code,
+                "invalid_payload",
+                "case {index} capability={capability}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_command_result_routes_capabilities_case_insensitively() {
+        let cfg = Config::default();
+        let future_deadline = boxlite_runtime::now_unix_ms() + 60_000;
+
+        // Trimmed + case-insensitive echo
+        let echo = unwrap_command_result(
+            build_command_result(
+                &cfg,
+                dispatch(" cmd-echo ", "  ECHO  ", br#"{"message":"ok"}"#),
+            )
+            .await,
+        );
+        assert_eq!(echo.command_id, "cmd-echo");
+        assert!(echo.error.is_none());
+        assert_eq!(echo.payload_json, br#"{"message":"ok"}"#.to_vec());
+
+        // terminalExec routes to volume_backend verification and terminal manager
+        let vol_err = unwrap_command_result(
+            build_command_result(
+                &cfg,
+                dispatch(
+                    "cmd-term-vol",
+                    "TerminalExec",
+                    br#"{"command":"echo hi","volume_backend":"s3"}"#,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(vol_err.error.unwrap().code, "volume_unavailable");
+
+        let term_missing = unwrap_command_result(
+            build_command_result(
+                &cfg,
+                dispatch(
+                    "cmd-term-missing",
+                    "TERMINALEXEC",
+                    br#"{"command":"echo hi","session_id":"missing-cap-test","create_if_missing":false}"#,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(term_missing.error.unwrap().code, "session_not_found");
+
+        // terminalLeaseRenew routes to terminal manager
+        let renew_missing = unwrap_command_result(
+            build_command_result(
+                &cfg,
+                dispatch(
+                    "cmd-renew-missing",
+                    "TerminalLeaseRenew",
+                    br#"{"session_id":"missing-cap-test","lease_ttl_sec":60}"#,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(renew_missing.error.unwrap().code, "session_not_found");
+
+        // terminalResource routes to terminal manager
+        let res_disallowed = unwrap_command_result(
+            build_command_result(
+                &cfg,
+                dispatch(
+                    "cmd-res-tmp",
+                    "TerminalResource",
+                    br#"{"session_id":"missing-cap-test","file_path":"/tmp/x","action":"export","signed_url":"https://example.com/put"}"#,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(res_disallowed.error.unwrap().code, "path_not_allowed");
+
+        let res_missing = unwrap_command_result(
+            build_command_result(
+                &cfg,
+                dispatch(
+                    "cmd-res-missing",
+                    "terminalResource",
+                    br#"{"session_id":"missing-cap-test","file_path":"/workspace/a.txt","action":"validate"}"#,
+                ),
+            )
+            .await,
+        );
+        assert_eq!(res_missing.error.unwrap().code, "session_not_found");
+
+        // volumeLifecycle routes to volume::manage
+        let mut vol_req = dispatch("cmd-vol", "VolumeLifecycle", br#"{"operation":"delete"}"#);
+        vol_req.deadline_unix_ms = future_deadline;
+        let vol_res = unwrap_command_result(build_command_result(&cfg, vol_req).await);
+        assert_eq!(vol_res.error.unwrap().code, "volume_operation_failed");
+    }
+
+    #[test]
+    fn finish_python_exec_result_encodes_success_and_maps_errors() {
+        let ok = unwrap_command_result(finish_python_exec_result(
+            "cmd-py-1",
+            Ok(PythonExecRunResult {
+                output: "hi\n".to_owned(),
+                stderr: "warn\n".to_owned(),
+                exit_code: 0,
+            }),
+        ));
+        assert!(ok.error.is_none());
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&result.payload_json).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&ok.payload_json).unwrap(),
             serde_json::json!({
                 "output": "hi\n",
                 "stderr": "warn\n",
                 "exit_code": 0
             })
         );
-    }
 
-    #[tokio::test]
-    async fn build_command_result_keeps_python_exec_non_zero_exit_in_payload() {
-        let request = build_command_result_with_runtime(
-            &test_config(),
-            CommandDispatch {
-                command_id: "cmd-py-2".to_owned(),
-                capability: "pythonExec".to_owned(),
-                payload_json: br#"{"code":"raise SystemExit(2)"}"#.to_vec(),
-                deadline_unix_ms: 0,
-            },
-            &PythonOnlyCapabilityRuntime {
-                result: Ok(PythonExecRunResult {
-                    output: String::new(),
-                    stderr: "boom\n".to_owned(),
-                    exit_code: 2,
-                }),
-            },
-        )
-        .await;
-
-        let result = unwrap_command_result(request);
-        assert!(result.error.is_none());
+        let non_zero = unwrap_command_result(finish_python_exec_result(
+            "cmd-py-2",
+            Ok(PythonExecRunResult {
+                output: String::new(),
+                stderr: "boom\n".to_owned(),
+                exit_code: 2,
+            }),
+        ));
+        assert!(non_zero.error.is_none());
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&result.payload_json).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&non_zero.payload_json).unwrap(),
             serde_json::json!({
                 "output": "",
                 "stderr": "boom\n",
                 "exit_code": 2
             })
         );
-    }
 
-    #[tokio::test]
-    async fn build_command_result_maps_python_exec_deadline_exceeded() {
-        let request = build_command_result_with_runtime(
-            &test_config(),
-            CommandDispatch {
-                command_id: "cmd-py-3".to_owned(),
-                capability: "pythonExec".to_owned(),
-                payload_json: br#"{"code":"while True: pass"}"#.to_vec(),
-                deadline_unix_ms: 0,
-            },
-            &PythonOnlyCapabilityRuntime {
-                result: Err(BoxliteCommandError::DeadlineExceeded),
-            },
-        )
-        .await;
+        let deadline = unwrap_command_result(finish_python_exec_result(
+            "cmd-py-3",
+            Err(BoxliteCommandError::DeadlineExceeded),
+        ))
+        .error
+        .expect("expected deadline error");
+        assert_eq!(deadline.code, "deadline_exceeded");
+        assert_eq!(deadline.message, "command deadline exceeded");
 
-        let result = unwrap_command_result(request);
-        let error = result.error.expect("expected deadline error");
-        assert_eq!(error.code, "deadline_exceeded");
-        assert_eq!(error.message, "command deadline exceeded");
-    }
-
-    #[tokio::test]
-    async fn build_command_result_maps_python_exec_missing_box_to_execution_failed() {
-        let request = build_command_result_with_runtime(
-            &test_config(),
-            CommandDispatch {
-                command_id: "cmd-py-4".to_owned(),
-                capability: "pythonExec".to_owned(),
-                payload_json: br#"{"code":"print('hi')"}"#.to_vec(),
-                deadline_unix_ms: 0,
-            },
-            &PythonOnlyCapabilityRuntime {
-                result: Err(BoxliteCommandError::MissingBox),
-            },
-        )
-        .await;
-
-        let result = unwrap_command_result(request);
-        let error = result.error.expect("expected execution_failed");
-        assert_eq!(error.code, "execution_failed");
+        let missing = unwrap_command_result(finish_python_exec_result(
+            "cmd-py-4",
+            Err(BoxliteCommandError::MissingBox),
+        ))
+        .error
+        .expect("expected execution_failed");
+        assert_eq!(missing.code, "execution_failed");
         assert_eq!(
-            error.message,
+            missing.message,
             "pythonExec execution failed: pythonExec box not found"
+        );
+
+        let failed = unwrap_command_result(finish_python_exec_result(
+            "cmd-py-5",
+            Err(BoxliteCommandError::ExecutionFailed(
+                "python crashed".to_owned(),
+            )),
+        ))
+        .error
+        .expect("expected execution_failed");
+        assert_eq!(failed.code, "execution_failed");
+        assert_eq!(
+            failed.message,
+            "pythonExec execution failed: python crashed"
         );
     }
 
-    #[tokio::test]
-    async fn build_command_result_maps_python_exec_execution_failed() {
-        let request = build_command_result_with_runtime(
-            &test_config(),
-            CommandDispatch {
-                command_id: "cmd-py-5".to_owned(),
-                capability: "pythonExec".to_owned(),
-                payload_json: br#"{"code":"print('hi')"}"#.to_vec(),
-                deadline_unix_ms: 0,
-            },
-            &PythonOnlyCapabilityRuntime {
-                result: Err(BoxliteCommandError::ExecutionFailed(
-                    "python crashed".to_owned(),
-                )),
-            },
-        )
-        .await;
-
-        let result = unwrap_command_result(request);
-        let error = result.error.expect("expected execution_failed");
-        assert_eq!(error.code, "execution_failed");
-        assert_eq!(error.message, "pythonExec execution failed: python crashed");
-    }
-
-    #[tokio::test]
-    async fn build_command_result_encodes_terminal_exec_result() {
-        let request = build_command_result_with_runtime(
-            &test_config(),
-            CommandDispatch {
-                command_id: "cmd-term-1".to_owned(),
-                capability: "terminalExec".to_owned(),
-                payload_json: br#"{"command":"echo hello"}"#.to_vec(),
-                deadline_unix_ms: 0,
-            },
-            &FakeCapabilityRuntime,
-        )
-        .await;
-
-        let result = unwrap_command_result(request);
-        assert!(result.error.is_none());
-        let decoded: TerminalExecRunResult = serde_json::from_slice(&result.payload_json).unwrap();
+    #[test]
+    fn finish_terminal_op_encodes_results_and_maps_errors() {
+        let exec = unwrap_command_result(finish_terminal_op(
+            "cmd-term-1",
+            "terminalExec",
+            "terminalExec execution failed",
+            Ok(TerminalExecRunResult {
+                session_id: "sess-1".to_owned(),
+                created: true,
+                stdout: "hello\n".to_owned(),
+                stderr: String::new(),
+                exit_code: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+                lease_expires_unix_ms: 123456789,
+            }),
+        ));
+        assert!(exec.error.is_none());
+        let decoded: TerminalExecRunResult = serde_json::from_slice(&exec.payload_json).unwrap();
         assert_eq!(decoded.session_id, "sess-1");
         assert_eq!(decoded.stdout, "hello\n");
-    }
 
-    #[tokio::test]
-    async fn build_command_result_encodes_terminal_lease_renew_result() {
-        let request = build_command_result_with_runtime(
-            &test_config(),
-            CommandDispatch {
-                command_id: "cmd-renew-1".to_owned(),
-                capability: "terminalLeaseRenew".to_owned(),
-                payload_json: br#"{"session_id":"sess-1","lease_ttl_sec":300}"#.to_vec(),
-                deadline_unix_ms: 0,
-            },
-            &FakeCapabilityRuntime,
-        )
-        .await;
-
-        let result = unwrap_command_result(request);
-        assert!(result.error.is_none());
+        let renew = unwrap_command_result(finish_terminal_op(
+            "cmd-renew-1",
+            "terminalLeaseRenew",
+            "terminalLeaseRenew failed",
+            Ok(TerminalLeaseRenewResult {
+                session_id: "sess-1".to_owned(),
+                lease_expires_unix_ms: 123456789,
+            }),
+        ));
+        assert!(renew.error.is_none());
         let decoded: TerminalLeaseRenewResult =
-            serde_json::from_slice(&result.payload_json).unwrap();
+            serde_json::from_slice(&renew.payload_json).unwrap();
         assert_eq!(decoded.session_id, "sess-1");
         assert_eq!(decoded.lease_expires_unix_ms, 123456789);
-    }
 
-    #[tokio::test]
-    async fn build_command_result_preserves_terminal_capacity_error() {
-        let request = build_command_result_with_runtime(
-            &test_config(),
-            CommandDispatch {
-                command_id: "cmd-term-capacity".to_owned(),
-                capability: "terminalExec".to_owned(),
-                payload_json: br#"{"command":"pwd","session_id":"new","create_if_missing":true}"#
-                    .to_vec(),
-                deadline_unix_ms: 0,
-            },
-            &TerminalErrorCapabilityRuntime,
-        )
-        .await;
-
-        let error = unwrap_command_result(request)
-            .error
-            .expect("expected capacity error");
-        assert_eq!(error.code, "session_capacity_exceeded");
-        assert_eq!(error.message, "terminal session capacity exceeded");
-    }
-
-    #[tokio::test]
-    async fn build_command_result_encodes_terminal_resource_result() {
-        let request =
-            build_command_result_with_runtime(
-                &test_config(),
-                CommandDispatch {
-                    command_id: "cmd-term-res-1".to_owned(),
-                    capability: "terminalResource".to_owned(),
-                    payload_json:
-                        br#"{"session_id":"sess-1","file_path":"app/main.py","action":"read"}"#
-                            .to_vec(),
-                    deadline_unix_ms: 0,
-                },
-                &FakeCapabilityRuntime,
+        let capacity_err = unwrap_command_result(finish_terminal_op::<TerminalExecRunResult>(
+            "cmd-term-capacity",
+            "terminalExec",
+            "terminalExec execution failed",
+            Err(TerminalExecError::new(
+                TERMINAL_EXEC_CODE_SESSION_CAPACITY_EXCEEDED,
+                TERMINAL_EXEC_CAPACITY_MESSAGE,
             )
-            .await;
+            .into()),
+        ))
+        .error
+        .expect("expected capacity error");
+        assert_eq!(capacity_err.code, "session_capacity_exceeded");
+        assert_eq!(capacity_err.message, "terminal session capacity exceeded");
 
-        let result = unwrap_command_result(request);
-        assert!(result.error.is_none());
+        let resource = unwrap_command_result(finish_terminal_op(
+            "cmd-term-res-1",
+            "terminalResource",
+            "terminalResource execution failed",
+            Ok(TerminalResourceRunResult {
+                session_id: "sess-1".to_owned(),
+                file_path: "app/main.py".to_owned(),
+                mime_type: "text/plain".to_owned(),
+                size_bytes: 3,
+                blob: b"abc".to_vec(),
+            }),
+        ));
+        assert!(resource.error.is_none());
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&result.payload_json).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&resource.payload_json).unwrap(),
             serde_json::json!({
                 "session_id": "sess-1",
                 "file_path": "app/main.py",
@@ -1115,28 +822,58 @@ mod tests {
             })
         );
         let decoded: TerminalResourceRunResult =
-            serde_json::from_slice(&result.payload_json).unwrap();
+            serde_json::from_slice(&resource.payload_json).unwrap();
         assert_eq!(decoded.session_id, "sess-1");
         assert_eq!(decoded.file_path, "app/main.py");
         assert_eq!(decoded.blob, b"abc");
     }
 
-    #[tokio::test]
-    async fn build_command_result_forwards_terminal_resource_headers() {
-        let request = build_command_result_with_runtime(
-            &test_config(),
-            CommandDispatch {
-                command_id: "cmd-term-res-headers".to_owned(),
-                capability: "terminalResource".to_owned(),
-                payload_json: br#"{"session_id":"sess-1","file_path":"/with-headers","action":"export","signed_url":"https://uploads.example.com/put","headers":{"x-amz-acl":"public-read"}}"#.to_vec(),
-                deadline_unix_ms: 0,
-            },
-            &FakeCapabilityRuntime,
-        )
-        .await;
+    #[test]
+    fn parse_payloads_validate_required_fields_and_headers() {
+        assert_eq!(
+            parse_echo_payload(br#"{"message":"hi"}"#).unwrap().message,
+            "hi"
+        );
+        assert!(parse_echo_payload(br#"{"message":"   "}"#).is_err());
 
-        let result = unwrap_command_result(request);
-        assert!(result.error.is_none());
+        assert_eq!(
+            parse_python_exec_payload(br#"{"code":"print(1)"}"#)
+                .unwrap()
+                .code,
+            "print(1)"
+        );
+        assert!(parse_python_exec_payload(b"").is_err());
+
+        assert_eq!(
+            parse_terminal_exec_payload(br#"{"command":"echo hi"}"#)
+                .unwrap()
+                .command,
+            "echo hi"
+        );
+        assert!(parse_terminal_exec_payload(br#"{"command":" "}"#).is_err());
+
+        let renew =
+            parse_terminal_lease_renew_payload(br#"{"session_id":"sess-1","lease_ttl_sec":300}"#)
+                .unwrap();
+        assert_eq!(renew.session_id, "sess-1");
+        assert_eq!(renew.lease_ttl_sec, 300);
+        assert!(parse_terminal_lease_renew_payload(
+            br#"{"session_id":"sess-1","lease_ttl_sec":0}"#
+        )
+        .is_err());
+
+        let resource = parse_terminal_resource_payload(
+            br#"{"session_id":"sess-1","file_path":"/with-headers","action":"export","signed_url":"https://uploads.example.com/put","headers":{"x-amz-acl":"public-read"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resource.headers.get("x-amz-acl").map(String::as_str),
+            Some("public-read")
+        );
+        assert!(parse_terminal_resource_payload(
+            br#"{"session_id":"sess-1","file_path":"/a","action":"export"}"#,
+        )
+        .is_err());
     }
 
     #[test]

@@ -15,7 +15,7 @@ export function formatDateTime(value: string): string {
 }
 
 /** Seconds elapsed since `value`, or `Infinity` when the timestamp is unusable. */
-export function ageSeconds(value: string): number {
+function ageSeconds(value: string): number {
   const parsed = Date.parse(value)
   if (Number.isNaN(parsed)) {
     return Number.POSITIVE_INFINITY

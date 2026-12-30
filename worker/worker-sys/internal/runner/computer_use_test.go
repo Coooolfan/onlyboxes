@@ -8,14 +8,11 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/pkg/workerbase"
 )
 
 func TestComputerUseExecutorExactModeAllowsExactMatch(t *testing.T) {
-	executor := newComputerUseExecutor(computerUseExecutorConfig{
-		OutputLimitBytes: 1024,
-		WhitelistMode:    computerUseWhitelistModeExact,
-		Whitelist:        []string{"echo"},
-	})
+	executor := newComputerUseExecutor(1024, "exact", []string{"echo"})
 
 	result, err := executor.Execute(context.Background(), computerUseRequest{Command: "echo"})
 	if err != nil {
@@ -27,22 +24,14 @@ func TestComputerUseExecutorExactModeAllowsExactMatch(t *testing.T) {
 }
 
 func TestComputerUseExecutorExactModeRejectsNonExactCommand(t *testing.T) {
-	executor := newComputerUseExecutor(computerUseExecutorConfig{
-		OutputLimitBytes: 1024,
-		WhitelistMode:    computerUseWhitelistModeExact,
-		Whitelist:        []string{"echo"},
-	})
+	executor := newComputerUseExecutor(1024, "exact", []string{"echo"})
 
 	_, err := executor.Execute(context.Background(), computerUseRequest{Command: "echo hi"})
-	assertComputerUseErrorCode(t, err, computerUseCodeCommandNotAllowed)
+	assertCodedErrorCode(t, err, computerUseCodeCommandNotAllowed)
 }
 
 func TestComputerUseExecutorPrefixModeAllowsCommand(t *testing.T) {
-	executor := newComputerUseExecutor(computerUseExecutorConfig{
-		OutputLimitBytes: 1024,
-		WhitelistMode:    computerUseWhitelistModePrefix,
-		Whitelist:        []string{"echo"},
-	})
+	executor := newComputerUseExecutor(1024, computerUseWhitelistModePrefix, []string{"echo"})
 
 	result, err := executor.Execute(context.Background(), computerUseRequest{Command: "echo hi"})
 	if err != nil {
@@ -54,22 +43,14 @@ func TestComputerUseExecutorPrefixModeAllowsCommand(t *testing.T) {
 }
 
 func TestComputerUseExecutorPrefixModeRejectsNonMatchingCommand(t *testing.T) {
-	executor := newComputerUseExecutor(computerUseExecutorConfig{
-		OutputLimitBytes: 1024,
-		WhitelistMode:    computerUseWhitelistModePrefix,
-		Whitelist:        []string{"echo"},
-	})
+	executor := newComputerUseExecutor(1024, computerUseWhitelistModePrefix, []string{"echo"})
 
 	_, err := executor.Execute(context.Background(), computerUseRequest{Command: "pwd"})
-	assertComputerUseErrorCode(t, err, computerUseCodeCommandNotAllowed)
+	assertCodedErrorCode(t, err, computerUseCodeCommandNotAllowed)
 }
 
 func TestComputerUseExecutorAllowAllModeIgnoresWhitelist(t *testing.T) {
-	executor := newComputerUseExecutor(computerUseExecutorConfig{
-		OutputLimitBytes: 1024,
-		WhitelistMode:    computerUseWhitelistModeAllowAll,
-		Whitelist:        []string{},
-	})
+	executor := newComputerUseExecutor(1024, computerUseWhitelistModeAllowAll, []string{})
 
 	result, err := executor.Execute(context.Background(), computerUseRequest{Command: "printf test"})
 	if err != nil {
@@ -81,37 +62,27 @@ func TestComputerUseExecutorAllowAllModeIgnoresWhitelist(t *testing.T) {
 }
 
 func TestComputerUseExecutorEmptyWhitelistRejectsAllInExactMode(t *testing.T) {
-	executor := newComputerUseExecutor(computerUseExecutorConfig{
-		OutputLimitBytes: 1024,
-		WhitelistMode:    computerUseWhitelistModeExact,
-		Whitelist:        []string{},
-	})
+	executor := newComputerUseExecutor(1024, "exact", []string{})
 
 	_, err := executor.Execute(context.Background(), computerUseRequest{Command: "echo"})
-	assertComputerUseErrorCode(t, err, computerUseCodeCommandNotAllowed)
+	assertCodedErrorCode(t, err, computerUseCodeCommandNotAllowed)
 }
 
-func TestBuildCommandResultMapsCommandNotAllowedError(t *testing.T) {
-	originalRunComputerUse := runComputerUse
-	t.Cleanup(func() {
-		runComputerUse = originalRunComputerUse
-	})
-
-	runComputerUse = func(_ context.Context, _ computerUseRequest) (computerUseRunResult, error) {
-		return computerUseRunResult{}, newComputerUseError(computerUseCodeCommandNotAllowed, "command is blocked by whitelist policy")
+func TestCommandHandlersMapsCommandNotAllowedError(t *testing.T) {
+	handlers := commandHandlers{
+		computerUse: func(_ context.Context, _ computerUseRequest) (computerUseRunResult, error) {
+			return computerUseRunResult{}, workerbase.NewCodedError(computerUseCodeCommandNotAllowed, "command is blocked by whitelist policy")
+		},
 	}
 
-	req := buildCommandResult(&registryv1.CommandDispatch{
+	req := handlers.dispatch(context.Background(), &registryv1.CommandDispatch{
 		CommandId:   "cmd-whitelist",
 		Capability:  computerUseCapabilityDeclared,
 		PayloadJson: []byte(`{"command":"echo"}`),
 	})
 	result := req.GetCommandResult()
-	if result == nil {
-		t.Fatalf("expected command_result payload")
-	}
-	if result.GetError() == nil {
-		t.Fatalf("expected command error")
+	if result == nil || result.GetError() == nil {
+		t.Fatalf("expected command error, got %#v", result)
 	}
 	if result.GetError().GetCode() != computerUseCodeCommandNotAllowed {
 		t.Fatalf("expected error code %q, got %q", computerUseCodeCommandNotAllowed, result.GetError().GetCode())
@@ -129,22 +100,11 @@ func TestComputerUseExecutorReleasesSlotWhenGrandchildOutlivesShell(t *testing.T
 		t.Skip("test exercises POSIX shell fork semantics")
 	}
 
-	executor := newComputerUseExecutor(computerUseExecutorConfig{
-		OutputLimitBytes: 1024,
-		WhitelistMode:    computerUseWhitelistModeAllowAll,
-	})
+	executor := newComputerUseExecutor(1024, computerUseWhitelistModeAllowAll, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 
-	// `sleep 30 & wait` forces /bin/sh to fork sleep into the background and
-	// then block on the wait builtin. Without the fix, SIGKILL on sh leaves
-	// sleep alive and Run() blocks on the open pipe until sleep ends (~30s).
-	// With pgid kill or WaitDelay, Run() must return shortly after the
-	// context deadline — well under the 30s sleep budget. We only assert the
-	// time bound here; the surface error depends on whether the process exits
-	// with a signal status (ExitError) or via context cancellation, and both
-	// are acceptable outcomes as long as the slot would have been released.
 	maxAllowed := computerUseShellWaitDelay + 5*time.Second
 	start := time.Now()
 	_, _ = executor.Execute(ctx, computerUseRequest{Command: "sleep 30 & wait"})
@@ -155,18 +115,18 @@ func TestComputerUseExecutorReleasesSlotWhenGrandchildOutlivesShell(t *testing.T
 	}
 }
 
-func assertComputerUseErrorCode(t *testing.T, err error, wantCode string) {
+func assertCodedErrorCode(t *testing.T, err error, wantCode string) {
 	t.Helper()
 
 	if err == nil {
 		t.Fatalf("expected error with code %q, got nil", wantCode)
 	}
 
-	var cuErr *computerUseError
-	if !errors.As(err, &cuErr) {
-		t.Fatalf("expected computerUseError, got %T", err)
+	var coded *workerbase.CodedError
+	if !errors.As(err, &coded) {
+		t.Fatalf("expected *workerbase.CodedError, got %T", err)
 	}
-	if cuErr.Code() != wantCode {
-		t.Fatalf("expected error code %q, got %q", wantCode, cuErr.Code())
+	if coded.Code() != wantCode {
+		t.Fatalf("expected error code %q, got %q", wantCode, coded.Code())
 	}
 }

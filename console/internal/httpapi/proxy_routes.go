@@ -5,20 +5,20 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base32"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/onlyboxes/onlyboxes/api/proxytoken"
 	"github.com/onlyboxes/onlyboxes/console/internal/grpcserver"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 )
 
@@ -42,27 +42,9 @@ type ProxyRouteResolver interface {
 	AuthorizeProxyRoute(ctx context.Context, workerID string, scopedSessionID string, port int, routeExpiresAt time.Time, now time.Time) (grpcserver.ProxyAuthorization, error)
 }
 
-type proxyRouteStore interface {
-	InsertProxyRoute(context.Context, registry.ProxyRoute) (bool, error)
-	DeleteProxyRoute(context.Context, string, string) (bool, error)
-	DeleteExpiredProxyRoutes(context.Context, int64) (int64, error)
-	LoadActiveProxyRoutes(context.Context, int64) ([]registry.ProxyRoute, error)
-}
-
-type proxyRouteRecord struct {
-	RouteKey        string
-	OwnerID         string
-	SessionID       string
-	ScopedSessionID string
-	Port            int
-	WorkerID        string
-	CreatedAt       time.Time
-	ExpiresAt       time.Time
-}
-
 type ProxyRouteHandler struct {
 	resolver       ProxyRouteResolver
-	store          proxyRouteStore
+	store          *registry.Store
 	baseDomain     string
 	publicScheme   string
 	internalToken  string
@@ -72,9 +54,6 @@ type ProxyRouteHandler struct {
 	maxPerSession  int
 	nowFn          func() time.Time
 	randomReader   io.Reader
-
-	mu     sync.RWMutex
-	routes map[string]proxyRouteRecord
 }
 
 type createProxyRouteRequest struct {
@@ -92,16 +71,9 @@ type proxyRouteResponse struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-type listProxyRoutesResponse struct {
-	Items    []proxyRouteResponse `json:"items"`
-	Total    int                  `json:"total"`
-	Page     int                  `json:"page"`
-	PageSize int                  `json:"page_size"`
-}
-
 func NewProxyRouteHandler(
 	resolver ProxyRouteResolver,
-	store proxyRouteStore,
+	store *registry.Store,
 	baseDomain string,
 	publicScheme string,
 	internalToken string,
@@ -152,117 +124,29 @@ func NewProxyRouteHandler(
 		maxPerSession:  maxPerSession,
 		nowFn:          time.Now,
 		randomReader:   rand.Reader,
-		routes:         make(map[string]proxyRouteRecord),
 	}, nil
 }
 
-func (h *ProxyRouteHandler) Restore(ctx context.Context, now time.Time) error {
-	if h == nil || h.store == nil {
-		return errors.New("proxy route store is required")
-	}
-	if now.IsZero() {
-		now = h.now()
-	}
-	nowUnixMs := now.UnixMilli()
-	if _, err := h.store.DeleteExpiredProxyRoutes(ctx, nowUnixMs); err != nil {
-		return fmt.Errorf("delete expired proxy routes: %w", err)
-	}
-	persisted, err := h.store.LoadActiveProxyRoutes(ctx, nowUnixMs)
-	if err != nil {
-		return fmt.Errorf("load proxy routes: %w", err)
-	}
-	routes := make(map[string]proxyRouteRecord, len(persisted))
-	for _, route := range persisted {
-		record := proxyRouteRecordFromStore(route)
-		if !validPersistedProxyRoute(record, now) {
-			return errors.New("persisted proxy route is invalid")
-		}
-		if _, duplicate := routes[record.RouteKey]; duplicate {
-			return errors.New("persisted proxy route is duplicated")
-		}
-		routes[record.RouteKey] = record
-	}
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if len(h.routes) != 0 {
-		return errors.New("proxy routes are already initialized")
-	}
-	h.routes = routes
-	return nil
-}
-
 func (h *ProxyRouteHandler) PruneExpired(ctx context.Context, now time.Time) (int, error) {
-	if h == nil || h.store == nil {
+	if h == nil || h.store == nil || h.store.Persistence() == nil {
 		return 0, errors.New("proxy route store is required")
 	}
 	if now.IsZero() {
-		now = h.now()
+		now = nowFrom(h.nowFn)
 	}
-	if _, err := h.store.DeleteExpiredProxyRoutes(ctx, now.UnixMilli()); err != nil {
+	removed, err := h.store.Persistence().Queries.DeleteExpiredProxyRoutes(ctx, now.UnixMilli())
+	if err != nil {
 		return 0, fmt.Errorf("delete expired proxy routes: %w", err)
 	}
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.pruneLocked(now), nil
-}
-
-func (h *ProxyRouteHandler) RevokeOwnerRoutes(ownerID string) int {
-	if h == nil {
-		return 0
-	}
-	ownerID = strings.TrimSpace(ownerID)
-	if ownerID == "" {
-		return 0
-	}
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	removed := 0
-	for routeKey, record := range h.routes {
-		if record.OwnerID == ownerID {
-			delete(h.routes, routeKey)
-			removed++
-		}
-	}
-	return removed
-}
-
-// RevokeSessionRoutes removes in-memory routes for the scoped terminal
-// sessions. Persisted routes are removed by the terminal-session foreign key.
-func (h *ProxyRouteHandler) RevokeSessionRoutes(scopedSessionIDs ...string) int {
-	if h == nil || len(scopedSessionIDs) == 0 {
-		return 0
-	}
-	sessionIDs := make(map[string]struct{}, len(scopedSessionIDs))
-	for _, sessionID := range scopedSessionIDs {
-		if normalized := strings.TrimSpace(sessionID); normalized != "" {
-			sessionIDs[normalized] = struct{}{}
-		}
-	}
-	if len(sessionIDs) == 0 {
-		return 0
-	}
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	removed := 0
-	for routeKey, record := range h.routes {
-		if _, ok := sessionIDs[record.ScopedSessionID]; ok {
-			delete(h.routes, routeKey)
-			removed++
-		}
-	}
-	return removed
+	return int(removed), nil
 }
 
 func (h *ProxyRouteHandler) Create(c *gin.Context) {
-	ownerID, ok := proxyRouteOwnerID(c)
+	account, ok := requireSessionAccount(c)
 	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 		return
 	}
+	ownerID := account.AccountID
 
 	req := createProxyRouteRequest{}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -283,7 +167,7 @@ func (h *ProxyRouteHandler) Create(c *gin.Context) {
 		return
 	}
 
-	resolveNow := h.now()
+	resolveNow := nowFrom(h.nowFn)
 	target, err := h.resolver.ResolveProxySession(ownerID, sessionID, resolveNow)
 	if err != nil {
 		switch {
@@ -297,76 +181,53 @@ func (h *ProxyRouteHandler) Create(c *gin.Context) {
 		return
 	}
 
-	createNow := h.now()
+	createNow := nowFrom(h.nowFn)
 	if createNow.Before(resolveNow) {
 		createNow = resolveNow
 	}
 	record, err := h.createRoute(c.Request.Context(), ownerID, sessionID, req.Port, target, createNow)
 	if err != nil {
-		if errors.Is(err, grpcserver.ErrProxySessionNotFound) || errors.Is(err, registry.ErrProxyRouteTerminalSessionNotFound) {
+		switch {
+		case errors.Is(err, grpcserver.ErrProxySessionNotFound), errors.Is(err, registry.ErrProxyRouteTerminalSessionNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": "session not found"})
-			return
-		}
-		if errors.Is(err, errProxyRouteAccountLimitReached) {
+		case errors.Is(err, registry.ErrProxyRouteAccountLimitReached):
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": "account proxy route limit reached"})
-			return
-		}
-		if errors.Is(err, errProxyRouteSessionLimitReached) {
+		case errors.Is(err, registry.ErrProxyRouteSessionLimitReached):
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": "session proxy route limit reached"})
-			return
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create proxy route"})
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create proxy route"})
 		return
 	}
 	c.JSON(http.StatusCreated, h.routeResponse(record))
 }
 
 func (h *ProxyRouteHandler) List(c *gin.Context) {
-	account, ok := requestSessionAccountFromGin(c)
-	ownerID := strings.TrimSpace(account.AccountID)
-	if !ok || ownerID == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
-		return
-	}
-	requestedOwnerID := strings.TrimSpace(c.Query("account_id"))
-	if account.IsAdmin {
-		ownerID = requestedOwnerID
-	} else if requestedOwnerID != "" && requestedOwnerID != ownerID {
-		c.JSON(http.StatusNotFound, gin.H{"error": "proxy route not found"})
+	ownerID, ok := resolveScopedOwner(c, false, "proxy route not found")
+	if !ok {
 		return
 	}
 
-	page, ok := parsePositiveIntQuery(c, "page", 1)
+	page, pageSize, ok := parsePaginationQuery(c, defaultProxyRoutePageSize, false)
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page must be a positive integer"})
-		return
-	}
-	pageSize, ok := parsePositiveIntQuery(c, "page_size", defaultProxyRoutePageSize)
-	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be a positive integer"})
-		return
-	}
-	if pageSize > maxPageSize {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "page_size must be <= 100"})
 		return
 	}
 
-	now := h.now()
-	records := h.listRoutes(ownerID, now)
+	records, err := h.store.Persistence().Queries.ListActiveProxyRoutes(c.Request.Context(), sqlc.ListActiveProxyRoutesParams{
+		OwnerID:         ownerID,
+		ExpiresAtUnixMs: nowFrom(h.nowFn).UnixMilli(),
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list proxy routes"})
+		return
+	}
 	total := len(records)
-	start := (page - 1) * pageSize
-	if start > total {
-		start = total
-	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
+	start, end := pageBounds(total, page, pageSize)
 	items := make([]proxyRouteResponse, 0, end-start)
 	for _, record := range records[start:end] {
 		items = append(items, h.routeResponse(record))
 	}
-	c.JSON(http.StatusOK, listProxyRoutesResponse{
+	c.JSON(http.StatusOK, pagedResponse[proxyRouteResponse]{
 		Items:    items,
 		Total:    total,
 		Page:     page,
@@ -375,9 +236,8 @@ func (h *ProxyRouteHandler) List(c *gin.Context) {
 }
 
 func (h *ProxyRouteHandler) Delete(c *gin.Context) {
-	ownerID, ok := proxyRouteOwnerID(c)
+	account, ok := requireSessionAccount(c)
 	if !ok {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "authentication required"})
 		return
 	}
 	routeKey := strings.ToLower(strings.TrimSpace(c.Param("route_key")))
@@ -385,12 +245,16 @@ func (h *ProxyRouteHandler) Delete(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "proxy route not found"})
 		return
 	}
-	deleted, err := h.deleteRoute(c.Request.Context(), ownerID, routeKey, h.now())
+	rows, err := h.store.Persistence().Queries.DeleteActiveProxyRouteByKeyAndOwner(c.Request.Context(), sqlc.DeleteActiveProxyRouteByKeyAndOwnerParams{
+		RouteKey:        routeKey,
+		OwnerID:         strings.TrimSpace(account.AccountID),
+		ExpiresAtUnixMs: nowFrom(h.nowFn).UnixMilli(),
+	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete proxy route"})
 		return
 	}
-	if !deleted {
+	if rows == 0 {
 		c.JSON(http.StatusNotFound, gin.H{"error": "proxy route not found"})
 		return
 	}
@@ -408,18 +272,26 @@ func (h *ProxyRouteHandler) Resolve(c *gin.Context) {
 		c.Status(http.StatusForbidden)
 		return
 	}
-	record, ok := h.getRoute(routeKey, h.now())
-	if !ok {
+	now := nowFrom(h.nowFn)
+	record, err := h.store.Persistence().Queries.GetActiveProxyRouteByKey(c.Request.Context(), sqlc.GetActiveProxyRouteByKeyParams{
+		RouteKey:        routeKey,
+		ExpiresAtUnixMs: now.UnixMilli(),
+	})
+	if errors.Is(err, sql.ErrNoRows) {
 		c.Status(http.StatusForbidden)
+		return
+	}
+	if err != nil {
+		c.Status(http.StatusInternalServerError)
 		return
 	}
 	authorization, err := h.resolver.AuthorizeProxyRoute(
 		c.Request.Context(),
-		record.WorkerID,
-		record.ScopedSessionID,
-		record.Port,
-		record.ExpiresAt,
-		h.now(),
+		record.NodeID,
+		"obx:"+record.OwnerID+":"+record.SessionID,
+		int(record.Port),
+		time.UnixMilli(record.ExpiresAtUnixMs),
+		nowFrom(h.nowFn),
 	)
 	if err != nil {
 		if errors.Is(err, grpcserver.ErrProxySessionNotFound) || errors.Is(err, grpcserver.ErrProxyWorkerUnavailable) {
@@ -444,11 +316,6 @@ func (h *ProxyRouteHandler) Resolve(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
-var (
-	errProxyRouteAccountLimitReached = errors.New("account proxy route limit reached")
-	errProxyRouteSessionLimitReached = errors.New("session proxy route limit reached")
-)
-
 func (h *ProxyRouteHandler) createRoute(
 	ctx context.Context,
 	ownerID string,
@@ -456,160 +323,43 @@ func (h *ProxyRouteHandler) createRoute(
 	port int,
 	target grpcserver.ProxySessionTarget,
 	now time.Time,
-) (proxyRouteRecord, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.pruneLocked(now)
-
-	accountCount := 0
-	sessionCount := 0
-	for _, record := range h.routes {
-		if record.OwnerID == ownerID {
-			accountCount++
-			if record.SessionID == sessionID {
-				sessionCount++
-			}
-		}
-	}
-	if accountCount >= h.maxPerAccount {
-		return proxyRouteRecord{}, errProxyRouteAccountLimitReached
-	}
-	if sessionCount >= h.maxPerSession {
-		return proxyRouteRecord{}, errProxyRouteSessionLimitReached
-	}
-
+) (sqlc.ProxyRoute, error) {
 	for attempt := 0; attempt < proxyRouteCreateAttempts; attempt++ {
 		routeKey, err := generateProxyRouteKey(h.randomReader, h.routeKeyLength)
 		if err != nil {
-			return proxyRouteRecord{}, err
+			return sqlc.ProxyRoute{}, err
 		}
-		if _, exists := h.routes[routeKey]; exists {
-			continue
-		}
-		record := proxyRouteRecord{
+		record := sqlc.ProxyRoute{
 			RouteKey:        routeKey,
 			OwnerID:         ownerID,
 			SessionID:       sessionID,
-			ScopedSessionID: target.ScopedSessionID,
-			Port:            port,
-			WorkerID:        target.WorkerID,
-			CreatedAt:       now,
-			ExpiresAt:       now.Add(h.routeTTL),
+			NodeID:          target.WorkerID,
+			Port:            int64(port),
+			CreatedAtUnixMs: now.UnixMilli(),
+			ExpiresAtUnixMs: now.Add(h.routeTTL).UnixMilli(),
 		}
-		inserted, err := h.store.InsertProxyRoute(ctx, proxyRouteRecordToStore(record))
+		inserted, err := h.store.InsertProxyRoute(ctx, record, h.maxPerAccount, h.maxPerSession)
 		if err != nil {
-			return proxyRouteRecord{}, err
+			return sqlc.ProxyRoute{}, err
 		}
 		if !inserted {
 			continue
 		}
-		h.routes[routeKey] = record
 		return record, nil
 	}
-	return proxyRouteRecord{}, errors.New("failed to allocate unique proxy route key")
+	return sqlc.ProxyRoute{}, errors.New("failed to allocate unique proxy route key")
 }
 
-func (h *ProxyRouteHandler) listRoutes(ownerID string, now time.Time) []proxyRouteRecord {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.pruneLocked(now)
-
-	records := make([]proxyRouteRecord, 0)
-	for _, record := range h.routes {
-		if ownerID == "" || record.OwnerID == ownerID {
-			records = append(records, record)
-		}
-	}
-	sort.Slice(records, func(i, j int) bool {
-		if records[i].CreatedAt.Equal(records[j].CreatedAt) {
-			return records[i].RouteKey < records[j].RouteKey
-		}
-		return records[i].CreatedAt.After(records[j].CreatedAt)
-	})
-	return records
-}
-
-func (h *ProxyRouteHandler) getRoute(routeKey string, now time.Time) (proxyRouteRecord, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.pruneLocked(now)
-	record, ok := h.routes[routeKey]
-	return record, ok
-}
-
-func (h *ProxyRouteHandler) deleteRoute(ctx context.Context, ownerID string, routeKey string, now time.Time) (bool, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.pruneLocked(now)
-	record, ok := h.routes[routeKey]
-	if !ok || record.OwnerID != ownerID {
-		return false, nil
-	}
-	if _, err := h.store.DeleteProxyRoute(ctx, routeKey, ownerID); err != nil {
-		return false, err
-	}
-	delete(h.routes, routeKey)
-	return true, nil
-}
-
-func (h *ProxyRouteHandler) pruneLocked(now time.Time) int {
-	removed := 0
-	for routeKey, record := range h.routes {
-		if !record.ExpiresAt.After(now) {
-			delete(h.routes, routeKey)
-			removed++
-		}
-	}
-	return removed
-}
-
-func (h *ProxyRouteHandler) routeResponse(record proxyRouteRecord) proxyRouteResponse {
+func (h *ProxyRouteHandler) routeResponse(record sqlc.ProxyRoute) proxyRouteResponse {
 	return proxyRouteResponse{
 		RouteKey:  record.RouteKey,
 		AccountID: record.OwnerID,
 		SessionID: record.SessionID,
-		Port:      record.Port,
+		Port:      int(record.Port),
 		URL:       h.publicScheme + "://" + record.RouteKey + "." + h.baseDomain,
-		CreatedAt: record.CreatedAt,
-		ExpiresAt: record.ExpiresAt,
+		CreatedAt: time.UnixMilli(record.CreatedAtUnixMs),
+		ExpiresAt: time.UnixMilli(record.ExpiresAtUnixMs),
 	}
-}
-
-func proxyRouteRecordToStore(record proxyRouteRecord) registry.ProxyRoute {
-	return registry.ProxyRoute{
-		RouteKey:        record.RouteKey,
-		OwnerID:         record.OwnerID,
-		SessionID:       record.SessionID,
-		ScopedSessionID: record.ScopedSessionID,
-		WorkerID:        record.WorkerID,
-		Port:            record.Port,
-		CreatedAtUnixMs: record.CreatedAt.UnixMilli(),
-		ExpiresAtUnixMs: record.ExpiresAt.UnixMilli(),
-	}
-}
-
-func proxyRouteRecordFromStore(route registry.ProxyRoute) proxyRouteRecord {
-	return proxyRouteRecord{
-		RouteKey:        strings.TrimSpace(route.RouteKey),
-		OwnerID:         strings.TrimSpace(route.OwnerID),
-		SessionID:       strings.TrimSpace(route.SessionID),
-		ScopedSessionID: strings.TrimSpace(route.ScopedSessionID),
-		WorkerID:        strings.TrimSpace(route.WorkerID),
-		Port:            route.Port,
-		CreatedAt:       time.UnixMilli(route.CreatedAtUnixMs),
-		ExpiresAt:       time.UnixMilli(route.ExpiresAtUnixMs),
-	}
-}
-
-func validPersistedProxyRoute(record proxyRouteRecord, now time.Time) bool {
-	return validProxyRouteKey(record.RouteKey) &&
-		record.OwnerID != "" &&
-		record.SessionID != "" && len(record.SessionID) <= 256 &&
-		record.ScopedSessionID != "" &&
-		record.WorkerID != "" &&
-		record.Port >= 1 && record.Port <= 65535 &&
-		record.ExpiresAt.After(record.CreatedAt) &&
-		record.ExpiresAt.After(now)
 }
 
 func (h *ProxyRouteHandler) routeKeyFromHost(rawHost string) (string, bool) {
@@ -629,21 +379,6 @@ func (h *ProxyRouteHandler) routeKeyFromHost(rawHost string) (string, bool) {
 		return "", false
 	}
 	return routeKey, true
-}
-
-func (h *ProxyRouteHandler) now() time.Time {
-	if h != nil && h.nowFn != nil {
-		return h.nowFn()
-	}
-	return time.Now()
-}
-
-func proxyRouteOwnerID(c *gin.Context) (string, bool) {
-	account, ok := requestSessionAccountFromGin(c)
-	if ok && strings.TrimSpace(account.AccountID) != "" {
-		return strings.TrimSpace(account.AccountID), true
-	}
-	return "", false
 }
 
 func generateProxyRouteKey(reader io.Reader, length int) (string, error) {

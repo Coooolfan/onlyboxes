@@ -2,15 +2,13 @@ package httpapi
 
 import (
 	"context"
-	"crypto/rand"
-	"database/sql"
-	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
@@ -23,10 +21,13 @@ const (
 	trustedTokenHeader = "Authorization"
 	bearerTokenScheme  = "Bearer"
 	defaultTokenQuery  = "token"
+
+	credentialKindMCPToken = "mcp_token"
+	credentialKindAPIKey   = "api_key"
+	trustedTokenLabel      = "token"
 )
 
 const (
-	maxTrustedTokenNameRunes = 64
 	maxTrustedTokenLength    = 256
 	generatedTokenPrefix     = "obx_"
 	generatedTokenByteLength = 32
@@ -35,17 +36,16 @@ const (
 )
 
 var (
-	errTrustedTokenNameRequired     = errors.New("name is required")
-	errTrustedTokenNameTooLong      = errors.New("name length must be <= 64")
-	errTrustedTokenNameConflict     = errors.New("token name already exists")
-	errTrustedTokenValueRequired    = errors.New("token is required")
-	errTrustedTokenValueTooLong     = errors.New("token length must be <= 256")
-	errTrustedTokenValueWhitespace  = errors.New("token must not contain whitespace")
-	errTrustedTokenValueConflict    = errors.New("token already exists")
-	errTrustedTokenNotFound         = errors.New("token not found")
-	errTrustedTokenGenerateFailed   = errors.New("failed to generate token")
-	errTrustedTokenIDGenerateFailed = errors.New("failed to generate token id")
-	ErrMCPPersistenceDBRequired     = errors.New("mcp auth requires non-nil persistence db")
+	errCredentialNameRequired      = errors.New("name is required")
+	errCredentialNameTooLong       = errors.New("name length must be <= 64")
+	errCredentialNameConflict      = errors.New("name already exists")
+	errCredentialValueConflict     = errors.New("already exists")
+	errCredentialNotFound          = errors.New("not found")
+	errCredentialGenerateFailed    = errors.New("failed to generate")
+	errTrustedTokenValueRequired   = errors.New("token is required")
+	errTrustedTokenValueTooLong    = errors.New("token length must be <= 256")
+	errTrustedTokenValueWhitespace = errors.New("token must not contain whitespace")
+	ErrMCPPersistenceDBRequired    = errors.New("mcp auth requires non-nil persistence db")
 )
 
 type trustedTokenItem struct {
@@ -54,11 +54,6 @@ type trustedTokenItem struct {
 	TokenMasked string    `json:"token_masked"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
-}
-
-type trustedTokenListResponse struct {
-	Items []trustedTokenItem `json:"items"`
-	Total int                `json:"total"`
 }
 
 type createTrustedTokenRequest struct {
@@ -76,25 +71,6 @@ type createTrustedTokenResponse struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 }
 
-type trustedTokenValueResponse struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Token string `json:"token"`
-}
-
-type trustedTokenRecord struct {
-	ID          string
-	AccountID   string
-	Name        string
-	NameKey     string
-	Token       string
-	TokenHash   string
-	TokenMasked string
-	Generated   bool
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
-}
-
 type MCPAuth struct {
 	db          *persistence.DB
 	queries     *sqlc.Queries
@@ -108,14 +84,13 @@ func NewMCPAuthWithPersistence(db *persistence.DB) (*MCPAuth, error) {
 	if db == nil {
 		return nil, ErrMCPPersistenceDBRequired
 	}
-	auth := &MCPAuth{
+	return &MCPAuth{
 		db:         db,
 		queries:    db.Queries,
 		hasher:     db.Hasher,
 		tokenQuery: defaultTokenQuery,
 		nowFn:      time.Now,
-	}
-	return auth, nil
+	}, nil
 }
 
 func (a *MCPAuth) SetTokenQueryParam(name string) {
@@ -145,19 +120,17 @@ func (a *MCPAuth) requireToken(allowQueryFallback bool) gin.HandlerFunc {
 			ok = token != ""
 		}
 		if !ok || a == nil || a.hasher == nil {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing token"})
-			c.Abort()
+			abortUnauthorized(c, "invalid or missing token")
 			return
 		}
 
 		// JIT tokens are a parallel bearer-auth path for execution/MCP APIs.
 		// They authenticate by signature and derive account ownership directly,
-		// without requiring a trusted_tokens lookup.
+		// without requiring an access_credentials lookup.
 		if isJITToken(token) {
 			identity, ok := a.verifyAndEnsureJITAccount(c.Request.Context(), token)
 			if !ok {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing token"})
-				c.Abort()
+				abortUnauthorized(c, "invalid or missing token")
 				return
 			}
 			setRequestOwnerID(c, identity.AccountID)
@@ -165,10 +138,9 @@ func (a *MCPAuth) requireToken(allowQueryFallback bool) gin.HandlerFunc {
 			return
 		}
 
-		record, ok := a.lookupTrustedToken(c.Request.Context(), token)
+		record, ok := lookupAccessCredentialByHash(c.Request.Context(), a.queries, a.hasher, credentialKindMCPToken, token)
 		if !ok {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing token"})
-			c.Abort()
+			abortUnauthorized(c, "invalid or missing token")
 			return
 		}
 		setRequestOwnerID(c, strings.TrimSpace(record.AccountID))
@@ -184,72 +156,36 @@ func (a *MCPAuth) tokenQueryParam() string {
 }
 
 func parseBearerToken(value string) (string, bool) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
+	parts := strings.Fields(value)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], bearerTokenScheme) {
 		return "", false
 	}
-	parts := strings.Fields(trimmed)
-	if len(parts) != 2 {
-		return "", false
-	}
-	if !strings.EqualFold(parts[0], bearerTokenScheme) {
-		return "", false
-	}
-	token := strings.TrimSpace(parts[1])
-	if token == "" {
-		return "", false
-	}
-	return token, true
+	return parts[1], true
 }
 
 func (a *MCPAuth) ListTokens(c *gin.Context) {
-	if a == nil || a.queries == nil {
-		c.JSON(http.StatusOK, trustedTokenListResponse{Items: []trustedTokenItem{}, Total: 0})
-		return
+	var queries *sqlc.Queries
+	if a != nil {
+		queries = a.queries
 	}
-	account, ok := requireSessionAccount(c)
-	if !ok {
-		return
-	}
-
-	records, err := a.queries.ListTrustedTokensByAccount(c.Request.Context(), account.AccountID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list tokens"})
-		return
-	}
-
-	items := make([]trustedTokenItem, 0, len(records))
-	for _, record := range records {
-		items = append(items, trustedTokenItem{
-			ID:          record.TokenID,
+	listAccessCredentials(c, queries, credentialKindMCPToken, trustedTokenLabel, func(record sqlc.AccessCredential) trustedTokenItem {
+		return trustedTokenItem{
+			ID:          record.CredentialID,
 			Name:        record.Name,
-			TokenMasked: record.TokenMasked,
+			TokenMasked: record.SecretMasked,
 			CreatedAt:   time.UnixMilli(record.CreatedAtUnixMs),
 			UpdatedAt:   time.UnixMilli(record.UpdatedAtUnixMs),
-		})
-	}
-
-	c.JSON(http.StatusOK, trustedTokenListResponse{
-		Items: items,
-		Total: len(items),
+		}
 	})
 }
 
-func (a *MCPAuth) isAllowed(token string) bool {
-	if a == nil || a.queries == nil || a.hasher == nil {
-		return false
-	}
-	_, ok := a.lookupTrustedToken(context.Background(), token)
-	return ok
-}
-
 func (a *MCPAuth) CreateToken(c *gin.Context) {
-	if a == nil || a.queries == nil || a.hasher == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "token store is unavailable"})
-		return
-	}
 	account, ok := requireSessionAccount(c)
 	if !ok {
+		return
+	}
+	if a == nil || a.queries == nil || a.hasher == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "token store is unavailable"})
 		return
 	}
 
@@ -259,17 +195,17 @@ func (a *MCPAuth) CreateToken(c *gin.Context) {
 		return
 	}
 
-	record, generated, err := a.createToken(c.Request.Context(), account.AccountID, req.Name, req.Token)
+	record, err := a.createToken(c.Request.Context(), account.AccountID, req.Name, req.Token)
 	if err != nil {
 		switch {
-		case errors.Is(err, errTrustedTokenNameRequired),
-			errors.Is(err, errTrustedTokenNameTooLong),
+		case errors.Is(err, errCredentialNameRequired),
+			errors.Is(err, errCredentialNameTooLong),
 			errors.Is(err, errTrustedTokenValueRequired),
 			errors.Is(err, errTrustedTokenValueTooLong),
 			errors.Is(err, errTrustedTokenValueWhitespace):
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		case errors.Is(err, errTrustedTokenNameConflict),
-			errors.Is(err, errTrustedTokenValueConflict):
+		case errors.Is(err, errCredentialNameConflict),
+			errors.Is(err, errCredentialValueConflict):
 			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		default:
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create token"})
@@ -278,42 +214,22 @@ func (a *MCPAuth) CreateToken(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusCreated, createTrustedTokenResponse{
-		ID:          record.ID,
-		Name:        record.Name,
-		Token:       record.Token,
-		TokenMasked: record.TokenMasked,
-		Generated:   generated,
-		CreatedAt:   record.CreatedAt,
-		UpdatedAt:   record.UpdatedAt,
+		ID:          record.id,
+		Name:        record.name,
+		Token:       record.secret,
+		TokenMasked: record.secretMasked,
+		Generated:   record.generated,
+		CreatedAt:   record.createdAt,
+		UpdatedAt:   record.updatedAt,
 	})
 }
 
 func (a *MCPAuth) DeleteToken(c *gin.Context) {
-	if a == nil || a.queries == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "token store is unavailable"})
-		return
+	var queries *sqlc.Queries
+	if a != nil {
+		queries = a.queries
 	}
-	account, ok := requireSessionAccount(c)
-	if !ok {
-		return
-	}
-
-	tokenID := strings.TrimSpace(c.Param("token_id"))
-	if tokenID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "token_id is required"})
-		return
-	}
-
-	err := a.deleteToken(c.Request.Context(), tokenID, account.AccountID)
-	if err != nil {
-		if errors.Is(err, errTrustedTokenNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "token not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete token"})
-		return
-	}
-	c.Status(http.StatusNoContent)
+	deleteAccessCredentialHandler(c, queries, credentialKindMCPToken, "token_id", trustedTokenLabel)
 }
 
 func (a *MCPAuth) GetTokenValue(c *gin.Context) {
@@ -327,156 +243,264 @@ func (a *MCPAuth) GetTokenValue(c *gin.Context) {
 	})
 }
 
-func (a *MCPAuth) createToken(ctx context.Context, accountID string, name string, tokenInput *string) (trustedTokenRecord, bool, error) {
-	normalizedAccountID := strings.TrimSpace(accountID)
+func listAccessCredentials[Item any](
+	c *gin.Context,
+	queries *sqlc.Queries,
+	kind string,
+	label string,
+	mapItem func(sqlc.AccessCredential) Item,
+) {
+	account, ok := requireSessionAccount(c)
+	if !ok {
+		return
+	}
+	if queries == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": label + " store is unavailable"})
+		return
+	}
+
+	records, err := queries.ListAccessCredentialsByAccountAndKind(c.Request.Context(), sqlc.ListAccessCredentialsByAccountAndKindParams{
+		AccountID: account.AccountID,
+		Kind:      kind,
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list " + label + "s"})
+		return
+	}
+
+	items := make([]Item, 0, len(records))
+	for _, record := range records {
+		items = append(items, mapItem(record))
+	}
+
+	c.JSON(http.StatusOK, struct {
+		Items []Item `json:"items"`
+		Total int    `json:"total"`
+	}{
+		Items: items,
+		Total: len(items),
+	})
+}
+
+func deleteAccessCredentialHandler(
+	c *gin.Context,
+	queries *sqlc.Queries,
+	kind string,
+	paramName string,
+	label string,
+) {
+	account, ok := requireSessionAccount(c)
+	if !ok {
+		return
+	}
+	if queries == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": label + " store is unavailable"})
+		return
+	}
+
+	credentialID := strings.TrimSpace(c.Param(paramName))
+	if credentialID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": paramName + " is required"})
+		return
+	}
+
+	err := deleteAccessCredential(c.Request.Context(), queries, kind, credentialID, account.AccountID)
+	if err != nil {
+		if errors.Is(err, errCredentialNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": label + " not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete " + label})
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+type accessCredentialSpec struct {
+	kind            string
+	label           string
+	accountID       string
+	name            string
+	secretOverride  *string
+	normalizeSecret func(string) (string, error)
+	idPrefix        string
+	idByteLength    int
+	secretPrefix    string
+	secretByteLen   int
+}
+
+type createdAccessCredential struct {
+	id           string
+	accountID    string
+	name         string
+	nameKey      string
+	secret       string
+	secretHash   string
+	secretMasked string
+	generated    bool
+	createdAt    time.Time
+	updatedAt    time.Time
+}
+
+func createAccessCredential(
+	ctx context.Context,
+	queries *sqlc.Queries,
+	hasher *persistence.Hasher,
+	nowFn func() time.Time,
+	spec accessCredentialSpec,
+) (createdAccessCredential, error) {
+	normalizedAccountID := strings.TrimSpace(spec.accountID)
 	if normalizedAccountID == "" {
-		return trustedTokenRecord{}, false, errors.New("account_id is required")
+		return createdAccessCredential{}, errors.New("account_id is required")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	normalizedName, nameKey, err := normalizeTokenName(name)
+	normalizedName, nameKey, err := normalizeNamedEntity(spec.name, errCredentialNameRequired, errCredentialNameTooLong)
 	if err != nil {
-		return trustedTokenRecord{}, false, err
+		return createdAccessCredential{}, err
 	}
 
-	generated := tokenInput == nil
-	tokenValue := ""
-	if tokenInput != nil {
-		tokenValue, err = normalizeTokenValue(*tokenInput)
-		if err != nil {
-			return trustedTokenRecord{}, false, err
+	generated := spec.secretOverride == nil
+	secretValue := ""
+	if !generated {
+		secretValue = *spec.secretOverride
+		if spec.normalizeSecret != nil {
+			secretValue, err = spec.normalizeSecret(secretValue)
+			if err != nil {
+				return createdAccessCredential{}, err
+			}
 		}
 	}
 
 	for i := 0; i < 8; i++ {
 		if generated {
-			generatedToken, genErr := generateTrustedToken()
+			generatedSecret, genErr := generatePrefixedHex(spec.secretPrefix, spec.secretByteLen)
 			if genErr != nil {
-				return trustedTokenRecord{}, false, errTrustedTokenGenerateFailed
+				return createdAccessCredential{}, fmt.Errorf("%w %s", errCredentialGenerateFailed, spec.label)
 			}
-			tokenValue = generatedToken
+			secretValue = generatedSecret
 		}
 
-		tokenID, idErr := generateTokenID()
+		credentialID, idErr := generatePrefixedHex(spec.idPrefix, spec.idByteLength)
 		if idErr != nil {
-			return trustedTokenRecord{}, false, errTrustedTokenIDGenerateFailed
+			return createdAccessCredential{}, fmt.Errorf("%w %s id", errCredentialGenerateFailed, spec.label)
 		}
-		now := time.Now()
-		if a.nowFn != nil {
-			now = a.nowFn()
+		now := nowFrom(nowFn)
+
+		secretHash := hasher.Hash(secretValue)
+		record := createdAccessCredential{
+			id:           credentialID,
+			accountID:    normalizedAccountID,
+			name:         normalizedName,
+			nameKey:      nameKey,
+			secret:       secretValue,
+			secretHash:   secretHash,
+			secretMasked: maskToken(secretValue),
+			generated:    generated,
+			createdAt:    now,
+			updatedAt:    now,
 		}
 
-		tokenHash := a.hasher.Hash(tokenValue)
-		record := trustedTokenRecord{
-			ID:          tokenID,
-			AccountID:   normalizedAccountID,
-			Name:        normalizedName,
-			NameKey:     nameKey,
-			Token:       tokenValue,
-			TokenHash:   tokenHash,
-			TokenMasked: maskToken(tokenValue),
-			Generated:   generated,
-			CreatedAt:   now,
-			UpdatedAt:   now,
-		}
-
-		err = a.queries.InsertTrustedToken(ctx, sqlc.InsertTrustedTokenParams{
-			TokenID:         record.ID,
-			AccountID:       record.AccountID,
-			Name:            record.Name,
-			NameKey:         record.NameKey,
-			TokenHash:       record.TokenHash,
-			TokenMasked:     record.TokenMasked,
-			Generated:       boolToInt64(record.Generated),
-			CreatedAtUnixMs: record.CreatedAt.UnixMilli(),
-			UpdatedAtUnixMs: record.UpdatedAt.UnixMilli(),
+		err = queries.InsertAccessCredential(ctx, sqlc.InsertAccessCredentialParams{
+			CredentialID:    record.id,
+			Kind:            spec.kind,
+			AccountID:       record.accountID,
+			Name:            record.name,
+			NameKey:         record.nameKey,
+			SecretHash:      record.secretHash,
+			SecretMasked:    record.secretMasked,
+			Generated:       boolToInt64(record.generated),
+			CreatedAtUnixMs: record.createdAt.UnixMilli(),
+			UpdatedAtUnixMs: record.updatedAt.UnixMilli(),
 		})
 		if err == nil {
-			return record, generated, nil
+			return record, nil
 		}
 
-		if isSQLiteConstraintError(err) {
-			conflict, classifyErr := a.classifyTrustedTokenInsertConflict(
-				ctx,
-				record.AccountID,
-				record.NameKey,
-				record.TokenHash,
-				record.ID,
-			)
-			if classifyErr != nil {
-				return trustedTokenRecord{}, false, classifyErr
-			}
-			switch conflict {
-			case trustedTokenInsertConflictName:
-				return trustedTokenRecord{}, false, errTrustedTokenNameConflict
-			case trustedTokenInsertConflictTokenHash:
-				if generated {
-					continue
-				}
-				return trustedTokenRecord{}, false, errTrustedTokenValueConflict
-			case trustedTokenInsertConflictTokenID:
+		if isSQLiteErrorCode(err, sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY) {
+			retry, conflictErr := resolveAccessCredentialInsertConflict(ctx, queries, spec, record, err)
+			if retry {
 				continue
-			default:
-				return trustedTokenRecord{}, false, err
 			}
+			return createdAccessCredential{}, conflictErr
 		}
-		return trustedTokenRecord{}, false, err
+		return createdAccessCredential{}, err
 	}
 
 	if generated {
-		return trustedTokenRecord{}, false, errTrustedTokenGenerateFailed
+		return createdAccessCredential{}, fmt.Errorf("%w %s", errCredentialGenerateFailed, spec.label)
 	}
-	return trustedTokenRecord{}, false, errTrustedTokenValueConflict
+	return createdAccessCredential{}, fmt.Errorf("%s %w", spec.label, errCredentialValueConflict)
 }
 
-func (a *MCPAuth) deleteToken(ctx context.Context, tokenID string, accountID string) error {
-	if a == nil || a.queries == nil {
-		return errors.New("token store is unavailable")
+func (a *MCPAuth) createToken(ctx context.Context, accountID string, name string, tokenInput *string) (createdAccessCredential, error) {
+	return createAccessCredential(ctx, a.queries, a.hasher, a.nowFn, accessCredentialSpec{
+		kind:            credentialKindMCPToken,
+		label:           trustedTokenLabel,
+		accountID:       accountID,
+		name:            name,
+		secretOverride:  tokenInput,
+		normalizeSecret: normalizeTokenValue,
+		idPrefix:        tokenIDPrefix,
+		idByteLength:    tokenIDByteLength,
+		secretPrefix:    generatedTokenPrefix,
+		secretByteLen:   generatedTokenByteLength,
+	})
+}
+
+func lookupAccessCredentialByHash(
+	ctx context.Context,
+	queries *sqlc.Queries,
+	hasher *persistence.Hasher,
+	kind string,
+	secret string,
+) (sqlc.AccessCredential, bool) {
+	if queries == nil || hasher == nil {
+		return sqlc.AccessCredential{}, false
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rows, err := a.queries.DeleteTrustedTokenByIDAndAccount(ctx, sqlc.DeleteTrustedTokenByIDAndAccountParams{
-		TokenID:   tokenID,
-		AccountID: strings.TrimSpace(accountID),
+	secretHash := hasher.Hash(strings.TrimSpace(secret))
+	record, err := queries.GetAccessCredentialByKindAndHash(ctx, sqlc.GetAccessCredentialByKindAndHashParams{
+		Kind:       kind,
+		SecretHash: secretHash,
+	})
+	if err != nil {
+		return sqlc.AccessCredential{}, false
+	}
+	if strings.TrimSpace(record.AccountID) == "" {
+		return sqlc.AccessCredential{}, false
+	}
+	return record, true
+}
+
+func deleteAccessCredential(
+	ctx context.Context,
+	queries *sqlc.Queries,
+	kind string,
+	credentialID string,
+	accountID string,
+) error {
+	if queries == nil {
+		return errors.New("credential store is unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := queries.DeleteAccessCredentialByIDKindAndAccount(ctx, sqlc.DeleteAccessCredentialByIDKindAndAccountParams{
+		CredentialID: credentialID,
+		Kind:         kind,
+		AccountID:    strings.TrimSpace(accountID),
 	})
 	if err != nil {
 		return err
 	}
 	if rows == 0 {
-		return errTrustedTokenNotFound
+		return errCredentialNotFound
 	}
 	return nil
-}
-
-func (a *MCPAuth) lookupTrustedToken(ctx context.Context, token string) (sqlc.TrustedToken, bool) {
-	if a == nil || a.queries == nil || a.hasher == nil {
-		return sqlc.TrustedToken{}, false
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	tokenHash := a.hasher.Hash(strings.TrimSpace(token))
-	record, err := a.queries.GetTrustedTokenByHash(ctx, tokenHash)
-	if err != nil {
-		return sqlc.TrustedToken{}, false
-	}
-	if strings.TrimSpace(record.AccountID) == "" {
-		return sqlc.TrustedToken{}, false
-	}
-	return record, true
-}
-
-func normalizeTokenName(value string) (string, string, error) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return "", "", errTrustedTokenNameRequired
-	}
-	if utf8.RuneCountInString(trimmed) > maxTrustedTokenNameRunes {
-		return "", "", errTrustedTokenNameTooLong
-	}
-	return trimmed, strings.ToLower(trimmed), nil
 }
 
 func normalizeTokenValue(value string) (string, error) {
@@ -487,39 +511,10 @@ func normalizeTokenValue(value string) (string, error) {
 	if len(trimmed) > maxTrustedTokenLength {
 		return "", errTrustedTokenValueTooLong
 	}
-	for _, r := range trimmed {
-		if unicode.IsSpace(r) {
-			return "", errTrustedTokenValueWhitespace
-		}
+	if strings.IndexFunc(trimmed, unicode.IsSpace) >= 0 {
+		return "", errTrustedTokenValueWhitespace
 	}
 	return trimmed, nil
-}
-
-func generateTrustedToken() (string, error) {
-	value, err := randomHexString(generatedTokenByteLength)
-	if err != nil {
-		return "", err
-	}
-	return generatedTokenPrefix + value, nil
-}
-
-func generateTokenID() (string, error) {
-	value, err := randomHexString(tokenIDByteLength)
-	if err != nil {
-		return "", err
-	}
-	return tokenIDPrefix + value, nil
-}
-
-func randomHexString(size int) (string, error) {
-	if size <= 0 {
-		return "", errors.New("size must be positive")
-	}
-	raw := make([]byte, size)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(raw), nil
 }
 
 func maskToken(token string) string {
@@ -530,13 +525,7 @@ func maskToken(token string) string {
 	if len(trimmed) <= 8 {
 		return strings.Repeat("*", len(trimmed))
 	}
-	prefix := trimmed[:4]
-	suffix := trimmed[len(trimmed)-4:]
-	middleMaskLen := len(trimmed) - 8
-	if middleMaskLen < 6 {
-		middleMaskLen = 6
-	}
-	return prefix + strings.Repeat("*", middleMaskLen) + suffix
+	return trimmed[:4] + strings.Repeat("*", max(len(trimmed)-8, 6)) + trimmed[len(trimmed)-4:]
 }
 
 func boolToInt64(value bool) int64 {
@@ -546,16 +535,7 @@ func boolToInt64(value bool) int64 {
 	return 0
 }
 
-type trustedTokenInsertConflict int
-
-const (
-	trustedTokenInsertConflictUnknown trustedTokenInsertConflict = iota
-	trustedTokenInsertConflictName
-	trustedTokenInsertConflictTokenHash
-	trustedTokenInsertConflictTokenID
-)
-
-func isSQLiteConstraintError(err error) bool {
+func isSQLiteErrorCode(err error, codes ...int) bool {
 	if err == nil {
 		return false
 	}
@@ -563,51 +543,50 @@ func isSQLiteConstraintError(err error) bool {
 	if !errors.As(err, &sqliteErr) {
 		return false
 	}
-	switch sqliteErr.Code() {
-	case sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY:
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(codes, sqliteErr.Code())
 }
 
-func (a *MCPAuth) classifyTrustedTokenInsertConflict(
+func resolveAccessCredentialInsertConflict(
 	ctx context.Context,
-	accountID string,
-	nameKey string,
-	tokenHash string,
-	tokenID string,
-) (trustedTokenInsertConflict, error) {
-	if a == nil || a.queries == nil {
-		return trustedTokenInsertConflictUnknown, nil
+	queries *sqlc.Queries,
+	spec accessCredentialSpec,
+	record createdAccessCredential,
+	insertErr error,
+) (bool, error) {
+	if queries == nil {
+		return false, insertErr
 	}
 
-	_, err := a.queries.GetTrustedTokenByAccountAndNameKey(ctx, sqlc.GetTrustedTokenByAccountAndNameKeyParams{
-		AccountID: accountID,
-		NameKey:   nameKey,
+	_, err := queries.GetAccessCredentialByAccountKindAndNameKey(ctx, sqlc.GetAccessCredentialByAccountKindAndNameKeyParams{
+		AccountID: record.accountID,
+		Kind:      spec.kind,
+		NameKey:   record.nameKey,
 	})
-	if err == nil {
-		return trustedTokenInsertConflictName, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return trustedTokenInsertConflictUnknown, err
-	}
-
-	_, err = a.queries.GetTrustedTokenByHash(ctx, tokenHash)
-	if err == nil {
-		return trustedTokenInsertConflictTokenHash, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return trustedTokenInsertConflictUnknown, err
+	if exists, checkErr := rowExists(err); checkErr != nil {
+		return false, checkErr
+	} else if exists {
+		return false, fmt.Errorf("%s %w", spec.label, errCredentialNameConflict)
 	}
 
-	_, err = a.queries.GetTrustedTokenByID(ctx, tokenID)
-	if err == nil {
-		return trustedTokenInsertConflictTokenID, nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return trustedTokenInsertConflictUnknown, err
+	_, err = queries.GetAccessCredentialByKindAndHash(ctx, sqlc.GetAccessCredentialByKindAndHashParams{
+		Kind:       spec.kind,
+		SecretHash: record.secretHash,
+	})
+	if exists, checkErr := rowExists(err); checkErr != nil {
+		return false, checkErr
+	} else if exists {
+		if record.generated {
+			return true, nil
+		}
+		return false, fmt.Errorf("%s %w", spec.label, errCredentialValueConflict)
 	}
 
-	return trustedTokenInsertConflictUnknown, nil
+	_, err = queries.GetAccessCredentialByID(ctx, record.id)
+	if exists, checkErr := rowExists(err); checkErr != nil {
+		return false, checkErr
+	} else if exists {
+		return true, nil
+	}
+
+	return false, insertErr
 }
