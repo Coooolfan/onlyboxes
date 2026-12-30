@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -13,8 +12,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
-	"modernc.org/sqlite"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -402,7 +399,7 @@ func createAccessCredential(
 			updatedAt:    now,
 		}
 
-		err = queries.InsertAccessCredential(ctx, sqlc.InsertAccessCredentialParams{
+		rows, err := queries.InsertAccessCredential(ctx, sqlc.InsertAccessCredentialParams{
 			CredentialID:    record.id,
 			Kind:            spec.kind,
 			AccountID:       record.accountID,
@@ -414,18 +411,17 @@ func createAccessCredential(
 			CreatedAtUnixMs: record.createdAt.UnixMilli(),
 			UpdatedAtUnixMs: record.updatedAt.UnixMilli(),
 		})
-		if err == nil {
+		if err != nil {
+			return createdAccessCredential{}, err
+		}
+		if rows == 1 {
 			return record, nil
 		}
 
-		if isSQLiteErrorCode(err, sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY) {
-			retry, conflictErr := resolveAccessCredentialInsertConflict(ctx, queries, spec, record, err)
-			if retry {
-				continue
-			}
+		retry, conflictErr := resolveAccessCredentialInsertConflict(ctx, queries, spec, record)
+		if !retry {
 			return createdAccessCredential{}, conflictErr
 		}
-		return createdAccessCredential{}, err
 	}
 
 	if generated {
@@ -535,28 +531,12 @@ func boolToInt64(value bool) int64 {
 	return 0
 }
 
-func isSQLiteErrorCode(err error, codes ...int) bool {
-	if err == nil {
-		return false
-	}
-	var sqliteErr *sqlite.Error
-	if !errors.As(err, &sqliteErr) {
-		return false
-	}
-	return slices.Contains(codes, sqliteErr.Code())
-}
-
 func resolveAccessCredentialInsertConflict(
 	ctx context.Context,
 	queries *sqlc.Queries,
 	spec accessCredentialSpec,
 	record createdAccessCredential,
-	insertErr error,
 ) (bool, error) {
-	if queries == nil {
-		return false, insertErr
-	}
-
 	_, err := queries.GetAccessCredentialByAccountKindAndNameKey(ctx, sqlc.GetAccessCredentialByAccountKindAndNameKeyParams{
 		AccountID: record.accountID,
 		Kind:      spec.kind,
@@ -581,12 +561,6 @@ func resolveAccessCredentialInsertConflict(
 		return false, fmt.Errorf("%s %w", spec.label, errCredentialValueConflict)
 	}
 
-	_, err = queries.GetAccessCredentialByID(ctx, record.id)
-	if exists, checkErr := rowExists(err); checkErr != nil {
-		return false, checkErr
-	} else if exists {
-		return true, nil
-	}
-
-	return false, insertErr
+	// A generated credential ID collided, or the conflicting row was deleted.
+	return true, nil
 }

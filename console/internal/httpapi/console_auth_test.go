@@ -14,6 +14,7 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/buildinfo"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
@@ -907,7 +908,7 @@ func TestDashboardSessionStoredHashedNotPlaintext(t *testing.T) {
 
 	// Raw cookie value must NOT be stored plaintext in dashboard_sessions.
 	var rawCount int
-	if err := bundle.DB.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM dashboard_sessions WHERE session_id = ?`, sessionCookie.Value).Scan(&rawCount); err != nil {
+	if err := bundle.DB.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM dashboard_sessions WHERE session_id = $1`, sessionCookie.Value).Scan(&rawCount); err != nil {
 		t.Fatalf("query raw session_id: %v", err)
 	}
 	if rawCount != 0 {
@@ -917,7 +918,7 @@ func TestDashboardSessionStoredHashedNotPlaintext(t *testing.T) {
 	// Hashed value MUST be stored and usable for authenticated requests.
 	expectedHash := bundle.DB.Hasher.Hash(sessionCookie.Value)
 	var hashedCount int
-	if err := bundle.DB.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM dashboard_sessions WHERE session_id = ?`, expectedHash).Scan(&hashedCount); err != nil {
+	if err := bundle.DB.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM dashboard_sessions WHERE session_id = $1`, expectedHash).Scan(&hashedCount); err != nil {
 		t.Fatalf("query hashed session_id: %v", err)
 	}
 	if hashedCount != 1 {
@@ -974,7 +975,6 @@ func TestPruneExpiredDashboardSessionsDeletesOnlyExpired(t *testing.T) {
 }
 
 func TestLogoutReturns500OnSessionDeleteDBError(t *testing.T) {
-	ctx := context.Background()
 	bundle := newTestAuthBundle(t, false)
 	seedTestAccount(t, bundle.DB.Queries, "acc-logout-err", "logout-user", "logout-pass", false)
 
@@ -990,13 +990,7 @@ func TestLogoutReturns500OnSessionDeleteDBError(t *testing.T) {
 	}
 	sessionCookie := loginRec.Result().Cookies()[0]
 
-	if _, err := bundle.DB.SQL.ExecContext(ctx, `
-		CREATE TRIGGER fail_delete_dashboard_session
-		BEFORE DELETE ON dashboard_sessions
-		BEGIN SELECT RAISE(FAIL, 'delete failed'); END
-	`); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, bundle.DB, "fail_delete_dashboard_session", "DELETE", "dashboard_sessions", "", "delete failed")
 
 	logoutReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
 	logoutReq.AddCookie(sessionCookie)
@@ -1033,13 +1027,7 @@ func TestChangePasswordRollsBackOnSessionRefreshDBError(t *testing.T) {
 	}
 
 	// Inject failure when inserting the replacement session inside the transaction.
-	if _, err := bundle.DB.SQL.ExecContext(ctx, `
-		CREATE TRIGGER fail_insert_dashboard_session
-		BEFORE INSERT ON dashboard_sessions
-		BEGIN SELECT RAISE(FAIL, 'insert session failed'); END
-	`); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, bundle.DB, "fail_insert_dashboard_session", "INSERT", "dashboard_sessions", "", "insert session failed")
 
 	changeReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/password", strings.NewReader(`{"current_password":"old-pass","new_password":"new-pass"}`))
 	changeReq.Header.Set("Content-Type", "application/json")

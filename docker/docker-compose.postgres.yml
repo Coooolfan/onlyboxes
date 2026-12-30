@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: onlyboxes-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "onlyboxes"
+      POSTGRES_PASSWORD: "change-me-db-password"
+      POSTGRES_DB: "onlyboxes"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U onlyboxes -d onlyboxes"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  console:
+    image: coolfan1024/onlyboxes:latest
+    container_name: onlyboxes-console
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CONSOLE_HASH_KEY: "replace-with-long-random-key"
+      CONSOLE_ENABLE_REGISTRATION: "true"
+      CONSOLE_DASHBOARD_USERNAME: "admin"     # only for first run
+      CONSOLE_DASHBOARD_PASSWORD: "change-me" # only for first run
+      # Single Console instance per database.
+      CONSOLE_DB_DRIVER: "postgres"
+      CONSOLE_DB_DSN: "postgres://onlyboxes:change-me-db-password@postgres:5432/onlyboxes?sslmode=disable"
+    ports:
+      - "8089:8089"
+      - "50051:50051"
+
+volumes:
+  postgres_data:

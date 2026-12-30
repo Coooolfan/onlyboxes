@@ -15,7 +15,6 @@ import (
 
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -236,7 +235,7 @@ func ensureJITAccount(ctx context.Context, db *persistence.DB, nowFn func() time
 		UpdatedAtUnixMs: nowMS,
 	}
 
-	insertErr := db.Queries.InsertAccount(ctx, sqlc.InsertAccountParams{
+	rows, insertErr := db.Queries.InsertAccount(ctx, sqlc.InsertAccountParams{
 		AccountID:       created.AccountID,
 		Username:        created.Username,
 		UsernameKey:     created.UsernameKey,
@@ -246,11 +245,11 @@ func ensureJITAccount(ctx context.Context, db *persistence.DB, nowFn func() time
 		CreatedAtUnixMs: created.CreatedAtUnixMs,
 		UpdatedAtUnixMs: created.UpdatedAtUnixMs,
 	})
-	if insertErr == nil {
-		return created, true
-	}
-	if !isSQLiteErrorCode(insertErr, sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY) {
+	if insertErr != nil {
 		return sqlc.Account{}, false
+	}
+	if rows == 1 {
+		return created, true
 	}
 	existing, getErr := db.Queries.GetAccountByID(ctx, accountID)
 	if getErr != nil {

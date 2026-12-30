@@ -13,6 +13,7 @@ import (
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -426,16 +427,7 @@ func TestConnectAndHeartbeatSuccess(t *testing.T) {
 func TestConnectReturnsInternalWhenStoreUpsertFails(t *testing.T) {
 	store := registrytest.NewStore(t)
 	svc := newTestRegistryServiceWithCredentials(t, store, map[string]string{"node-1": "secret-1"}, 5, 15)
-	if _, err := store.Persistence().SQL.ExecContext(
-		context.Background(),
-		`CREATE TRIGGER fail_connect_upsert
-BEFORE UPDATE ON worker_nodes
-BEGIN
-  SELECT RAISE(FAIL, 'forced connect upsert failure');
-END`,
-	); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, store.Persistence(), "fail_connect_upsert", "UPDATE", "worker_nodes", "", "forced connect upsert failure")
 	client := newBufClient(t, svc)
 
 	stream, err := client.Connect(context.Background())

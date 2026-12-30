@@ -9,6 +9,7 @@ import (
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 )
 
@@ -27,13 +28,7 @@ func TestCommitConfirmedRouteFailsOnStoreError(t *testing.T) {
 		t.Fatalf("expected non-zero reservation ID without error, got id=%d err=%v", reservationID, err)
 	}
 
-	if _, err := store.Persistence().SQL.ExecContext(context.Background(), `
-		CREATE TRIGGER fail_upsert_terminal_route
-		BEFORE INSERT ON terminal_session_routes
-		BEGIN SELECT RAISE(FAIL, 'disk full'); END
-	`); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, store.Persistence(), "fail_upsert_terminal_route", "INSERT", "terminal_session_routes", "", "disk full")
 
 	confirmed, err := svc.commitConfirmedTerminalSessionRoute(
 		"obx:owner-a:session-fault",
@@ -79,13 +74,7 @@ func TestRecoveryReportFailsOnStoreError(t *testing.T) {
 	}, base)
 	session.setRecoveryCandidates(candidates)
 
-	if _, err := store.Persistence().SQL.ExecContext(context.Background(), `
-		CREATE TRIGGER fail_delete_terminal_route
-		BEFORE DELETE ON terminal_session_routes
-		BEGIN SELECT RAISE(FAIL, 'disk full'); END
-	`); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, store.Persistence(), "fail_delete_terminal_route", "DELETE", "terminal_session_routes", "", "disk full")
 
 	err := svc.applyTerminalSessionRecoveryReport(session, &registryv1.TerminalSessionRecoveryReport{
 		Results: []*registryv1.TerminalSessionRecoveryResult{
@@ -810,7 +799,7 @@ func TestPinnedInMemoryReservationGraduatesViaSubsequentClaim(t *testing.T) {
 	if err != nil || !ok || claimedNode != "node-a" || claimedResID != 0 {
 		t.Fatalf("claim pinned reservation: node=%q res=%d ok=%v err=%v", claimedNode, claimedResID, ok, err)
 	}
-	// Second request finishes with authoritative lease and persists it to SQLite.
+	// Second request finishes with authoritative lease and persists it to the database.
 	leaseExpires := base.Add(30 * time.Minute).UnixMilli()
 	confirmed, err := svc.commitConfirmedTerminalSessionRoute(scopedID, claimedNode, claimedResID, leaseExpires, base.Add(2*time.Second))
 	if err != nil || !confirmed {
@@ -818,7 +807,7 @@ func TestPinnedInMemoryReservationGraduatesViaSubsequentClaim(t *testing.T) {
 	}
 	view, exists := svc.GetTerminalSession("owner-a", "session-pinned-grad", base.Add(2*time.Second))
 	if !exists || view.WorkerID != "node-a" || view.LeaseExpiresUnixMs != leaseExpires {
-		t.Fatalf("expected graduated session in SQLite, got %#v exists=%v", view, exists)
+		t.Fatalf("expected graduated session in the database, got %#v exists=%v", view, exists)
 	}
 }
 
@@ -849,7 +838,7 @@ func TestTerminalSessionRouteDBReadErrorDoesNotMisroute(t *testing.T) {
 		UpdatedAtUnixMs:    base.UnixMilli(),
 	})
 
-	// Inject a SQLite read failure on terminal_session_routes.
+	// Inject a database read failure on terminal_session_routes.
 	if _, err := store.Persistence().SQL.ExecContext(context.Background(), `
 		ALTER TABLE terminal_session_routes RENAME TO terminal_session_routes_broken
 	`); err != nil {
@@ -857,10 +846,10 @@ func TestTerminalSessionRouteDBReadErrorDoesNotMisroute(t *testing.T) {
 	}
 
 	if _, _, _, err := svc.claimTerminalSessionRoute(scopedID, base.Add(time.Second)); err == nil {
-		t.Fatal("claimTerminalSessionRoute must return error on SQLite read failure")
+		t.Fatal("claimTerminalSessionRoute must return error on database read failure")
 	}
 	if _, _, err := svc.reserveTerminalSessionRoute(scopedID, "node-b", base.Add(time.Second)); err == nil {
-		t.Fatal("reserveTerminalSessionRoute must return error on SQLite read failure")
+		t.Fatal("reserveTerminalSessionRoute must return error on database read failure")
 	}
 	picked, _, err := svc.pickSessionForDispatch(taskCapabilityTerminalExec, "owner-a", scopedID, sessionPickOptions{})
 	if err == nil {
@@ -891,12 +880,12 @@ func (s *RegistryService) bindTerminalSessionRoute(sessionID string, nodeID stri
 	nowUnixMs := routeNowUnixMs(now)
 	ctx := context.Background()
 	_, _ = db.SQL.ExecContext(ctx, `
-		INSERT OR IGNORE INTO accounts (account_id, username, username_key, password_hash, hash_algo, is_admin, created_at_unix_ms, updated_at_unix_ms)
-		VALUES (?, ?, ?, 'hash', 'test', 0, ?, ?)
+		INSERT INTO accounts (account_id, username, username_key, password_hash, hash_algo, is_admin, created_at_unix_ms, updated_at_unix_ms)
+		VALUES ($1, $2, $3, 'hash', 'test', 0, $4, $5) ON CONFLICT DO NOTHING
 	`, ownerID, ownerID, strings.ToLower(ownerID), nowUnixMs, nowUnixMs)
 	_, _ = db.SQL.ExecContext(ctx, `
-		INSERT OR IGNORE INTO worker_nodes (node_id, provisioned, owner_id, worker_type, node_name, executor_kind, version, registered_at_unix_ms, last_seen_at_unix_ms)
-		VALUES (?, 1, NULL, '', ?, '', '', ?, ?)
+		INSERT INTO worker_nodes (node_id, provisioned, owner_id, worker_type, node_name, executor_kind, version, registered_at_unix_ms, last_seen_at_unix_ms)
+		VALUES ($1, 1, NULL, '', $2, '', '', $3, $4) ON CONFLICT DO NOTHING
 	`, normalizedNodeID, normalizedNodeID, nowUnixMs, nowUnixMs)
 
 	ttl := s.terminalRouteTTL
@@ -906,7 +895,7 @@ func (s *RegistryService) bindTerminalSessionRoute(sessionID string, nodeID stri
 	s.terminalRoutesMu.Lock()
 	delete(s.terminalRouteReservations, normalizedSessionID)
 	s.terminalRoutesMu.Unlock()
-	_, _ = db.SQL.ExecContext(ctx, `DELETE FROM terminal_session_routes WHERE owner_id = ? AND session_id = ?`, ownerID, externalSessionID)
+	_, _ = db.SQL.ExecContext(ctx, `DELETE FROM terminal_session_routes WHERE owner_id = $1 AND session_id = $2`, ownerID, externalSessionID)
 	_, _ = db.Queries.UpsertTerminalSessionRoute(ctx, sqlc.UpsertTerminalSessionRouteParams{
 		OwnerID:            ownerID,
 		SessionID:          externalSessionID,
@@ -945,7 +934,7 @@ func (s *RegistryService) updateTerminalSessionRouteLease(sessionID string, expe
 	if err != nil || existing.NodeID != normalizedNodeID {
 		return false
 	}
-	_, _ = db.SQL.ExecContext(ctx, `DELETE FROM terminal_session_routes WHERE owner_id = ? AND session_id = ?`, ownerID, externalSessionID)
+	_, _ = db.SQL.ExecContext(ctx, `DELETE FROM terminal_session_routes WHERE owner_id = $1 AND session_id = $2`, ownerID, externalSessionID)
 	rows, err := db.Queries.UpsertTerminalSessionRoute(ctx, sqlc.UpsertTerminalSessionRouteParams{
 		OwnerID:            ownerID,
 		SessionID:          externalSessionID,

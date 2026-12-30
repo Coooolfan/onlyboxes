@@ -68,6 +68,7 @@ type ProvisionedWorker struct {
 type Store struct {
 	db            *persistence.DB
 	queries       *sqlc.Queries
+	proxyInsertMu sync.Mutex
 	onlineMu      sync.RWMutex
 	onlineNodesFn func(time.Time) map[string]struct{}
 }

@@ -25,7 +25,7 @@ const (
 
 // terminalRouteReservation tracks only an in-flight provisional first dispatch
 // (or a conservatively pinned canceled/timed-out first dispatch awaiting an
-// authoritative worker lease) before a confirmed route is persisted to SQLite.
+// authoritative worker lease) before a confirmed route is persisted to the database.
 type terminalRouteReservation struct {
 	NodeID                 string
 	ReservationID          uint64
@@ -190,7 +190,7 @@ func (s *RegistryService) reserveTerminalSessionRoute(sessionID string, preferre
 	return normalizedNodeID, reservationID, nil
 }
 
-// claimTerminalSessionRoute refreshes a confirmed route in SQLite or joins an
+// claimTerminalSessionRoute refreshes a confirmed route in the database or joins an
 // active provisional reservation when the first dispatch has not completed yet.
 func (s *RegistryService) claimTerminalSessionRoute(sessionID string, now time.Time) (string, uint64, bool, error) {
 	if s == nil {
@@ -208,8 +208,8 @@ func (s *RegistryService) claimTerminalSessionRoute(sessionID string, now time.T
 
 // confirmTerminalSessionRoute pins an in-flight provisional reservation in
 // memory until an authoritative worker lease arrives (e.g. after client
-// cancel/timeout) without exposing it in SQLite management/proxy views, or
-// refreshes last_used on an already-confirmed SQLite route.
+// cancel/timeout) without exposing it in management/proxy views, or
+// refreshes last_used on an already-confirmed route.
 func (s *RegistryService) confirmTerminalSessionRoute(
 	sessionID string,
 	expectedNodeID string,

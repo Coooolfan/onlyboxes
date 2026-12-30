@@ -11,7 +11,7 @@ import (
 
 const deleteDashboardSessionByID = `-- name: DeleteDashboardSessionByID :exec
 DELETE FROM dashboard_sessions
-WHERE session_id = ?
+WHERE session_id = $1
 `
 
 func (q *Queries) DeleteDashboardSessionByID(ctx context.Context, sessionID string) error {
@@ -21,7 +21,7 @@ func (q *Queries) DeleteDashboardSessionByID(ctx context.Context, sessionID stri
 
 const deleteDashboardSessionsByAccountID = `-- name: DeleteDashboardSessionsByAccountID :exec
 DELETE FROM dashboard_sessions
-WHERE account_id = ?
+WHERE account_id = $1
 `
 
 func (q *Queries) DeleteDashboardSessionsByAccountID(ctx context.Context, accountID string) error {
@@ -31,7 +31,7 @@ func (q *Queries) DeleteDashboardSessionsByAccountID(ctx context.Context, accoun
 
 const deleteExpiredDashboardSessions = `-- name: DeleteExpiredDashboardSessions :execrows
 DELETE FROM dashboard_sessions
-WHERE expires_at_unix_ms <= ?
+WHERE expires_at_unix_ms <= $1
 `
 
 func (q *Queries) DeleteExpiredDashboardSessions(ctx context.Context, expiresAtUnixMs int64) (int64, error) {
@@ -51,7 +51,7 @@ SELECT
     a.is_admin
 FROM dashboard_sessions ds
 JOIN accounts a ON a.account_id = ds.account_id
-WHERE ds.session_id = ?
+WHERE ds.session_id = $1
 LIMIT 1
 `
 
@@ -82,7 +82,7 @@ INSERT INTO dashboard_sessions (
     account_id,
     expires_at_unix_ms,
     created_at_unix_ms
-) VALUES (?, ?, ?, ?)
+) VALUES ($1, $2, $3, $4)
 `
 
 type InsertDashboardSessionParams struct {

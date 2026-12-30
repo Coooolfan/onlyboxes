@@ -8,6 +8,7 @@ import (
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 	"github.com/onlyboxes/onlyboxes/console/internal/testutil/registrytest"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -132,13 +133,7 @@ func TestCreateProvisionedWorkerForOwnerAtomicRollbackOnCredentialError(t *testi
 	registrytest.SeedAccount(t, store, "owner-atomic")
 	svc := NewRegistryService(store, 5, 15)
 
-	if _, err := store.Persistence().SQL.ExecContext(context.Background(), `
-		CREATE TRIGGER fail_insert_worker_credential
-		BEFORE INSERT ON worker_credentials
-		BEGIN SELECT RAISE(FAIL, 'credential insert failed'); END
-	`); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, store.Persistence(), "fail_insert_worker_credential", "INSERT", "worker_credentials", "", "credential insert failed")
 
 	workerID, secret, err := svc.CreateProvisionedWorkerForOwner("owner-atomic", registry.WorkerTypeNormal, now, 15*time.Second)
 	if err == nil {
@@ -175,13 +170,7 @@ func TestDeleteProvisionedWorkerPropagatesDBErrorAndRollsBack(t *testing.T) {
 		UpdatedAtUnixMs:    now.UnixMilli(),
 	})
 
-	if _, err := store.Persistence().SQL.ExecContext(ctx, `
-		CREATE TRIGGER fail_delete_worker_node
-		BEFORE DELETE ON worker_nodes
-		BEGIN SELECT RAISE(FAIL, 'node delete failed'); END
-	`); err != nil {
-		t.Fatalf("create trigger: %v", err)
-	}
+	dbtest.InstallFailTrigger(t, store.Persistence(), "fail_delete_worker_node", "DELETE", "worker_nodes", "", "node delete failed")
 
 	deleted, err := svc.DeleteProvisionedWorker(workerID)
 	if err == nil {

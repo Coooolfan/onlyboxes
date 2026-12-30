@@ -32,13 +32,6 @@ type Account struct {
 	UpdatedAtUnixMs int64  `json:"updated_at_unix_ms"`
 }
 
-type DashboardSession struct {
-	SessionID       string `json:"session_id"`
-	AccountID       string `json:"account_id"`
-	ExpiresAtUnixMs int64  `json:"expires_at_unix_ms"`
-	CreatedAtUnixMs int64  `json:"created_at_unix_ms"`
-}
-
 type PersistentVolume struct {
 	OwnerID              string `json:"owner_id"`
 	VolumeID             string `json:"volume_id"`

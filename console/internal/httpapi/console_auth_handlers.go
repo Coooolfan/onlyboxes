@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func (a *ConsoleAuth) Login(c *gin.Context) {
@@ -262,7 +262,7 @@ func (a *ConsoleAuth) DeleteAccount(c *gin.Context) {
 
 	deletedRows, err := a.queries.DeleteNonAdminAccountByID(c.Request.Context(), targetAccountID)
 	if err != nil {
-		if isSQLiteErrorCode(err, sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY, sqlite3.SQLITE_CONSTRAINT_TRIGGER) {
+		if persistence.IsForeignKeyViolation(err) {
 			c.JSON(http.StatusConflict, gin.H{"error": "account still owns persistent volumes"})
 			return
 		}

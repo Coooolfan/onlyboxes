@@ -10,6 +10,7 @@ import (
 	"time"
 
 	registryv1 "github.com/onlyboxes/onlyboxes/api/gen/go/registry/v1"
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
 	"github.com/onlyboxes/onlyboxes/pkg/configsource"
 )
@@ -22,6 +23,7 @@ const (
 	defaultGRPCAddr                   = ":50051"
 	defaultOfflineTTLSec              = 15
 	defaultHeartbeatIntervalSec       = 5
+	defaultDBDriver                   = "sqlite"
 	defaultDBPath                     = "./db/onlyboxes-console.db"
 	defaultDBBusyTimeoutMS            = 5000
 	defaultTaskRetentionDays          = 30
@@ -56,8 +58,14 @@ type Config struct {
 	InitialAdminAPIKey         string
 	JITSigningKey              string
 	DashboardJITSigningKey     string
+	DBDriver                   string
 	DBPath                     string
+	DBDSN                      string
 	DBBusyTimeoutMS            int
+	DBMaxOpenConns             int
+	DBMaxIdleConns             int
+	DBConnMaxLifetimeSec       int
+	DBConnMaxIdleTimeSec       int
 	HashKey                    string
 	TaskRetentionDays          int
 	ExportFileEndpoint         string
@@ -125,6 +133,12 @@ func Load() Config {
 		InitialAdminAPIKey:         src.Get("CONSOLE_INITIAL_ADMIN_API_KEY"),
 		JITSigningKey:              src.Get("CONSOLE_JIT_SIGNING_KEY"),
 		DashboardJITSigningKey:     src.Get("CONSOLE_DASHBOARD_JIT_SIGNING_KEY"),
+		DBDriver:                   strings.ToLower(src.TrimmedStringValue("CONSOLE_DB_DRIVER", defaultDBDriver)),
+		DBDSN:                      strings.TrimSpace(src.Get("CONSOLE_DB_DSN")),
+		DBMaxOpenConns:             src.PositiveInt("CONSOLE_DB_MAX_OPEN_CONNS", persistence.DefaultPGMaxOpenConns),
+		DBMaxIdleConns:             src.PositiveInt("CONSOLE_DB_MAX_IDLE_CONNS", persistence.DefaultPGMaxIdleConns),
+		DBConnMaxLifetimeSec:       src.PositiveInt("CONSOLE_DB_CONN_MAX_LIFETIME_SEC", persistence.DefaultPGConnMaxLifetimeS),
+		DBConnMaxIdleTimeSec:       src.PositiveInt("CONSOLE_DB_CONN_MAX_IDLE_TIME_SEC", persistence.DefaultPGConnMaxIdleTimeS),
 		DBPath:                     src.StringValue("CONSOLE_DB_PATH", defaultDBPath),
 		DBBusyTimeoutMS:            src.PositiveInt("CONSOLE_DB_BUSY_TIMEOUT_MS", defaultDBBusyTimeoutMS),
 		HashKey:                    src.Get("CONSOLE_HASH_KEY"),

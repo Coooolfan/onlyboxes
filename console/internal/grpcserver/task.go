@@ -210,7 +210,7 @@ func (s *RegistryService) SubmitTask(ctx context.Context, req SubmitTaskRequest)
 	}
 	now := s.nowFn()
 
-	insertErr := s.taskQueries().InsertTask(context.Background(), sqlc.InsertTaskParams{
+	rows, insertErr := s.taskQueries().InsertTask(context.Background(), sqlc.InsertTaskParams{
 		TaskID:            taskID,
 		OwnerID:           ownerID,
 		RequestID:         requestID,
@@ -227,8 +227,8 @@ func (s *RegistryService) SubmitTask(ctx context.Context, req SubmitTaskRequest)
 		CompletedAtUnixMs: 0,
 		ExpiresAtUnixMs:   0,
 	})
-	if insertErr != nil {
-		if requestID != "" && isTaskOwnerRequestConflict(insertErr) {
+	if insertErr != nil || rows == 0 {
+		if insertErr == nil && requestID != "" {
 			existing, _, found := s.getTaskByOwnerAndRequest(ownerID, requestID)
 			if found {
 				return s.resolveSubmitTaskResult(ctx, existing.TaskID, s.getTaskRuntime(existing.TaskID), mode, wait)
@@ -707,12 +707,4 @@ func isTaskTerminal(statusValue TaskStatus) bool {
 	default:
 		return false
 	}
-}
-
-func isTaskOwnerRequestConflict(err error) bool {
-	if err == nil {
-		return false
-	}
-	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "idx_tasks_owner_request") || strings.Contains(lower, "unique constraint failed: tasks.owner_id")
 }

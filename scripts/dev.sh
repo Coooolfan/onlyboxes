@@ -781,13 +781,9 @@ cmd_creds() {
     fi
 
     cat >&2 <<EOF
-未找到控制台管理员凭据。
-
-凭据只在 console 首次初始化数据库时打印一次，本次启动读取的是已存在的账号。
-如需重置：
-  scripts/dev.sh stop console
-  rm console/db/onlyboxes-console.db
-  scripts/dev.sh start console && scripts/dev.sh creds
+未找到控制台管理员凭据。console 仅在首次初始化数据库时打印凭据。
+请检查 scripts/dev.env 中的数据库配置。需要重新初始化时，请先停止 console，
+再通过 CONSOLE_DB_PATH 指向新的 SQLite 文件，或通过 CONSOLE_DB_DSN 指向空的 PostgreSQL 数据库。
 EOF
     exit 1
 }

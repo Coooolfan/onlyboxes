@@ -117,7 +117,7 @@ func (s *RegistryService) DeleteProvisionedWorker(nodeID string) (bool, error) {
 // EvictAccountRuntime cancels inflight tasks and provisional terminal route
 // reservations owned by a deleted account, and disconnects any active worker
 // sessions whose backing row was removed by foreign-key cascade. Confirmed
-// routes in SQLite are removed atomically by ON DELETE CASCADE.
+// routes in the database are removed atomically by ON DELETE CASCADE.
 func (s *RegistryService) EvictAccountRuntime(accountID string) {
 	if s == nil {
 		return

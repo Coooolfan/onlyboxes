@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 )
 
@@ -27,6 +28,11 @@ func (s *Store) InsertProxyRoute(ctx context.Context, route sqlc.ProxyRoute, max
 		route.Port < 1 || route.Port > 65535 || route.ExpiresAtUnixMs <= route.CreatedAtUnixMs {
 		return false, errors.New("invalid proxy route")
 	}
+
+	// Concurrent transactions can both see the last free slot. Serialize
+	// quota checks through commit in this Console instance.
+	s.proxyInsertMu.Lock()
+	defer s.proxyInsertMu.Unlock()
 
 	inserted := false
 	err := s.db.WithTx(ctx, func(q *sqlc.Queries) error {
@@ -78,6 +84,9 @@ func (s *Store) InsertProxyRoute(ctx context.Context, route sqlc.ProxyRoute, max
 			CreatedAtUnixMs: route.CreatedAtUnixMs,
 			ExpiresAtUnixMs: route.ExpiresAtUnixMs,
 		})
+		if persistence.IsForeignKeyViolation(err) {
+			return ErrProxyRouteTerminalSessionNotFound
+		}
 		if err != nil {
 			return err
 		}

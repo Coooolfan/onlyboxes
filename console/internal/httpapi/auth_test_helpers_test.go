@@ -7,12 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +19,7 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 )
 
 const (
@@ -87,28 +86,9 @@ func newWorkerHandlerWithDispatcher(store *registry.Store, offlineTTL time.Durat
 	return h
 }
 
-var testAuthDBSeq atomic.Uint64
-
 func openTestAuthDB(t testing.TB) *persistence.DB {
 	t.Helper()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	path := fmt.Sprintf("file:onlyboxes-auth-test-%d-%d?mode=memory&cache=shared", time.Now().UnixNano(), testAuthDBSeq.Add(1))
-	db, err := persistence.Open(ctx, persistence.Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open test auth db: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = db.Close()
-	})
-	return db
+	return dbtest.Open(t)
 }
 
 func newTestConsoleAuth(t *testing.T) *ConsoleAuth {
@@ -225,7 +205,7 @@ func seedTestAccount(t testing.TB, queries *sqlc.Queries, accountID string, user
 		testPasswordHashCache.Store(password, passwordHash)
 	}
 	nowMS := time.Now().UnixMilli()
-	if err := queries.InsertAccount(context.Background(), sqlc.InsertAccountParams{
+	if _, err := queries.InsertAccount(context.Background(), sqlc.InsertAccountParams{
 		AccountID:       strings.TrimSpace(accountID),
 		Username:        strings.TrimSpace(username),
 		UsernameKey:     strings.ToLower(strings.TrimSpace(username)),

@@ -14,7 +14,6 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"golang.org/x/crypto/bcrypt"
-	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func ResolveDashboardCredentials(username string, password string) (DashboardCredentials, error) {
@@ -215,7 +214,7 @@ func createAccountWithRetry(
 		if err != nil {
 			return createdAccount{}, fmt.Errorf("generate account id: %w", err)
 		}
-		err = queries.InsertAccount(ctx, sqlc.InsertAccountParams{
+		rows, err := queries.InsertAccount(ctx, sqlc.InsertAccountParams{
 			AccountID:       accountID,
 			Username:        normalizedUsername,
 			UsernameKey:     usernameKey,
@@ -225,7 +224,10 @@ func createAccountWithRetry(
 			CreatedAtUnixMs: nowMS,
 			UpdatedAtUnixMs: nowMS,
 		})
-		if err == nil {
+		if err != nil {
+			return createdAccount{}, err
+		}
+		if rows == 1 {
 			createdAt := time.UnixMilli(nowMS)
 			return createdAccount{
 				AccountID: accountID,
@@ -236,14 +238,10 @@ func createAccountWithRetry(
 			}, nil
 		}
 
-		if isSQLiteErrorCode(err, sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_CONSTRAINT_UNIQUE, sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY) {
-			retry, conflictErr := resolveAccountInsertConflict(ctx, queries, accountID, usernameKey, err)
-			if retry {
-				continue
-			}
+		retry, conflictErr := resolveAccountInsertConflict(ctx, queries, accountID, usernameKey)
+		if !retry {
 			return createdAccount{}, conflictErr
 		}
-		return createdAccount{}, err
 	}
 
 	return createdAccount{}, errors.New("failed to create account")
@@ -254,13 +252,9 @@ func resolveAccountInsertConflict(
 	queries *sqlc.Queries,
 	accountID string,
 	usernameKey string,
-	insertErr error,
 ) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	if queries == nil {
-		return false, insertErr
 	}
 
 	_, err := queries.GetAccountByID(ctx, strings.TrimSpace(accountID))
@@ -277,7 +271,7 @@ func resolveAccountInsertConflict(
 		return false, errAccountRegistrationConflict
 	}
 
-	return false, insertErr
+	return true, nil
 }
 
 func generateAccountID() (string, error) {

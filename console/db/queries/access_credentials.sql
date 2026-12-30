@@ -11,7 +11,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM access_credentials
-WHERE account_id = ? AND kind = ?
+WHERE account_id = $1 AND kind = $2
 ORDER BY created_at_unix_ms ASC, credential_id ASC;
 
 -- name: GetAccessCredentialByID :one
@@ -27,7 +27,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM access_credentials
-WHERE credential_id = ?
+WHERE credential_id = $1
 LIMIT 1;
 
 -- name: GetAccessCredentialByAccountKindAndNameKey :one
@@ -43,7 +43,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM access_credentials
-WHERE account_id = ? AND kind = ? AND name_key = ?
+WHERE account_id = $1 AND kind = $2 AND name_key = $3
 LIMIT 1;
 
 -- name: GetAccessCredentialByKindAndHash :one
@@ -59,10 +59,10 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM access_credentials
-WHERE kind = ? AND secret_hash = ?
+WHERE kind = $1 AND secret_hash = $2
 LIMIT 1;
 
--- name: InsertAccessCredential :exec
+-- name: InsertAccessCredential :execrows
 INSERT INTO access_credentials (
     credential_id,
     kind,
@@ -74,8 +74,9 @@ INSERT INTO access_credentials (
     generated,
     created_at_unix_ms,
     updated_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT DO NOTHING;
 
 -- name: DeleteAccessCredentialByIDKindAndAccount :execrows
 DELETE FROM access_credentials
-WHERE credential_id = ? AND kind = ? AND account_id = ?;
+WHERE credential_id = $1 AND kind = $2 AND account_id = $3;

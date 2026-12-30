@@ -2,7 +2,6 @@ package registrytest
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -11,27 +10,13 @@ import (
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence"
 	"github.com/onlyboxes/onlyboxes/console/internal/persistence/sqlc"
 	"github.com/onlyboxes/onlyboxes/console/internal/registry"
+	"github.com/onlyboxes/onlyboxes/console/internal/testutil/dbtest"
 )
 
 func NewStore(t testing.TB) *registry.Store {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	path := fmt.Sprintf("file:onlyboxes-registry-test-%d?mode=memory&cache=shared", time.Now().UnixNano())
-	db, err := persistence.Open(ctx, persistence.Options{
-		Path:             path,
-		BusyTimeoutMS:    5000,
-		HashKey:          "test-hash-key",
-		TaskRetentionDay: 30,
-	})
-	if err != nil {
-		t.Fatalf("open test registry db: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = db.Close()
-	})
+	db := dbtest.Open(t)
 	store, err := registry.NewStoreWithPersistence(db)
 	if err != nil {
 		t.Fatalf("new registry store: %v", err)
@@ -50,10 +35,10 @@ func SeedAccount(t testing.TB, store *registry.Store, accountID string) {
 	}
 	nowMS := time.Now().UnixMilli()
 	if _, err := store.Persistence().SQL.ExecContext(context.Background(), `
-		INSERT OR IGNORE INTO accounts (
+		INSERT INTO accounts (
 			account_id, username, username_key, password_hash, hash_algo,
 			is_admin, created_at_unix_ms, updated_at_unix_ms
-		) VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+		) VALUES ($1, $2, $3, $4, $5, 0, $6, $7) ON CONFLICT DO NOTHING
 	`, accountID, accountID, strings.ToLower(accountID), "test-hash", "test", nowMS, nowMS); err != nil {
 		t.Fatalf("seed account %q: %v", accountID, err)
 	}
@@ -70,10 +55,10 @@ func SeedWorker(t testing.TB, store *registry.Store, nodeID string) {
 	}
 	nowMS := time.Now().UnixMilli()
 	if _, err := store.Persistence().SQL.ExecContext(context.Background(), `
-		INSERT OR IGNORE INTO worker_nodes (
+		INSERT INTO worker_nodes (
 			node_id, provisioned, owner_id, worker_type,
 			node_name, executor_kind, version, registered_at_unix_ms, last_seen_at_unix_ms
-		) VALUES (?, 1, NULL, '', ?, '', '', ?, ?)
+		) VALUES ($1, 1, NULL, '', $2, '', '', $3, $4) ON CONFLICT DO NOTHING
 	`, nodeID, nodeID, nowMS, nowMS); err != nil {
 		t.Fatalf("seed worker %q: %v", nodeID, err)
 	}
@@ -107,10 +92,10 @@ func UpsertWorker(t testing.TB, store *registry.Store, hello *registryv1.Connect
 	nowMS := now.UnixMilli()
 	ctx := context.Background()
 	if _, err := store.Persistence().SQL.ExecContext(ctx, `
-		INSERT OR IGNORE INTO worker_nodes (
+		INSERT INTO worker_nodes (
 			node_id, provisioned, owner_id, worker_type,
 			node_name, executor_kind, version, registered_at_unix_ms, last_seen_at_unix_ms
-		) VALUES (?, 0, NULL, '', ?, '', '', ?, ?)
+		) VALUES ($1, 0, NULL, '', $2, '', '', $3, $4) ON CONFLICT DO NOTHING
 	`, nodeID, nodeID, nowMS, nowMS); err != nil {
 		return err
 	}

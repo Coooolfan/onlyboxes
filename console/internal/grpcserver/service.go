@@ -75,7 +75,7 @@ type RegistryService struct {
 	sessions   map[string]*activeSession
 	roundRobin uint64
 
-	// Confirmed terminal session routes live exclusively in SQLite.
+	// Confirmed terminal session routes live exclusively in the database.
 	// terminalRouteReservations tracks only in-flight provisional
 	// first-dispatch reservations before confirmation.
 	terminalRoutesMu             sync.RWMutex

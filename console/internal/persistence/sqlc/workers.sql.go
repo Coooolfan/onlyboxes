@@ -13,7 +13,7 @@ import (
 const deleteOfflineRuntimeWorkers = `-- name: DeleteOfflineRuntimeWorkers :execrows
 DELETE FROM worker_nodes
 WHERE provisioned = 0
-  AND last_seen_at_unix_ms < ?
+  AND last_seen_at_unix_ms < $1
   AND NOT EXISTS (
       SELECT 1
       FROM terminal_session_routes t
@@ -31,7 +31,7 @@ func (q *Queries) DeleteOfflineRuntimeWorkers(ctx context.Context, lastSeenAtUni
 
 const deleteWorkerCapabilitiesByNode = `-- name: DeleteWorkerCapabilitiesByNode :exec
 DELETE FROM worker_capabilities
-WHERE node_id = ?
+WHERE node_id = $1
 `
 
 func (q *Queries) DeleteWorkerCapabilitiesByNode(ctx context.Context, nodeID string) error {
@@ -41,7 +41,7 @@ func (q *Queries) DeleteWorkerCapabilitiesByNode(ctx context.Context, nodeID str
 
 const deleteWorkerCredentialByNode = `-- name: DeleteWorkerCredentialByNode :execrows
 DELETE FROM worker_credentials
-WHERE node_id = ?
+WHERE node_id = $1
 `
 
 func (q *Queries) DeleteWorkerCredentialByNode(ctx context.Context, nodeID string) (int64, error) {
@@ -54,7 +54,7 @@ func (q *Queries) DeleteWorkerCredentialByNode(ctx context.Context, nodeID strin
 
 const deleteWorkerLabelsByNode = `-- name: DeleteWorkerLabelsByNode :exec
 DELETE FROM worker_labels
-WHERE node_id = ?
+WHERE node_id = $1
 `
 
 func (q *Queries) DeleteWorkerLabelsByNode(ctx context.Context, nodeID string) error {
@@ -64,7 +64,7 @@ func (q *Queries) DeleteWorkerLabelsByNode(ctx context.Context, nodeID string) e
 
 const deleteWorkerNodeByID = `-- name: DeleteWorkerNodeByID :execrows
 DELETE FROM worker_nodes
-WHERE node_id = ?
+WHERE node_id = $1
 `
 
 func (q *Queries) DeleteWorkerNodeByID(ctx context.Context, nodeID string) (int64, error) {
@@ -83,7 +83,7 @@ SELECT
     created_at_unix_ms,
     updated_at_unix_ms
 FROM worker_credentials
-WHERE node_id = ?
+WHERE node_id = $1
 LIMIT 1
 `
 
@@ -112,7 +112,7 @@ SELECT
     registered_at_unix_ms,
     last_seen_at_unix_ms
 FROM worker_nodes
-WHERE node_id = ?
+WHERE node_id = $1
 LIMIT 1
 `
 
@@ -144,7 +144,7 @@ INSERT INTO worker_nodes (
     version,
     registered_at_unix_ms,
     last_seen_at_unix_ms
-) VALUES (?, 1, ?, ?, ?, '', '', ?, ?)
+) VALUES ($1, 1, $2, $3, $4, '', '', $5, $6)
 ON CONFLICT(node_id) DO NOTHING
 `
 
@@ -177,7 +177,7 @@ INSERT INTO worker_capabilities (
     node_id,
     capability_name,
     max_inflight
-) VALUES (?, ?, ?)
+) VALUES ($1, $2, $3)
 ON CONFLICT(node_id, capability_name) DO UPDATE SET
     max_inflight = excluded.max_inflight
 `
@@ -200,7 +200,7 @@ INSERT INTO worker_credentials (
     hash_algo,
     created_at_unix_ms,
     updated_at_unix_ms
-) VALUES (?, ?, ?, ?, ?)
+) VALUES ($1, $2, $3, $4, $5)
 ON CONFLICT(node_id) DO NOTHING
 `
 
@@ -231,7 +231,7 @@ INSERT INTO worker_labels (
     node_id,
     label_key,
     label_value
-) VALUES (?, ?, ?)
+) VALUES ($1, $2, $3)
 ON CONFLICT(node_id, label_key) DO UPDATE SET
     label_value = excluded.label_value
 `
@@ -284,7 +284,7 @@ SELECT
     capability_name,
     max_inflight
 FROM worker_capabilities
-WHERE node_id = ?
+WHERE node_id = $1
 ORDER BY capability_name ASC
 `
 
@@ -353,7 +353,7 @@ SELECT
     label_key,
     label_value
 FROM worker_labels
-WHERE node_id = ?
+WHERE node_id = $1
 ORDER BY label_key ASC
 `
 
@@ -388,8 +388,8 @@ func (q *Queries) ListWorkerLabelsByNode(ctx context.Context, nodeID string) ([]
 const listWorkerNodeIDsByOwnerAndType = `-- name: ListWorkerNodeIDsByOwnerAndType :many
 SELECT node_id
 FROM worker_nodes
-WHERE owner_id = ?
-  AND worker_type = ?
+WHERE owner_id = CAST($1 AS TEXT)
+  AND worker_type = $2
 ORDER BY node_id ASC
 `
 
@@ -471,8 +471,8 @@ func (q *Queries) ListWorkerNodesOrdered(ctx context.Context) ([]WorkerNode, err
 
 const updateWorkerLastSeen = `-- name: UpdateWorkerLastSeen :execrows
 UPDATE worker_nodes
-SET last_seen_at_unix_ms = ?
-WHERE node_id = ?
+SET last_seen_at_unix_ms = $1
+WHERE node_id = $2
 `
 
 type UpdateWorkerLastSeenParams struct {
@@ -488,52 +488,44 @@ func (q *Queries) UpdateWorkerLastSeen(ctx context.Context, arg UpdateWorkerLast
 	return result.RowsAffected()
 }
 
-const upsertWorkerNode = `-- name: UpsertWorkerNode :exec
-INSERT INTO worker_nodes (
-    node_id,
-    provisioned,
-    owner_id,
-    worker_type,
-    node_name,
-    executor_kind,
-    version,
-    registered_at_unix_ms,
-    last_seen_at_unix_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(node_id) DO UPDATE SET
-    provisioned = excluded.provisioned,
-    owner_id = excluded.owner_id,
-    worker_type = excluded.worker_type,
-    node_name = excluded.node_name,
-    executor_kind = excluded.executor_kind,
-    version = excluded.version,
-    registered_at_unix_ms = excluded.registered_at_unix_ms,
-    last_seen_at_unix_ms = excluded.last_seen_at_unix_ms
+const updateWorkerRegistration = `-- name: UpdateWorkerRegistration :execrows
+UPDATE worker_nodes
+SET node_name = COALESCE(NULLIF(CAST($1 AS TEXT), ''), node_name),
+    executor_kind = $2,
+    version = $3,
+    registered_at_unix_ms = $4,
+    last_seen_at_unix_ms = $5
+WHERE worker_nodes.node_id = $6
+  AND EXISTS (
+      SELECT 1 FROM worker_credentials c
+      WHERE c.node_id = worker_nodes.node_id
+        AND TRIM(c.secret_hash) <> ''
+        AND (CAST($7 AS TEXT) = '' OR TRIM(c.secret_hash) = $7)
+  )
 `
 
-type UpsertWorkerNodeParams struct {
-	NodeID             string         `json:"node_id"`
-	Provisioned        int64          `json:"provisioned"`
-	OwnerID            sql.NullString `json:"owner_id"`
-	WorkerType         string         `json:"worker_type"`
-	NodeName           string         `json:"node_name"`
-	ExecutorKind       string         `json:"executor_kind"`
-	Version            string         `json:"version"`
-	RegisteredAtUnixMs int64          `json:"registered_at_unix_ms"`
-	LastSeenAtUnixMs   int64          `json:"last_seen_at_unix_ms"`
+type UpdateWorkerRegistrationParams struct {
+	NodeName           string `json:"node_name"`
+	ExecutorKind       string `json:"executor_kind"`
+	Version            string `json:"version"`
+	RegisteredAtUnixMs int64  `json:"registered_at_unix_ms"`
+	LastSeenAtUnixMs   int64  `json:"last_seen_at_unix_ms"`
+	NodeID             string `json:"node_id"`
+	ExpectedHash       string `json:"expected_hash"`
 }
 
-func (q *Queries) UpsertWorkerNode(ctx context.Context, arg UpsertWorkerNodeParams) error {
-	_, err := q.db.ExecContext(ctx, upsertWorkerNode,
-		arg.NodeID,
-		arg.Provisioned,
-		arg.OwnerID,
-		arg.WorkerType,
+func (q *Queries) UpdateWorkerRegistration(ctx context.Context, arg UpdateWorkerRegistrationParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, updateWorkerRegistration,
 		arg.NodeName,
 		arg.ExecutorKind,
 		arg.Version,
 		arg.RegisteredAtUnixMs,
 		arg.LastSeenAtUnixMs,
+		arg.NodeID,
+		arg.ExpectedHash,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
